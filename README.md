@@ -256,9 +256,9 @@ The table below shows the highest-impact scientific works behind Dyalith in sequ
 | 14 | 🇨🇳 China | Y. Sun, L. Dong, F. Wei et al. | 2024 | *You Only Cache Once* (`YOCO`, `arXiv:2405.05254`) | Cross-decoder shared 4-source KV cache layout |
 | 15 | ☭ USSR | G. V. Sheleikhovskii and L. M. Bregman | 1930s / 1967 | *Convergence of Sheleikhovskii's method* and *Bregman relaxation* (*Zh. Vychisl. Mat. Mat. Fiz.* 7(1), 7(3)) | Iterative matrix scaling (~30 years before Sinkhorn–Knopp) for Hyper-Connections SASS |
 | 18 | ☭ USSR | G. A. Kabatyanskii and V. I. Levenshtein | 1978 | *Bounds for packings on a sphere and in space* (*Probl. Peredachi Inf.* 14(1)) | High-dimensional sphere-packing bounds for `IQ2_XXS` E8 and spherical KV vectors |
-| 19 | 🇷🇺 Russian Empire | G. F. Voronoy | 1908 | *Nouvelles applications des paramètres continus* (*J. Reine Angew. Math.*) | `n`-dimensional lattice Voronoi cells for E8 and vector quantization |
+| 19 | ⬛🟨⬜ Russian Empire | G. F. Voronoy | 1908 | *Nouvelles applications des paramètres continus* (*J. Reine Angew. Math.*) | `n`-dimensional lattice Voronoi cells for E8 and vector quantization |
 | 22 | 🇯🇵 Japan | Y. Weng, Q. Hu, and T. Yairi | 2026 | *UniVer* (`arXiv:2605.04543`) | Exact rational (`BigRat`) lossless speculative tree verifier |
-| 25 | 🇷🇺 Russian Empire | A. A. Markov | 1906 | *Extension of the law of large numbers to dependent quantities* (*Kazan*, 1906) | Parent-conditioned Markov transitions in DSpark and PCTree draft heads |
+| 25 | ⬛🟨⬜ Russian Empire | A. A. Markov | 1906 | *Extension of the law of large numbers to dependent quantities* (*Kazan*, 1906) | Parent-conditioned Markov transitions in DSpark and PCTree draft heads |
 | 29 | ☭ USSR | L. V. Kantorovich | 1939 / 1948 | *Mathematical Methods of Organizing and Planning Production* (Leningrad, 1939) | Linear programming (8 years before Dantzig) behind CPU/GPU makespan scheduling |
 | 40–45 | ☭ USSR / 🇬🇧 UK / 🇷🇺 Russia | V. S. Burtsev, B. A. Babayan, V. Vovk, A. N. Tikhonov, V. N. Vapnik, A. Ya. Chervonenkis, and A. N. Shiryaev | 1943–2005 | *Elbrus-1/2*, *Algorithmic Randomness*, *Regularization*, *Generalized Portrait*, and *Quickest Detection* | Hardware-tagged KV provenance, Split Conformal bounds, `L2` covariance shrinkage, `SHP1` probes, and drift checks (`dyalith-shield`) |
 
