@@ -17,7 +17,7 @@
 <h4>
   <a href="https://dyalith.ai">Website</a> &nbsp;·&nbsp;
   <a href="#verify-in-30-seconds">Quick Verify</a> &nbsp;·&nbsp;
-  <a href="#verified-production-benchmarks">Benchmarks</a> &nbsp;·&nbsp;
+  <a href="BENCHMARKS.md">Benchmarks</a> &nbsp;·&nbsp;
   <a href="#architecture">Architecture</a> &nbsp;·&nbsp;
   <a href="#10-architecture-matrix">10-Arch Matrix</a> &nbsp;·&nbsp;
   <a href="#foundations">Foundations</a> &nbsp;·&nbsp;
@@ -69,7 +69,7 @@ for flag in --audit-sass-sm50 --audit-sass-sm52 --audit-sass-sm60 --audit-sass-s
   ./target/release/dyalith "$flag"
 done
 
-# 4. Run offline CPU verification gates (Track 9 DS4 Turbo + Dyalith Shield)
+# 4. Run offline CPU verification gates (DS4 Turbo + Dyalith Shield)
 ./target/release/dyalith --verify-ds4-turbo
 ./target/release/dyalith --pr52-verify
 ```
@@ -150,6 +150,8 @@ Dyalith separates **compile-time modularity** (24 crates across 8 acyclic DAG la
 
 ## Verified Production Benchmarks
 
+> **Full live-silicon benchmark ledger:** See **[BENCHMARKS.md](BENCHMARKS.md)** (also at **[dyalith.ai/benchmarks](https://dyalith.ai/benchmarks)**) for the complete hardware matrix, 10-architecture audit split, 4-way Hermes stress logs, `Qwen3.5`/`Qwen3.8`/`Qwen4` matrices, `DeepSeek-V4.1-Flash` 3-arm A/B, and Pascal GTX 1070 results.
+
 **Reference Rig:** 4× Volta 32 GiB (128 GiB HBM2, PCIe Gen3 ×16, no NVLink) · Dual Intel Xeon Gold 6240R (48C/96T, AVX-512 VNNI) · 640 GiB DDR4-2400 ECC · 2× NVMe RAID0 · Linux R580 `nvidia.ko`.
 
 ### End-to-End Inference (`DeepSeek-V4.1-Flash-1214`, `0 ULP` Exact `GPU == CPU`)
@@ -179,7 +181,7 @@ Dyalith separates **compile-time modularity** (24 crates across 8 acyclic DAG la
 #### Resource Footprint (4× Volta 32 GiB)
 - **VRAM (32,007 / 32,768 MiB per GPU):** Each GPU holds **6,332 exact `MXFP4` expert slots** (26.75 GiB/GPU, 107.0 GiB total = 41.2%). Warm GPU hit rate reaches 80%–99% with 0.00% sync DMA misses (`COPY2` async promo).
 - **Host RAM (640 GiB DDR4-2400):** 259.7 GiB NUMA-pinned (`mbind`) 2 MiB hugepages hold `MXFP4-TP4-2bit` weights; **189.17 GiB `Engram`** stays 100.0% resident with 0 decode disk faults, plus 8 GiB `KvShadowCache` and 2 GiB `SystemPrefixCache`.
-- **Warm Boot:** Full 4-GPU boot completes in 169–180 s (`VTQ2DSP1` SHA-256 `Q2` DSpark cache loads in ~3.2 s; `VTKV0001` `/dev/shm` hot-KV recovery completes in ~3.0 s).
+- **Warm Boot:** Full 4-GPU boot completes in 169–180 s (`VTQ2DSP1` SHA-256 `Q2` DSpark cache loads in ~3.2 s; `VTKV0001` shared-memory hot-KV recovery completes in ~3.0 s).
 
 </details>
 
@@ -227,10 +229,10 @@ Full 32-layer hybrid architecture (**24 Gated DeltaNet recurrent layers + 8 Full
 
 | Model / Format | Backend | Decode Speed | Notes |
 | --- | --- | ---: | --- |
-| **`Qwen3.5-9B-Q4_K_M`** (GGUF) | Pure Rust `sm_61` (**0 CUDA, 0 crates**) | **33.03–35.57 tok/s** | Track 10 live GP104 hazard fixes (`yield`, `RRO.EX2`, `CVT` stall) + `SealKV4` auto KV |
+| **`Qwen3.5-9B-Q4_K_M`** (GGUF) | Pure Rust `sm_61` (**0 CUDA, 0 crates**) | **33.03–35.57 tok/s** | Live GP104 hazard fixes (`yield`, `RRO.EX2`, `CVT` stall) + `SealKV4` auto KV |
 | **`Qwen3.5-0.8B` (SafeTensors BF16)** | Pure Rust `sm_61` (**0 CUDA, 0 crates**) | **117.15–129.52 tok/s** | Direct unmodified SafeTensors BF16 on 2016 Pascal |
 
-### Live Volta (`sm_70`) `Qwen3.5` / `Qwen3.8` vs `llama.cpp` CUDA (Track 3, `95/95` Live Kernels PASS)
+### Live Volta (`sm_70`) `Qwen3.5` / `Qwen3.8` vs `llama.cpp` CUDA (`95/95` Live Kernels PASS)
 
 | Model / Format | `tg128` (`TP=1`) | `tg128` (`TP=4`) | `pp512` (`TP=4`) | Notes |
 | --- | ---: | ---: | ---: | --- |
@@ -246,7 +248,7 @@ Live 4-way Hermes Agent verification: **`4/4 EXACT`** tool-call completions in *
 | --- | --- | ---: | ---: | ---: | --- | ---: |
 | **Dyalith (`--qwen35moe`)** | Pure Rust `sm_70` (**0 CUDA, 0 crates**) | **`112.02 tok/s`** (`8.93 ms/tok`) | `109.58 tok/s` (`4,672.4 ms`, token-by-token) | `106.57 tok/s` (`19,217.8 ms`, token-by-token) | `9.41 GiB × 4` (+383.9 MiB state) | `6.97 s` (warm) / `329.56 s` (cold HDD) |
 | **`llama.cpp-qwen4` (`b1-525dba5`)** | CUDA + cuBLAS (`-ngl 99 -sm layer`) | `87.4 tok/s` (`79.7–84.3` other prompts) | **`1,294.6 t/s`** | **`2,466.7 t/s`** | `9,780 / 9,832 / 8,942 / 7,712 MiB` | ~10–15 s |
-| **`llama.cpp` (`inkling-b12916`)** | CUDA + cuBLAS | Unsupported | Unsupported | Unsupported | `unknown pre-tokenizer type: 'qwen4'` | — |
+| **`llama.cpp` CUDA** | CUDA + cuBLAS | Unsupported | Unsupported | Unsupported | `unknown pre-tokenizer type: 'qwen4'` | — |
 | **Strata (`strata-native` v0.1.45.7)** | CUDA 12 | Shape mismatch | Shape mismatch | Shape mismatch | `layer 0 blob is 3342336 B but its formats make 5222400` (`ff_exp=800` build; `strata-qwen4-runtime` absent) | — |
 | **`strata-inkling` (`v0.1.71`)** | CUDA 12.9 | Unsupported | Unsupported | Unsupported | `Inkling-2-Mini Shape Engine` (`unknown option: --pack`) | — |
 
@@ -292,11 +294,11 @@ If you own Maxwell, Tesla P100, Turing, Ampere, or Ada Lovelace hardware on Linu
 ./target/release/dyalith --help
 ./target/release/dyatop --help
 
-# Start OpenAI/SSE server and embedded WebUI (default: http://127.0.0.1:8091)
+# Start OpenAI/SSE server and embedded WebUI (default: http://localhost:8091)
 ./target/release/dyalith --serve --config ~/.config/dyalith/config.json
 
 # Launch live btop-style console monitor
-./target/release/dyatop --url http://127.0.0.1:8091 --theme classic
+./target/release/dyatop --url http://localhost:8091 --theme classic
 
 # Print systemd user unit or preview VRAM and RAM budget
 ./target/release/dyalith --print-systemd-unit
