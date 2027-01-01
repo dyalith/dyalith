@@ -550,6 +550,9 @@ impl CardSummary {
     pub fn is_volta(&self) -> bool {
         matches!(self.device_id, 0x1DB1 | 0x1DB4 | 0x1DB5 | 0x1DB6 | 0x1DB8 | 0x1DF0 | 0x1DF2 | 0x1DF5 | 0x1DF6 | 0x1D81)
     }
+    /// Returns true for Blackwell GB20x (`sm_120a` warp-MMA) GPUs supported by `dyalith-isa-sm120`.
+    /// Datacenter Blackwell (`0x2900..=0x29FF`, B100/B200/GB200) is `sm_100a` (`tcgen05` / TMEM)
+    /// and is intentionally excluded until the dedicated `sm_100a` backend lands.
     pub fn is_blackwell(&self) -> bool {
         matches!(
             self.device_id,
@@ -566,7 +569,6 @@ impl CardSummary {
                 | 0x2F04 // GeForce RTX 5070 (GB205)
                 | 0x2D04 // GeForce RTX 5060 Ti (GB206)
                 | 0x2D05 // GeForce RTX 5060 (GB206)
-                | 0x2900..=0x29FF // Datacenter Blackwell (B100/B200/GB200)
         )
     }
     pub fn arch_kind(&self) -> Option<GpuArchKind> {
@@ -597,6 +599,7 @@ impl CardSummary {
             0x2F04 => "Blackwell GB205 (GeForce RTX 5070)",
             0x2D04 => "Blackwell GB206 (GeForce RTX 5060 Ti)",
             0x2D05 => "Blackwell GB206 (GeForce RTX 5060)",
+            0x2900..=0x29FF => "Blackwell Datacenter GB100/B200 (sm_100a, unsupported by sm_120a)",
             0x1CB3 => "Pascal GP107 (Quadro P400)",
             _ if self.is_volta() => "Volta GV100",
             _ if self.is_blackwell() => "Blackwell GB20x",
@@ -3784,6 +3787,13 @@ mod tests {
         assert!(v100.is_volta());
         assert!(!v100.is_blackwell());
         assert_eq!(v100.arch_kind(), Some(GpuArchKind::VoltaSm70));
+
+        // Datacenter Blackwell B100/B200/GB200 (sm_100a) must NOT be routed to sm_120a.
+        let b200 = CardSummary { device_id: 0x2901, ..rtx5080.clone() };
+        assert!(!b200.is_blackwell());
+        assert!(!b200.is_volta());
+        assert_eq!(b200.arch_kind(), None);
+        assert!(b200.arch_label().contains("sm_100a"));
 
         assert_eq!(
             parse_nv_driver_major("NVRM version: NVIDIA UNIX Open Kernel Module for x86_64  620.85.02  Release Build"),
