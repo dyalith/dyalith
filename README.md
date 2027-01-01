@@ -134,20 +134,19 @@ Dyalith separates **compile-time modularity** (19 crates across 8 acyclic DAG la
 
 ### End-to-End Inference (`DeepSeek-V4.1-Flash-1214`, `0 ULP` Exact `GPU == CPU`)
 
-| Format / Mode | Workload | Decode | Prefill / TTFT | Notes |
+| Format / Mode | Workload | Decode | Prefill / Latency | Notes |
 | --- | --- | ---: | ---: | --- |
-| **MXFP4** (Live) | Coding (90K / 277K ctx) | **111.9 / 107.1 tok/s** | 182–795 ms | 5,247 tok @ 111.9, 320K+ ctx |
-| **MXFP4** (Live) | Long (266K–320K ctx) | **35–75 tok/s** | **1,414 tok/s** (13.9K) | 14,431 tok @ 40.2, 93.1% hit |
-| **MXFP4** (Tree) | `<think>` (`T=1.0`) | **50.34 tok/s** (1.20×) | — | Lossless (`TVD=0/1`, acc +56.5%) |
-| **MXFP4** (Tree) | Greedy (`T=0.0`) | **58.5–68.8 tok/s** (1.52×) | — | Same SHA-16, 16/16 `0 ULP` |
-| **MXFP4** (`B=2..4`) | Continuous (`B=2/4`) | **47.5 / 55.9 agg** | 87 ms (`B=1`) | 3.30× MoE scaling (`B=4`) |
+| **IQ2_XXS** (GGUF) | Code / Warm / 80K Cold | **284.1 / 115.4 tok/s** | **3,834 tok/s** (20.9 s) | 95%–99% VRAM hit, 0 CUDA |
+| **IQ2_XXS** (10.5M TQ) | Live Agent (300K / 829K ctx) | **188.6 / 102.2 tok/s** | **3,580 / 3,326 tok/s** (`pk 4,460`) | 1,020 gen @ 188.6 (15.44× acc); 1.14M+ live across hot slots, 99.2% hit |
+| **MXFP4** (Cold) | Cold (248K / 488K / 813K) | 45–82.6 tok/s | **2,537 / 2,987 / 3,647 tok/s** | Peak **5,224 tok/s** @ 813K (741 W); **3.4×–5.1× vs CUDA** |
+| **MXFP4** (Live) | Coding (90K / 277K / 1M ctx) | **111.9 / 107.1 tok/s** | 182–795 ms TTFT | Peak **142.3 tok/s** (1M FP4 KV, 1.01M–1.24M hot across 4 slots), `0 ULP` |
 | **MXFP4** (Warm) | Inline CED (8K / 16K / 32K) | — | **1,520 / 2,020 / 2,713 tok/s** | 5.38 / 8.03 / 12.11 s, `0 ULP` |
-| **MXFP4** (Cold) | Cold (248K / 488K) | 45–82.6 tok/s | **2,537 / 2,987 tok/s** | **3.4–5.1× vs CUDA** |
-| **IQ2_XXS** (10.5M TQ) | Live (256K / 829K–839K) | **93.0 / 102.2 tok/s** | **3,199–3,326 tok/s** (256K) | 1.11M live across 2 slots, 99.2% hit |
-| **IQ2_XXS** (GGUF) | Code / Warm / 80K | **284.1 / 115.4 tok/s** | **3,834 tok/s** (20.9 s) | 95%–99% VRAM hit, 0 CUDA |
+| **MXFP4** (Tree) | Lossless TreeSpark (`T=0 / T=1`) | **58.5–68.8 / 50.3 tok/s** | — | 1.52× / 1.20× lossless (`TVD=0/1`, 16/16 SHA-16 match) |
+| **MXFP4** (`B=2..4`) | Continuous (`B=2/4`) | **47.5 / 55.9 agg** | 87 ms (`B=1`) | 3.30× MoE scaling (`B=4`) |
+| **Single-V100S SASS** | `2304³ / 4096³` GEMM & MoE | **876 GB/s** (~97% HBM2) | **97.01 eff TF** (1.48× cuBLAS) | 77.94 TF (+19.1% vs cuBLAS FP16); 6.75 µs decode GEMV (4.16× FP16 floor) |
 | **Zero-Host AR** | `M = 1/4/6/12` (40L) | — | **13.7–38.5 µs** | **37×** less host wait |
+| **10.5M KV & `.brain`** | TurboQuant + SHA-256 Persistence | **1.24M hot** (4 slots) | **582.7 µs** (10M step) | 50.8 ms `.brain`, ~3.0 s `VTKV0001` warm recovery |
 | **63-Task Suite** | Sealed `bwrap` (`T=1.0`) | **62 / 63 (98.4%)** | 242 / 243 checks | Matches CUDA baseline, 0 bad JSON |
-| **KV & Cache** | 1M Live / 10.5M TQ | 1.24M hot (4 slots) | **582.7 µs** (10M) | 50.8 ms `.brain`, ~3 s `VTKV0001` |
 
 <details>
 <summary><strong>Single V100S kernel microbenchmarks & 4× Volta resource footprint</strong></summary>
