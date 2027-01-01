@@ -40,6 +40,9 @@ pub use dyalith_verify::pr44_verify;
 pub use dyalith_verify::pr45_verify;
 pub use dyalith_verify::pr46_verify;
 pub use dyalith_verify::pr52_verify;
+pub use dyalith_verify::sm120_bench;
+pub use dyalith_isa_sm120::{audit_sass_sm120, backend as sm120_backend, gemm_sm120, ops_sm120, sass_sm120};
+pub use dyalith_hal_nvrm::qmd_blackwell;
 pub use dyalith_isa_sm70::mxfp4_sm70;
 pub use dyalith_hal_nvrm::nv_abi;
 pub use dyalith_isa_sm70::ops_sm70;
@@ -57,6 +60,8 @@ pub use dyalith_server::webui;
 pub use dyalith_core::{abi_consts, dtype, iq2_lut, json};
 pub use dyalith_spec::{expert_layout, kv_layout, tokens};
 pub use dyalith_engine::engram_par;
+pub use dyalith_engine::sm120_engine;
+pub use dyalith_runtime::arch_dispatch;
 
 use std::ptr;
 

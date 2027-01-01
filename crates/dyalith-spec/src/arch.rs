@@ -259,6 +259,204 @@ impl ModelArchitecture for GenericMoeDescriptor {
     }
 }
 
+/// Data-driven dense Grouped-Query Attention (GQA) Transformer descriptor
+/// (Llama-3, Qwen2.5, Mistral, and compatible standard dense models).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DenseGqaArch {
+    pub model_family: &'static str,
+    pub num_layers: usize,
+    pub hidden_dim: usize,
+    pub inter_dim: usize,
+    pub vocab_size: usize,
+    pub n_heads: usize,
+    pub n_kv_heads: usize,
+    pub head_dim: usize,
+    pub rope_theta: f32,
+    pub rms_norm_eps: f32,
+    pub special_tokens: SpecialTokenIds,
+}
+
+const DENSE_GQA_KV_RATIOS: &[usize] = &[1];
+
+impl DenseGqaArch {
+    /// Standard Llama-3-8B dense GQA geometry (`H=4096, inter=14336, 32Q/8KV, d=128, 32L`).
+    pub const LLAMA3_8B: Self = Self {
+        model_family: "llama3-8b",
+        num_layers: 32,
+        hidden_dim: 4096,
+        inter_dim: 14_336,
+        vocab_size: 128_256,
+        n_heads: 32,
+        n_kv_heads: 8,
+        head_dim: 128,
+        rope_theta: 500_000.0,
+        rms_norm_eps: 1e-5,
+        special_tokens: SpecialTokenIds {
+            think_start: 0,
+            think_end: 0,
+            bos: Some(128_000),
+            eos: Some(128_001),
+            eot: Some(128_009),
+        },
+    };
+
+    /// Standard Qwen2.5-7B dense GQA geometry (`H=3584, inter=18944, 28Q/4KV, d=128, 28L`).
+    pub const QWEN25_7B: Self = Self {
+        model_family: "qwen2.5-7b",
+        num_layers: 28,
+        hidden_dim: 3584,
+        inter_dim: 18_944,
+        vocab_size: 152_064,
+        n_heads: 28,
+        n_kv_heads: 4,
+        head_dim: 128,
+        rope_theta: 1_000_000.0,
+        rms_norm_eps: 1e-6,
+        special_tokens: SpecialTokenIds {
+            think_start: 151_667,
+            think_end: 151_668,
+            bos: Some(151_643),
+            eos: Some(151_645),
+            eot: Some(151_645),
+        },
+    };
+
+    /// Standard Mistral-7B dense GQA geometry (`H=4096, inter=14336, 32Q/8KV, d=128, 32L`).
+    pub const MISTRAL_7B: Self = Self {
+        model_family: "mistral-7b",
+        num_layers: 32,
+        hidden_dim: 4096,
+        inter_dim: 14_336,
+        vocab_size: 32_000,
+        n_heads: 32,
+        n_kv_heads: 8,
+        head_dim: 128,
+        rope_theta: 10_000.0,
+        rms_norm_eps: 1e-5,
+        special_tokens: SpecialTokenIds {
+            think_start: 0,
+            think_end: 0,
+            bos: Some(1),
+            eos: Some(2),
+            eot: None,
+        },
+    };
+
+    /// Return a scaled copy of this descriptor with a custom layer count (useful for targeted verification).
+    #[inline]
+    pub const fn with_layers(mut self, num_layers: usize) -> Self {
+        self.num_layers = num_layers;
+        self
+    }
+
+    #[inline]
+    pub const fn gqa_ratio(&self) -> usize {
+        self.n_heads / self.n_kv_heads
+    }
+
+    #[inline]
+    pub const fn q_dim(&self) -> usize {
+        self.n_heads * self.head_dim
+    }
+
+    #[inline]
+    pub const fn kv_dim(&self) -> usize {
+        self.n_kv_heads * self.head_dim
+    }
+
+    /// Total per-layer linear weight parameter count (`Q + K + V + O + Gate + Up + Down`).
+    #[inline]
+    pub const fn linear_params_per_layer(&self) -> usize {
+        let h = self.hidden_dim;
+        let q = self.q_dim();
+        let kv = self.kv_dim();
+        let inter = self.inter_dim;
+        // W_q(q*h) + W_k(kv*h) + W_v(kv*h) + W_o(h*q) + W_gate(inter*h) + W_up(inter*h) + W_down(h*inter)
+        (q * h) + (kv * h) * 2 + (h * q) + (inter * h) * 2 + (h * inter)
+    }
+
+    /// Approximate per-layer VRAM bytes for per-row INT8 (`Q8`) weights + FP32 row scales + RMSNorm weights.
+    #[inline]
+    pub const fn q8_weight_bytes_per_layer(&self) -> usize {
+        let linear_i8 = self.linear_params_per_layer();
+        let scale_rows = self.q_dim() + self.kv_dim() * 2 + self.hidden_dim * 2 + self.inter_dim * 2;
+        let norm_bytes = self.hidden_dim * 4 * 2;
+        linear_i8 + scale_rows * 4 + norm_bytes
+    }
+
+    /// Approximate per-layer VRAM bytes for BF16 linear weights + FP32 RMSNorm weights.
+    #[inline]
+    pub const fn bf16_weight_bytes_per_layer(&self) -> usize {
+        self.linear_params_per_layer() * 2 + self.hidden_dim * 4 * 2
+    }
+}
+
+impl ModelArchitecture for DenseGqaArch {
+    fn model_family(&self) -> &'static str {
+        self.model_family
+    }
+
+    fn num_backbone_layers(&self) -> usize {
+        self.num_layers
+    }
+
+    fn num_mtp_layers(&self) -> usize {
+        0
+    }
+
+    fn hidden_dim(&self) -> usize {
+        self.hidden_dim
+    }
+
+    fn moe_inter_dim(&self) -> usize {
+        self.inter_dim
+    }
+
+    fn vocab_size(&self) -> usize {
+        self.vocab_size
+    }
+
+    fn n_heads(&self) -> usize {
+        self.n_heads
+    }
+
+    fn head_dim(&self) -> usize {
+        self.head_dim
+    }
+
+    fn n_routed_experts(&self) -> usize {
+        0
+    }
+
+    fn top_k(&self) -> usize {
+        0
+    }
+
+    fn has_engram(&self) -> bool {
+        false
+    }
+
+    fn has_hyper_connections(&self) -> bool {
+        false
+    }
+
+    fn kv_layout(&self) -> KvArchLayout {
+        KvArchLayout {
+            num_backbone_layers: self.num_layers,
+            num_mtp_layers: 0,
+            head_dim: self.head_dim,
+            index_head_dim: 0,
+            window_size: 0,
+            window_ring_cap: 0,
+            kv_source_ratios: DENSE_GQA_KV_RATIOS,
+        }
+    }
+
+    fn special_tokens(&self) -> SpecialTokenIds {
+        self.special_tokens
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -407,5 +605,30 @@ mod tests {
     fn architecture_types_are_copy_send_sync_static() {
         assert_arch_bounds::<DeepSeekV4FlashArch>();
         assert_arch_bounds::<GenericMoeDescriptor>();
+        assert_arch_bounds::<DenseGqaArch>();
+    }
+
+    #[test]
+    fn dense_gqa_presets_satisfy_model_architecture_contract() {
+        let llama = DenseGqaArch::LLAMA3_8B;
+        assert_eq!(llama.model_family(), "llama3-8b");
+        assert_eq!(llama.total_layers(), 32);
+        assert_eq!(llama.hidden_dim(), 4096);
+        assert_eq!(llama.moe_inter_dim(), 14_336);
+        assert_eq!(llama.n_heads(), 32);
+        assert_eq!(llama.n_kv_heads, 8);
+        assert_eq!(llama.gqa_ratio(), 4);
+        assert_eq!(llama.head_dim(), 128);
+        assert_eq!(llama.n_routed_experts(), 0);
+        assert!(!llama.has_engram());
+        assert!(!llama.has_hyper_connections());
+        // Llama-3-8B linear weights per layer: (16+4+4+16+56+56+56) MiB = 208 MiB exact
+        assert_eq!(llama.linear_params_per_layer(), 208 * 1024 * 1024);
+        assert_eq!(llama.with_layers(4).total_layers(), 4);
+
+        let qwen = DenseGqaArch::QWEN25_7B;
+        assert_eq!(qwen.gqa_ratio(), 7);
+        assert_eq!(qwen.kv_dim(), 512);
+        assert_eq!(describe_arch(&qwen).1, 28);
     }
 }

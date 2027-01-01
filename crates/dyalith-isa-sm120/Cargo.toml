@@ -1,0 +1,11 @@
+[package]
+name = "dyalith-isa-sm120"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Pure-Rust Blackwell (GB20x / sm_120a) 128-bit SASS assembler, static verifier, Tensor Core GEMM & inference kernels (0 external crates)"
+
+[dependencies]
+dyalith-core.workspace = true

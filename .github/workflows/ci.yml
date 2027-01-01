@@ -56,6 +56,9 @@ jobs:
       - name: Static sm_70 SASS verifier (--audit-sass)
         run: ./target/release/dyalith --audit-sass
 
+      - name: Static sm_120a SASS verifier (--audit-sass-sm120)
+        run: ./target/release/dyalith --audit-sass-sm120
+
       - name: Dyalith Shield red-team & parity gate (--pr52-verify)
         run: ./target/release/dyalith --pr52-verify
 
