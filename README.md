@@ -192,14 +192,15 @@ Dyalith separates **compile-time modularity** (20 crates across 8 acyclic DAG la
 
 | Suite / Kernel | Shape / Workload | Precision / Exactness | Measured Speed | Notes |
 | --- | --- | --- | ---: | --- |
-| **`OMMA.SF.16864`** (`--sm120-suite`) | `4096³` MXFP4 GEMM (`128×128×128`) | **`0.00e0`** (exact, **2.15B** MMAs / 0 err) | **172.97 TFLOP/s** (`0.795 ms`) | `regs=128`, 2 CTAs/SM, `FpCharacterizationGate` cleared |
-| **`IMMA.16832.S8`** (`--sm120-suite`) | `4096³` INT8 GEMM (`128×128×64`) | **`0 ULP`** exact `s8×s8→s32` | **132.71 TOP/s** (`1.036 ms`) | `regs=128`, 2 CTAs/SM, `ExactnessObligation` proven |
-| **`HMMA.16816.F32`** (`--sm120-suite`) | `4096³` FP16 / BF16 GEMM | **`0.00e0`** exact vs FP32 | **39.85 / 38.25 TFLOP/s** | `regs=128`, 2 CTAs/SM |
-| **`gemv_bf16_f32_sm120`** (`--sm120-ops`) | `14336×4096` decode GEMV | `max_abs = 2.21e-6` | **898.9 GB/s GDDR7** (`130.6 µs`) | **93.6%** of RTX 5080 960 GB/s peak |
-| **`gemv_q8_f32_sm120`** (`--sm120-ops`) | `14336×4096` Q8 decode GEMV | `max_abs = 2.24e-6` | **1,430.9 GB/s** (`41.0 µs`) | L2-assisted GDDR7 |
-| **`attention_decode_d128`** (`--sm120-ops`) | `32Q/8KV`, `d=128`, `S=512` | `max_abs = 2.68e-9` | **`130.8 µs`** | Register-resident online FlashDecoding |
-| **`Sm120GqaEngine`** (`--sm120-infer-bench`) | Llama-3-8B GQA (`Q8_ROW` & `BF16`) | **`max_abs = 2.15e-6`** vs CPU FP32 | **1 doorbell / token** | Single GPFIFO pushbuffer across all layers + GPU KVAppend |
-| **PCIe DMA (`0xCAB5`)** (`--probe`) | 16 MiB H2D / D2H roundtrip | **bit-exact** | **40.82 / 51.28 GB/s** | Dual dedicated async Copy Engines |
+| **`OMMA.SF.16864`** (`--sm120-suite`) | `4096×4096×16384` / `4096³` MXFP4 | **`0.00e0`** (**2.15B** MMAs / 0 err) | **429.61 / 404.93 TFLOP/s** | `1.280 / 0.339 ms`, `regs=128`, 2 CTAs/SM, `FpCharacterizationGate` cleared |
+| **`IMMA.16832.S8`** (`--sm120-suite`) | `4096³` INT8 GEMM (`128×128×64`) | **`0 ULP`** exact `s8×s8→s32` | **291.96 TOP/s** (`0.471 ms`) | `regs=128`, 2 CTAs/SM, `ExactnessObligation` proven |
+| **`HMMA.16816.F32`** (`--sm120-suite`) | `4096³` FP16 / BF16 GEMM | **`0.00e0`** exact vs FP32 | **102.47 / 102.43 TFLOP/s** | `1.341 / 1.342 ms`, `regs=128`, 2 CTAs/SM |
+| **`gemv_bf16_f32_sm120`** (`--sm120-ops`) | `14336×4096` decode GEMV | `max_abs = 2.21e-6` | **899.5 GB/s GDDR7** (`130.6 µs`) | **93.7%** of RTX 5080 960 GB/s peak |
+| **`gemv_q8_f32_sm120`** (`--sm120-ops`) | `14336×4096` Q8 decode GEMV | `max_abs = 2.24e-6` | **1,431.0 GB/s** (`41.0 µs`) | L2-assisted GDDR7 |
+| **`attention_decode_d128`** (`--sm120-ops`) | `32Q/8KV`, `d=128`, `S=512` | `max_abs = 2.68e-9` | **`125.6 µs`** | Register-resident online FlashDecoding |
+| **`Sm120GqaEngine` Q8** (`--sm120-infer-bench`) | Full 32L Llama-3-8B (`6.51 GiB` VRAM) | **`max_abs = 4.47e-6`** vs CPU FP32 | **103.66 tok/s** (`9.65 ms/tok`) | **724.1 GB/s** GDDR7, `513` kernels / 1 doorbell (`96.15 tok/s` wall-clock) |
+| **`Sm120GqaEngine` BF16** (`--sm120-infer-bench`) | Full 32L Llama-3-8B (`13.00 GiB` VRAM) | **`max_abs = 2.15e-6`** vs CPU FP32 | **59.06 tok/s** (`16.93 ms/tok`) | **824.5 GB/s** GDDR7 (**85.9%** of peak end-to-end), `513` kernels / 1 doorbell |
+| **PCIe DMA (`0xCAB5`)** (`--probe`) | 16 MiB H2D / D2H roundtrip | **bit-exact** | **43.14 / 51.41 GB/s** | Dual dedicated async Copy Engines |
 
 ---
 
