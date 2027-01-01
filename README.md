@@ -20,6 +20,7 @@
   <a href="#verified-production-benchmarks">Benchmarks</a> &nbsp;·&nbsp;
   <a href="#architecture">Architecture</a> &nbsp;·&nbsp;
   <a href="#multi-architecture-zero-cuda-roadmap">Roadmap</a> &nbsp;·&nbsp;
+  <a href="#foundations-and-prior-art">Foundations</a> &nbsp;·&nbsp;
   <a href="#operate-and-serve">Serve</a> &nbsp;·&nbsp;
   <a href="SECURITY.md">Security</a> &nbsp;·&nbsp;
   <a href="LICENSE">License</a>
@@ -235,13 +236,17 @@ C++20 callers can include `include/volta_tc_nocuda.h` and link `target/release/l
 
 ## Foundations and Prior Art
 
-Dyalith builds on published numerical analysis, LLM architecture research, and bare-metal GPU tooling:
+Dyalith builds on a deep mathematical and systems lineage — spanning the **Soviet & Russian mathematical and computing schools**, exact computer arithmetic, ultra-long-context LLM architectures, lossless speculative trees, and bare-metal GPU tooling. See **[FOUNDATIONS.md](FOUNDATIONS.md)** for the complete crate-by-crate bibliography (35+ verified primary sources).
 
-- **Exact Arithmetic:** Kulisch superaccumulators, ReproBLAS (Demmel and Nguyen), and ExBLAS (Collange et al.).
-- **Matrix and Tensor Core Math:** Ozaki-I/II schemes (Ozaki et al., Ootomo et al., FP4 radix-13 `arXiv:2608.06812`); Tensor Core rounding studies by Fasi and Higham, and Khattak and Mikaitis (`arXiv:2512.07004`).
-- **Model Architecture:** DeepSeek-V4.1-Flash CED/CSA2/DSpark/Engram (`arXiv:2609.19969`), YOCO (`arXiv:2405.05254`), and TurboQuant KV compression (`arXiv:2504.19874`).
-- **Speculative Decoding:** TreeSpark (`arXiv:2609.22098`), PCTree (`arXiv:2608.02123`), AdaSpark (`arXiv:2610.05774`), SuffixDecoding (`arXiv:2411.04975`).
-- **Bare-Metal GPU Pioneers:** `tinygrad` (`NV=1` `/dev/nvidia*`), `MaxAs`, `TuringAs`, `CuAssembler`, `alesha-pro/llm.asm`, Jia et al. (`arXiv:1804.06826`).
+- **Soviet & Russian Mathematical & Computing Lineage:**
+  - **Balanced Ternary & Signed-Digit Arithmetic:** N. P. Brusentsov, S. L. Sobolev, & E. A. Zhogolev (*Setun*, MSU, 1958–1965) → native 2-bit `{-1, 0, +1}` `sm_70` SASS kernels and balanced signed-digit `MXFP4` planes.
+  - **Carry-Free Modular Arithmetic:** I. Ya. Akushskii & D. I. Yuditskii (*Machine Arithmetic in Residue Classes*, 1968) → carry-free integer superaccumulators (`BinnedAcc16`/`BinnedAcc24`) and Ozaki-II RNS/CRT limb contracts.
+  - **Morphable-Precision & Tagged Architectures:** M. A. Kartsev (M-10 [1973] / M-13 [1984], NIIVK) and V. S. Burtsev & B. A. Babayan (*Elbrus-1/2*, ITMiVT, 1978–1985) → multi-format bare-metal execution (`2-bit`, `IQ2_XXS`, `MXFP4`, `FP8`, `BF16`) and per-token `HIGH`/`LOW` KV provenance tagging (`dyalith-shield`).
+  - **Analysis, Coding, Probability & Control:** L. M. Bregman (*Zh. Vychisl. Mat. Mat. Fiz.*, 1967 — iterative KL/Sinkhorn projections in `hc_sinkhorn.rs`), G. A. Kabatyanskii & V. I. Levenshtein (*Probl. Peredachi Inf.*, 1978 — spherical/$E_8$ packing bounds in `IQ2_XXS` & `TurboQuant`), A. N. Tikhonov (*Doklady AN SSSR*, 1963 — regularized Mahalanobis inversion), V. Vovk, A. Gammerman, & G. Shafer (*Algorithmic Learning in a Random World*, 2005 — Split Conformal calibration in `dyalith-shield`), A. A. Markov (*Kazan*, 1906 — `DSpark`/`PCTree` Markov draft heads), V. M. Glushkov (1962) & A. P. Ershov (1958) (static machine-code verification & finite automata), and L. V. Kantorovich (1939/1948 — makespan CPU/PCIe scheduling).
+- **Exact Arithmetic & Tensor Core Math:** U. Kulisch (2013), P. Ahrens, J. Demmel, & H. D. Nguyen (*ACM TOMS*, 2020 — ReproBLAS), S. Collange et al. (*ExBLAS*, 2015), K. Ozaki et al. (*Numerical Algorithms*, 2012), Ootomo et al., FP4 radix-13 (`arXiv:2608.06812`), M. Fasi & N. J. Higham (2021), Khattak & Mikaitis (`arXiv:2512.07004`), R. Sinkhorn & P. Knopp (1967).
+- **Model Architecture & Ultra-Long Context:** DeepSeek-V4.1-Flash CED/CSA2/DSpark/Engram (`arXiv:2609.19969`), YOCO (`arXiv:2405.05254`), and TurboQuant 3-bit Lloyd-Max + 1-bit WHT-QJL (`arXiv:2504.19874`).
+- **Speculative Decoding & MoE Caching:** `TreeSpark` (`arXiv:2609.22098`), `UniVer` (`arXiv:2605.04543`), `Traversal Verification` (`arXiv:2505.12398`), `PCTree` (`arXiv:2608.02123`), `SwiftSpec` (`arXiv:2506.11309`), `AdaSpark` (`arXiv:2610.05774`), `CalTree-LR` (`arXiv:2612.31111`), `TETRIS` (`arXiv:2502.15197`), `SuffixDecoding` (`arXiv:2411.04975`); `SeqMoE` (`arXiv:2609.12978`), `Next-Use` (`arXiv:2611.15842`), `Ferry` (`arXiv:2612.14885`), trace replay (`arXiv:2608.07911`).
+- **Security & Bare-Metal GPU Pioneers:** `CaMeL`/`FIDES`, *Influence Is Not Authority* (`arXiv:2608.29942`), Abe & Lee (`arXiv:2612.34443`), O. Ledoit & M. Wolf (*J. Multivar. Anal.*, 2004); Z. Jia et al. (`arXiv:1804.06826`), `tinygrad` (`NV=1`), `MaxAs`, `TuringAs`, `CuAssembler`, `alesha-pro/llm.asm`.
 
 ---
 

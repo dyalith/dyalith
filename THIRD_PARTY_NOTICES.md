@@ -42,19 +42,34 @@ repository conform to the following upstream specifications and open-source proj
 
 ## 4. Published Standards & Academic Algorithms (Clean-Room Implementations)
 
-All cryptographic, serialization, quantization, and inference algorithms in this repository
-are implemented from scratch in pure Rust from public specifications and research papers:
+All cryptographic, serialization, quantization, security, and inference algorithms in this
+repository are implemented from scratch in pure Rust from public specifications and research
+papers. See [`FOUNDATIONS.md`](FOUNDATIONS.md) for the full crate-by-crate scientific
+bibliography (including the Soviet & Russian mathematical and computing lineage).
 
 - **FIPS 180-4 SHA-256** (`crates/dyalith-brain/src/brain_store.rs`)
 - **RFC 8259 JSON** (`crates/dyalith-core/src/json.rs`)
 - **FNV-1a 64-bit hash** (`crates/dyalith-shield/src/plan.rs`)
-- **Kulisch / Ozaki / ReproBLAS / ExBLAS exact summation** (`crates/dyalith-exact-moe/`)
-- **TurboQuant (`arXiv:2504.19874`)** 3-bit Lloyd-Max + 1-bit WHT-QJL KV compression
-  (`crates/dyalith-kv/src/kv_store.rs`)
-- **TreeSpark (`arXiv:2609.22098`) / SuffixDecoding (`arXiv:2411.04975`)** speculative
-  decoding (`crates/dyalith-sampling/`, `crates/dyalith-engine/`)
-- **Volta `sm_70` ISA references:** Jia et al. (`arXiv:1804.06826`), `tinygrad`,
-  `MaxAs`, `TuringAs`, `CuAssembler`, and `alesha-pro/llm.asm`.
+- **Balanced ternary (`{-1, 0, +1}`) & carry-free arithmetic lineage:** Brusentsov, Sobolev,
+  & Zhogolev (*Setun*, MSU, 1958–1965); Akushskii & Yuditskii (*Machine Arithmetic in Residue
+  Classes*, 1968); Kartsev (M-10/M-13, 1973–1984); Kulisch (2013); Ahrens, Demmel, & Nguyen
+  (*ACM TOMS*, 2020); Collange et al. (*ExBLAS*, 2015); Ozaki et al. (*Numerical Algorithms*,
+  2012); FP4 radix-13 (`arXiv:2608.06812`) (`crates/dyalith-isa-sm70/`, `crates/dyalith-exact-moe/`).
+- **Convex projection, spherical coding & statistical calibration:** Bregman (*Zh. Vychisl.
+  Mat. Mat. Fiz.*, 1967) & Sinkhorn–Knopp (1967) (`hc_sinkhorn.rs`); Kabatyanskii &
+  Levenshtein (*Probl. Peredachi Inf.*, 1978) & TurboQuant (`arXiv:2504.19874`) (`iq2_lut.rs`,
+  `kv_store.rs`); Tikhonov (*Doklady AN SSSR*, 1963) & Ledoit–Wolf (2004) (`probe.rs`);
+  Vovk, Gammerman, & Shafer (*Algorithmic Learning in a Random World*, 2005) & Burtsev–Babayan
+  tagged-integrity lineage (`dyalith-shield/`).
+- **Speculative decoding, caching & security:** Markov (1906), `TreeSpark`
+  (`arXiv:2609.22098`), `UniVer` (`arXiv:2605.04543`), `PCTree` (`arXiv:2608.02123`),
+  `SwiftSpec` (`arXiv:2506.11309`), `AdaSpark` (`arXiv:2610.05774`), `CalTree-LR`
+  (`arXiv:2612.31111`), `TETRIS` (`arXiv:2502.15197`), `SuffixDecoding` (`arXiv:2411.04975`),
+  `SeqMoE` (`arXiv:2609.12978`), `Next-Use` (`arXiv:2611.15842`), `Ferry`
+  (`arXiv:2612.14885`), `arXiv:2608.29942`, `arXiv:2612.34443`.
+- **Volta `sm_70` ISA & static verification references:** Glushkov (1962), Ershov (1958),
+  Jia et al. (`arXiv:1804.06826`), `tinygrad`, `MaxAs`, `TuringAs`, `CuAssembler`, and
+  `alesha-pro/llm.asm`.
 
 ## 5. License Template Attribution
 
