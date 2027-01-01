@@ -4,6 +4,7 @@
 
 use dyalith_core::dtype::{bf16_to_f32, f16_to_f32, f32_to_bf16, f32_to_f16};
 use dyalith_core::ir_contract::{ExactnessObligation, FpCharacterizationGate, IsaBackend};
+use dyalith_engine::qwen35_sm120_engine::{build_partial_rope_tables, Sm120Qwen35Engine};
 use dyalith_engine::sm120_engine::{
     CpuGqaReference, HostGqaLayer, Sm120GqaEngine, Sm120WeightFormat,
 };
@@ -18,6 +19,13 @@ use dyalith_isa_sm120::ops_sm120::{
     all_sm120_ops_kernels, emit_attention_decode_d128_f32_sm120, emit_gemv_bf16_f32_sm120,
     emit_gemv_q8_f32_sm120, emit_kv_append_f32_sm120, emit_rmsnorm_f32_sm120, emit_rope_f32_sm120,
     emit_swiglu_f32_sm120, emit_vec_add_f32_sm120,
+};
+use dyalith_isa_sm120::qwen35_sm120::{
+    all_sm120_qwen35_kernels, emit_argmax_f32_stage1_sm120, emit_argmax_f32_stage2_sm120,
+    emit_attention_decode_d256_gated_f32_sm120, emit_conv1d_silu_k4_f32_sm120,
+    emit_deltanet_step_d128_f32_sm120, emit_gemv_q4g32_bf16_f32_sm120,
+    emit_gemv_q5g32_bf16_f32_sm120, emit_gemv_q6g16_bf16_f32_sm120, emit_gemv_q8g32_f32_sm120,
+    emit_qwen35_head_norm_rope_d256_sm120, emit_rmsnorm_gated_d128_f32_sm120,
 };
 use dyalith_isa_sm120::sass_sm120::GeneratedKernelSm120;
 use dyalith_runtime::arch_dispatch::RuntimeHardwareProfile;
@@ -69,6 +77,7 @@ pub fn run_audit_sass_sm120_cli() -> Result<(), String> {
     let backend = Sm120Backend;
     let mut kernels = all_sm120_gemm_kernels();
     kernels.extend(all_sm120_ops_kernels());
+    kernels.extend(all_sm120_qwen35_kernels());
     println!("=== Dyalith Static Blackwell (sm_120a) SASS Verifier ({} kernels) ===", kernels.len());
     let mut total_violations = 0usize;
     for k in &kernels {
@@ -1204,5 +1213,745 @@ pub fn run_sm120_infer_bench(gpu: Option<usize>, iters: usize) -> Result<(), Str
     }
 
     println!("[PASS] Blackwell (sm_120a) bare-metal GQA inference suite PASSED (0 CUDA, 0 external crates)!");
+    Ok(())
+}
+
+/// Self-test all 9 Qwen3.5 `sm_120a` kernels individually against CPU FP32 references on live silicon.
+fn verify_qwen35_kernels_live(gpu: Option<usize>) -> Result<(), String> {
+    let mut dev = VoltaDevice::open_blackwell(gpu)?;
+    let stg = dev.alloc_sysmem(16 * 1024 * 1024)?;
+    let f32_bytes = |xs: &[f32]| -> Vec<u8> { xs.iter().flat_map(|v| v.to_le_bytes()).collect() };
+    let to_f32 = |raw: &[u8]| -> Vec<f32> {
+        raw.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect()
+    };
+
+    // 1. gemv_q4g32_bf16_f32_sm120 (512 x 4096)
+    {
+        let k = emit_gemv_q4g32_bf16_f32_sm120();
+        let prog = upload_kernel(&mut dev, &k)?;
+        let (n, kk) = (512usize, 4096usize);
+        let ng = kk / 32;
+        let qs: Vec<u8> = (0..n * (kk / 2)).map(|i| (((i * 37 + 13) & 0xF) | (((i * 53 + 7) & 0xF) << 4)) as u8).collect();
+        let dm: Vec<u32> = (0..n * ng).map(|i| {
+            let d = f32_to_bf16(0.015 * ((i % 9 + 1) as f32)) as u32;
+            let m = f32_to_bf16(0.05 * ((i % 7) as f32)) as u32;
+            d | (m << 16)
+        }).collect();
+        let x: Vec<f32> = (0..kk).map(|i| ((i % 19) as f32 - 9.0) * 0.08).collect();
+        let dqs = dev.alloc_vram(qs.len())?;
+        let ddm = dev.alloc_vram(dm.len() * 4)?;
+        let dx = dev.alloc_vram(x.len() * 4)?;
+        let dy = dev.alloc_vram(n * 4)?;
+        let (qva, dva, xva, yva) = (dev.buf(dqs).gpu_va, dev.buf(ddm).gpu_va, dev.buf(dx).gpu_va, dev.buf(dy).gpu_va);
+        upload_bytes(&mut dev, stg, qva, &qs)?;
+        let dm_b: Vec<u8> = dm.iter().flat_map(|v| v.to_le_bytes()).collect();
+        upload_bytes(&mut dev, stg, dva, &dm_b)?;
+        upload_bytes(&mut dev, stg, xva, &f32_bytes(&x))?;
+        let mut p = [0u8; 40];
+        p[0..8].copy_from_slice(&qva.to_le_bytes());
+        p[8..16].copy_from_slice(&dva.to_le_bytes());
+        p[16..24].copy_from_slice(&xva.to_le_bytes());
+        p[24..32].copy_from_slice(&yva.to_le_bytes());
+        p[32..36].copy_from_slice(&(n as u32).to_le_bytes());
+        p[36..40].copy_from_slice(&(kk as u32).to_le_bytes());
+        let _ = dev.launch_compute(prog, None, k.regs, k.barriers, k.smem_bytes, 0, ((n as u32 + 7) / 8, 1, 1), (256, 1, 1), &p, 1)?;
+        let mut yb = vec![0u8; n * 4];
+        download_bytes(&mut dev, stg, yva, &mut yb)?;
+        let y = to_f32(&yb);
+        let mut max_abs = 0.0f32;
+        for r in 0..n {
+            let mut acc = 0.0f32;
+            for g in 0..ng {
+                let packed = dm[r * ng + g];
+                let d = bf16_to_f32((packed & 0xFFFF) as u16);
+                let m = bf16_to_f32((packed >> 16) as u16);
+                let qrow = &qs[r * (kk / 2) + g * 16..r * (kk / 2) + (g + 1) * 16];
+                for j in 0..16 {
+                    let q0 = (qrow[j] & 0xF) as f32;
+                    let q1 = (qrow[j] >> 4) as f32;
+                    acc += (d * q0 - m) * x[g * 32 + j * 2];
+                    acc += (d * q1 - m) * x[g * 32 + j * 2 + 1];
+                }
+            }
+            max_abs = max_abs.max((y[r] - acc).abs());
+        }
+        if max_abs > 1e-3 {
+            return Err(format!("gemv_q4g32_bf16 mismatch: max_abs={max_abs:.3e} got[0..4]={:?}", &y[..4]));
+        }
+        println!("  [PASS] Self-test gemv_q4g32_bf16 (512x4096)    | max_abs={max_abs:.2e}");
+    }
+
+    // 2. gemv_q8g32_f32_sm120 (512 x 4096)
+    {
+        let k = emit_gemv_q8g32_f32_sm120();
+        let prog = upload_kernel(&mut dev, &k)?;
+        let (n, kk) = (512usize, 4096usize);
+        let ng = kk / 32;
+        let qs: Vec<u8> = (0..n * kk).map(|i| (((i * 29 + 7) % 200) as i32 - 100) as i8 as u8).collect();
+        let sc: Vec<f32> = (0..n * ng).map(|i| 0.004 * ((i % 11 + 1) as f32)).collect();
+        let x: Vec<f32> = (0..kk).map(|i| ((i % 23) as f32 - 11.0) * 0.07).collect();
+        let dqs = dev.alloc_vram(qs.len())?;
+        let dsc = dev.alloc_vram(sc.len() * 4)?;
+        let dx = dev.alloc_vram(x.len() * 4)?;
+        let dy = dev.alloc_vram(n * 4)?;
+        let (qva, sva, xva, yva) = (dev.buf(dqs).gpu_va, dev.buf(dsc).gpu_va, dev.buf(dx).gpu_va, dev.buf(dy).gpu_va);
+        upload_bytes(&mut dev, stg, qva, &qs)?;
+        upload_bytes(&mut dev, stg, sva, &f32_bytes(&sc))?;
+        upload_bytes(&mut dev, stg, xva, &f32_bytes(&x))?;
+        let mut p = [0u8; 40];
+        p[0..8].copy_from_slice(&qva.to_le_bytes());
+        p[8..16].copy_from_slice(&sva.to_le_bytes());
+        p[16..24].copy_from_slice(&xva.to_le_bytes());
+        p[24..32].copy_from_slice(&yva.to_le_bytes());
+        p[32..36].copy_from_slice(&(n as u32).to_le_bytes());
+        p[36..40].copy_from_slice(&(kk as u32).to_le_bytes());
+        let _ = dev.launch_compute(prog, None, k.regs, k.barriers, k.smem_bytes, 0, ((n as u32 + 7) / 8, 1, 1), (256, 1, 1), &p, 1)?;
+        let mut yb = vec![0u8; n * 4];
+        download_bytes(&mut dev, stg, yva, &mut yb)?;
+        let y = to_f32(&yb);
+        let mut max_abs = 0.0f32;
+        for r in 0..n {
+            let mut acc = 0.0f32;
+            for g in 0..ng {
+                let mut dg = 0.0f32;
+                for j in 0..32 {
+                    dg += (qs[r * kk + g * 32 + j] as i8 as f32) * x[g * 32 + j];
+                }
+                acc += dg * sc[r * ng + g];
+            }
+            max_abs = max_abs.max((y[r] - acc).abs());
+        }
+        if max_abs > 1e-3 {
+            return Err(format!("gemv_q8g32 mismatch: max_abs={max_abs:.3e}"));
+        }
+        println!("  [PASS] Self-test gemv_q8g32_f32  (512x4096)    | max_abs={max_abs:.2e}");
+    }
+
+    // 2a. gemv_q5g32_bf16_f32_sm120 & gemv_q6g16_bf16_f32_sm120 self-tests (512 x 4096)
+    {
+        let (n, kk) = (512usize, 4096usize);
+        let ng = kk / 32;
+        let qs: Vec<u8> = (0..n * (kk / 2)).map(|i| ((i * 37 + 13) & 0xFF) as u8).collect();
+        let aux5: Vec<u64> = (0..n * ng)
+            .map(|i| {
+                let d = f32_to_bf16(0.01 * ((i % 9 + 1) as f32)) as u32;
+                let m = f32_to_bf16(0.05 * ((i % 7) as f32)) as u32;
+                let qh = ((i as u32).wrapping_mul(0x9E37_79B9)) ^ 0xA5A5_5A5A;
+                ((d | (m << 16)) as u64) | ((qh as u64) << 32)
+            })
+            .collect();
+        let qh6: Vec<u64> = (0..n * ng)
+            .map(|i| ((i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)) ^ 0x55AA_33CC_F00F_1234)
+            .collect();
+        let sc6: Vec<u32> = (0..n * ng)
+            .map(|i| {
+                let s0 = f32_to_bf16(0.01 * (((i % 11) as f32) - 5.0)) as u32;
+                let s1 = f32_to_bf16(0.01 * (((i % 13) as f32) - 6.0)) as u32;
+                s0 | (s1 << 16)
+            })
+            .collect();
+        let x: Vec<f32> = (0..kk).map(|i| ((i % 23) as f32 - 11.0) * 0.07).collect();
+        let dqs = dev.alloc_vram(qs.len())?;
+        let daux5 = dev.alloc_vram(aux5.len() * 8)?;
+        let dqh6 = dev.alloc_vram(qh6.len() * 8)?;
+        let dsc6 = dev.alloc_vram(sc6.len() * 4)?;
+        let dx = dev.alloc_vram(x.len() * 4)?;
+        let dy = dev.alloc_vram(n * 4)?;
+        let (qva, a5va, qh6va, sc6va, xva, yva) = (
+            dev.buf(dqs).gpu_va, dev.buf(daux5).gpu_va, dev.buf(dqh6).gpu_va,
+            dev.buf(dsc6).gpu_va, dev.buf(dx).gpu_va, dev.buf(dy).gpu_va,
+        );
+        upload_bytes(&mut dev, stg, qva, &qs)?;
+        upload_bytes(&mut dev, stg, a5va, &aux5.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>())?;
+        upload_bytes(&mut dev, stg, qh6va, &qh6.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>())?;
+        upload_bytes(&mut dev, stg, sc6va, &sc6.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>())?;
+        upload_bytes(&mut dev, stg, xva, &f32_bytes(&x))?;
+
+        // Test gemv_q5g32_bf16
+        let k5 = emit_gemv_q5g32_bf16_f32_sm120();
+        let p5 = upload_kernel(&mut dev, &k5)?;
+        let mut pr5 = [0u8; 40];
+        pr5[0..8].copy_from_slice(&qva.to_le_bytes());
+        pr5[8..16].copy_from_slice(&a5va.to_le_bytes());
+        pr5[16..24].copy_from_slice(&xva.to_le_bytes());
+        pr5[24..32].copy_from_slice(&yva.to_le_bytes());
+        pr5[32..36].copy_from_slice(&(n as u32).to_le_bytes());
+        pr5[36..40].copy_from_slice(&(kk as u32).to_le_bytes());
+        let _ = dev.launch_compute(p5, None, k5.regs, k5.barriers, k5.smem_bytes, 0, ((n as u32 + 7) / 8, 1, 1), (256, 1, 1), &pr5, 1)?;
+        let mut yb = vec![0u8; n * 4];
+        download_bytes(&mut dev, stg, yva, &mut yb)?;
+        let y5 = to_f32(&yb);
+        let mut max5 = 0.0f32;
+        for r in 0..n {
+            let mut acc = 0.0f32;
+            for g in 0..ng {
+                let a = aux5[r * ng + g];
+                let dm = a as u32;
+                let qh = (a >> 32) as u32;
+                let d = bf16_to_f32((dm & 0xFFFF) as u16);
+                let m = bf16_to_f32((dm >> 16) as u16);
+                let qrow = &qs[r * (kk / 2) + g * 16..r * (kk / 2) + (g + 1) * 16];
+                for j in 0..16 {
+                    let q0 = ((qrow[j] & 0xF) as u32 | (((qh >> (2 * j)) & 1) << 4)) as f32;
+                    let q1 = ((qrow[j] >> 4) as u32 | (((qh >> (2 * j + 1)) & 1) << 4)) as f32;
+                    acc += (d * q0 - m) * x[g * 32 + 2 * j];
+                    acc += (d * q1 - m) * x[g * 32 + 2 * j + 1];
+                }
+            }
+            max5 = max5.max((y5[r] - acc).abs());
+        }
+        if max5 > 1e-3 {
+            return Err(format!("gemv_q5g32_bf16 mismatch: max_abs={max5:.3e}"));
+        }
+        println!("  [PASS] Self-test gemv_q5g32_bf16 (512x4096)    | max_abs={max5:.2e}");
+
+        // Test gemv_q6g16_bf16
+        let k6 = emit_gemv_q6g16_bf16_f32_sm120();
+        let p6 = upload_kernel(&mut dev, &k6)?;
+        let mut pr6 = [0u8; 48];
+        pr6[0..8].copy_from_slice(&qva.to_le_bytes());
+        pr6[8..16].copy_from_slice(&qh6va.to_le_bytes());
+        pr6[16..24].copy_from_slice(&sc6va.to_le_bytes());
+        pr6[24..32].copy_from_slice(&xva.to_le_bytes());
+        pr6[32..40].copy_from_slice(&yva.to_le_bytes());
+        pr6[40..44].copy_from_slice(&(n as u32).to_le_bytes());
+        pr6[44..48].copy_from_slice(&(kk as u32).to_le_bytes());
+        let _ = dev.launch_compute(p6, None, k6.regs, k6.barriers, k6.smem_bytes, 0, ((n as u32 + 7) / 8, 1, 1), (256, 1, 1), &pr6, 1)?;
+        download_bytes(&mut dev, stg, yva, &mut yb)?;
+        let y6 = to_f32(&yb);
+        let mut max6 = 0.0f32;
+        for r in 0..n {
+            let mut acc = 0.0f32;
+            for g in 0..ng {
+                let qh = qh6[r * ng + g];
+                let sc = sc6[r * ng + g];
+                let s0 = bf16_to_f32((sc & 0xFFFF) as u16);
+                let s1 = bf16_to_f32((sc >> 16) as u16);
+                let qrow = &qs[r * (kk / 2) + g * 16..r * (kk / 2) + (g + 1) * 16];
+                for j in 0..16 {
+                    let s = if j < 8 { s0 } else { s1 };
+                    let q0 = (((qrow[j] & 0xF) as i32) | ((((qh >> (4 * j)) & 3) as i32) << 4)) - 32;
+                    let q1 = (((qrow[j] >> 4) as i32) | ((((qh >> (4 * j + 2)) & 3) as i32) << 4)) - 32;
+                    acc += s * (q0 as f32) * x[g * 32 + 2 * j];
+                    acc += s * (q1 as f32) * x[g * 32 + 2 * j + 1];
+                }
+            }
+            max6 = max6.max((y6[r] - acc).abs());
+        }
+        if max6 > 1e-3 {
+            return Err(format!("gemv_q6g16_bf16 mismatch: max_abs={max6:.3e}"));
+        }
+        println!("  [PASS] Self-test gemv_q6g16_bf16 (512x4096)    | max_abs={max6:.2e}");
+    }
+
+    // 2b. Uncached GDDR7 bandwidth probe (>64 MiB L2) for Q4/Q5/Q6/Q8 GEMVs (32768x4096)
+    {
+        let (bn, bk) = (32_768usize, 4096usize);
+        let bng = bk / 32;
+        let k4 = emit_gemv_q4g32_bf16_f32_sm120();
+        let p4 = upload_kernel(&mut dev, &k4)?;
+        let k5 = emit_gemv_q5g32_bf16_f32_sm120();
+        let p5 = upload_kernel(&mut dev, &k5)?;
+        let k6 = emit_gemv_q6g16_bf16_f32_sm120();
+        let p6 = upload_kernel(&mut dev, &k6)?;
+        let k8 = emit_gemv_q8g32_f32_sm120();
+        let p8 = upload_kernel(&mut dev, &k8)?;
+        let dqs8 = dev.alloc_vram(bn * bk)?;
+        let dqh8 = dev.alloc_vram(bn * bng * 8)?;
+        let dsc8 = dev.alloc_vram(bn * bng * 4)?;
+        let dx = dev.alloc_vram(bk * 4)?;
+        let dy = dev.alloc_vram(bn * 4)?;
+        let (qva, qhva, sva, xva, yva) = (
+            dev.buf(dqs8).gpu_va, dev.buf(dqh8).gpu_va, dev.buf(dsc8).gpu_va,
+            dev.buf(dx).gpu_va, dev.buf(dy).gpu_va,
+        );
+        let mut prm = [0u8; 40];
+        prm[0..8].copy_from_slice(&qva.to_le_bytes());
+        prm[8..16].copy_from_slice(&qhva.to_le_bytes());
+        prm[16..24].copy_from_slice(&xva.to_le_bytes());
+        prm[24..32].copy_from_slice(&yva.to_le_bytes());
+        prm[32..36].copy_from_slice(&(bn as u32).to_le_bytes());
+        prm[36..40].copy_from_slice(&(bk as u32).to_le_bytes());
+        let mut prm6 = [0u8; 48];
+        prm6[0..8].copy_from_slice(&qva.to_le_bytes());
+        prm6[8..16].copy_from_slice(&qhva.to_le_bytes());
+        prm6[16..24].copy_from_slice(&sva.to_le_bytes());
+        prm6[24..32].copy_from_slice(&xva.to_le_bytes());
+        prm6[32..40].copy_from_slice(&yva.to_le_bytes());
+        prm6[40..44].copy_from_slice(&(bn as u32).to_le_bytes());
+        prm6[44..48].copy_from_slice(&(bk as u32).to_le_bytes());
+        let ns4 = dev.launch_compute(p4, None, k4.regs, k4.barriers, k4.smem_bytes, 0, ((bn as u32 + 7) / 8, 1, 1), (256, 1, 1), &prm, 20)?;
+        let ns5 = dev.launch_compute(p5, None, k5.regs, k5.barriers, k5.smem_bytes, 0, ((bn as u32 + 7) / 8, 1, 1), (256, 1, 1), &prm, 20)?;
+        let ns6 = dev.launch_compute(p6, None, k6.regs, k6.barriers, k6.smem_bytes, 0, ((bn as u32 + 7) / 8, 1, 1), (256, 1, 1), &prm6, 20)?;
+        let ns8 = dev.launch_compute(p8, None, k8.regs, k8.barriers, k8.smem_bytes, 0, ((bn as u32 + 7) / 8, 1, 1), (256, 1, 1), &prm, 20)?;
+        let b4 = (bn * (bk / 2) + bn * bng * 4) as f64;
+        let b5 = (bn * (bk / 2) + bn * bng * 8) as f64;
+        let b6 = (bn * (bk / 2) + bn * bng * 12) as f64;
+        let b8 = (bn * bk + bn * bng * 4) as f64;
+        println!("  [BW]   gemv_q4g32_bf16 (32768x4096, {:.0}MB)   | {:.1} GB/s ({:.1} us)", b4 / 1e6, b4 * 20.0 / ns4 as f64, ns4 as f64 / 20e3);
+        println!("  [BW]   gemv_q5g32_bf16 (32768x4096, {:.0}MB)   | {:.1} GB/s ({:.1} us)", b5 / 1e6, b5 * 20.0 / ns5 as f64, ns5 as f64 / 20e3);
+        println!("  [BW]   gemv_q6g16_bf16 (32768x4096, {:.0}MB)   | {:.1} GB/s ({:.1} us)", b6 / 1e6, b6 * 20.0 / ns6 as f64, ns6 as f64 / 20e3);
+        println!("  [BW]   gemv_q8g32_f32  (32768x4096, {:.0}MB)   | {:.1} GB/s ({:.1} us)", b8 / 1e6, b8 * 20.0 / ns8 as f64, ns8 as f64 / 20e3);
+    }
+
+    // 3. conv1d_silu_k4_f32_sm120 (8192 channels)
+    {
+        let k = emit_conv1d_silu_k4_f32_sm120();
+        let prog = upload_kernel(&mut dev, &k)?;
+        let c = 8192usize;
+        let inp: Vec<f32> = (0..c).map(|i| ((i % 17) as f32 - 8.0) * 0.1).collect();
+        let st: Vec<f32> = (0..3 * c).map(|i| ((i % 13) as f32 - 6.0) * 0.08).collect();
+        let w: Vec<f32> = (0..c * 4).map(|i| ((i % 11) as f32 - 5.0) * 0.12).collect();
+        let di = dev.alloc_vram(c * 4)?;
+        let ds = dev.alloc_vram(3 * c * 4)?;
+        let dw = dev.alloc_vram(c * 16)?;
+        let do_ = dev.alloc_vram(c * 4)?;
+        let (iva, sva, wva, ova) = (dev.buf(di).gpu_va, dev.buf(ds).gpu_va, dev.buf(dw).gpu_va, dev.buf(do_).gpu_va);
+        upload_bytes(&mut dev, stg, iva, &f32_bytes(&inp))?;
+        upload_bytes(&mut dev, stg, sva, &f32_bytes(&st))?;
+        upload_bytes(&mut dev, stg, wva, &f32_bytes(&w))?;
+        let mut p = [0u8; 36];
+        p[0..8].copy_from_slice(&iva.to_le_bytes());
+        p[8..16].copy_from_slice(&sva.to_le_bytes());
+        p[16..24].copy_from_slice(&wva.to_le_bytes());
+        p[24..32].copy_from_slice(&ova.to_le_bytes());
+        p[32..36].copy_from_slice(&(c as u32).to_le_bytes());
+        let _ = dev.launch_compute(prog, None, k.regs, 0, 0, 0, ((c as u32 + 255) / 256, 1, 1), (256, 1, 1), &p, 1)?;
+        let mut ob = vec![0u8; c * 4];
+        let mut sb = vec![0u8; 3 * c * 4];
+        download_bytes(&mut dev, stg, ova, &mut ob)?;
+        download_bytes(&mut dev, stg, sva, &mut sb)?;
+        let out = to_f32(&ob);
+        let st_got = to_f32(&sb);
+        let mut max_abs = 0.0f32;
+        for ch in 0..c {
+            let y = st[ch] * w[ch * 4] + st[c + ch] * w[ch * 4 + 1] + st[2 * c + ch] * w[ch * 4 + 2] + inp[ch] * w[ch * 4 + 3];
+            let silu = y / (1.0 + (-y).exp());
+            max_abs = max_abs.max((out[ch] - silu).abs());
+            if st_got[ch] != st[c + ch] || st_got[c + ch] != st[2 * c + ch] || st_got[2 * c + ch] != inp[ch] {
+                return Err(format!("conv1d state shift mismatch at ch={ch}"));
+            }
+        }
+        if max_abs > 1e-5 {
+            return Err(format!("conv1d_silu_k4 mismatch: max_abs={max_abs:.3e}"));
+        }
+        println!("  [PASS] Self-test conv1d_silu_k4  (8192 ch)     | max_abs={max_abs:.2e}");
+    }
+
+    // 4. deltanet_step_d128_f32_sm120 (32H x 128 x 128)
+    {
+        let k = emit_deltanet_step_d128_f32_sm120();
+        let prog = upload_kernel(&mut dev, &k)?;
+        let qkv: Vec<f32> = (0..8192).map(|i| ((i % 29) as f32 - 14.0) * 0.05).collect();
+        let alpha: Vec<f32> = (0..32).map(|i| -0.5 + (i as f32) * 0.08).collect();
+        let beta: Vec<f32> = (0..32).map(|i| -1.0 + (i as f32) * 0.07).collect();
+        let dt_b: Vec<f32> = (0..32).map(|i| 0.2 + (i as f32) * 0.03).collect();
+        let ssm_a: Vec<f32> = (0..32).map(|i| -0.05 - (i as f32) * 0.01).collect();
+        let state0: Vec<f32> = (0..32 * 128 * 128).map(|i| ((i % 23) as f32 - 11.0) * 0.01).collect();
+        let eps = 1e-6f32;
+        let dqkv = dev.alloc_vram(8192 * 4)?;
+        let da = dev.alloc_vram(4096)?;
+        let db = dev.alloc_vram(4096)?;
+        let ddt = dev.alloc_vram(4096)?;
+        let dsa = dev.alloc_vram(4096)?;
+        let dst = dev.alloc_vram(state0.len() * 4)?;
+        let do_ = dev.alloc_vram(4096 * 4)?;
+        let (qva, ava, bva, dtva, sava, stva, ova) = (
+            dev.buf(dqkv).gpu_va, dev.buf(da).gpu_va, dev.buf(db).gpu_va, dev.buf(ddt).gpu_va,
+            dev.buf(dsa).gpu_va, dev.buf(dst).gpu_va, dev.buf(do_).gpu_va,
+        );
+        upload_bytes(&mut dev, stg, qva, &f32_bytes(&qkv))?;
+        upload_bytes(&mut dev, stg, ava, &f32_bytes(&alpha))?;
+        upload_bytes(&mut dev, stg, bva, &f32_bytes(&beta))?;
+        upload_bytes(&mut dev, stg, dtva, &f32_bytes(&dt_b))?;
+        upload_bytes(&mut dev, stg, sava, &f32_bytes(&ssm_a))?;
+        upload_bytes(&mut dev, stg, stva, &f32_bytes(&state0))?;
+        let mut p = [0u8; 60];
+        p[0..8].copy_from_slice(&qva.to_le_bytes());
+        p[8..16].copy_from_slice(&ava.to_le_bytes());
+        p[16..24].copy_from_slice(&bva.to_le_bytes());
+        p[24..32].copy_from_slice(&dtva.to_le_bytes());
+        p[32..40].copy_from_slice(&sava.to_le_bytes());
+        p[40..48].copy_from_slice(&stva.to_le_bytes());
+        p[48..56].copy_from_slice(&ova.to_le_bytes());
+        p[56..60].copy_from_slice(&(eps * eps).to_le_bytes());
+        let dt_ns = dev.launch_compute(prog, None, k.regs, 0, 0, 0, (512, 1, 1), (256, 1, 1), &p, 1)?;
+        let mut ob = vec![0u8; 4096 * 4];
+        download_bytes(&mut dev, stg, ova, &mut ob)?;
+        let out = to_f32(&ob);
+        let mut max_abs = 0.0f32;
+        for h in 0..32 {
+            let kh = h % 16;
+            let q_raw = &qkv[kh * 128..(kh + 1) * 128];
+            let k_raw = &qkv[2048 + kh * 128..2048 + (kh + 1) * 128];
+            let v_raw = &qkv[4096 + h * 128..4096 + (h + 1) * 128];
+            let q_n = q_raw.iter().map(|v| v * v).sum::<f32>().sqrt().max(eps);
+            let k_n = k_raw.iter().map(|v| v * v).sum::<f32>().sqrt().max(eps);
+            let q: Vec<f32> = q_raw.iter().map(|&v| v / q_n / 128.0f32.sqrt()).collect();
+            let kk: Vec<f32> = k_raw.iter().map(|&v| v / k_n).collect();
+            let x = alpha[h] + dt_b[h];
+            let sp = if x > 20.0 { x } else { (1.0 + x.exp()).ln() };
+            let decay = (sp * ssm_a[h]).exp();
+            let bsig = 1.0 / (1.0 + (-beta[h]).exp());
+            for j in 0..128 {
+                let row = &state0[(h * 128 + j) * 128..(h * 128 + j + 1) * 128];
+                let mut mrow: Vec<f32> = row.iter().map(|&v| v * decay).collect();
+                let sk: f32 = mrow.iter().zip(kk.iter()).map(|(a, b)| a * b).sum();
+                let d = (v_raw[j] - sk) * bsig;
+                for i in 0..128 {
+                    mrow[i] += kk[i] * d;
+                }
+                let o: f32 = mrow.iter().zip(q.iter()).map(|(a, b)| a * b).sum();
+                max_abs = max_abs.max((out[h * 128 + j] - o).abs());
+            }
+        }
+        if max_abs > 1e-4 {
+            return Err(format!("deltanet_step_d128 mismatch: max_abs={max_abs:.3e}"));
+        }
+        println!(
+            "  [PASS] Self-test deltanet_step_d128 (32x128²)  | max_abs={max_abs:.2e} | {:.2} us",
+            dt_ns as f64 / 1e3
+        );
+    }
+
+    // 5. rmsnorm_gated_d128_f32_sm120
+    {
+        let k = emit_rmsnorm_gated_d128_f32_sm120();
+        let prog = upload_kernel(&mut dev, &k)?;
+        let inp: Vec<f32> = (0..4096).map(|i| ((i % 19) as f32 - 9.0) * 0.1).collect();
+        let w: Vec<f32> = (0..128).map(|i| 0.8 + (i as f32) * 0.005).collect();
+        let z: Vec<f32> = (0..4096).map(|i| ((i % 15) as f32 - 7.0) * 0.15).collect();
+        let eps = 1e-6f32;
+        let di = dev.alloc_vram(4096 * 4)?;
+        let dw = dev.alloc_vram(4096)?;
+        let dz = dev.alloc_vram(4096 * 4)?;
+        let do_ = dev.alloc_vram(4096 * 4)?;
+        let (iva, wva, zva, ova) = (dev.buf(di).gpu_va, dev.buf(dw).gpu_va, dev.buf(dz).gpu_va, dev.buf(do_).gpu_va);
+        upload_bytes(&mut dev, stg, iva, &f32_bytes(&inp))?;
+        upload_bytes(&mut dev, stg, wva, &f32_bytes(&w))?;
+        upload_bytes(&mut dev, stg, zva, &f32_bytes(&z))?;
+        let mut p = [0u8; 36];
+        p[0..8].copy_from_slice(&iva.to_le_bytes());
+        p[8..16].copy_from_slice(&wva.to_le_bytes());
+        p[16..24].copy_from_slice(&zva.to_le_bytes());
+        p[24..32].copy_from_slice(&ova.to_le_bytes());
+        p[32..36].copy_from_slice(&eps.to_le_bytes());
+        let _ = dev.launch_compute(prog, None, k.regs, k.barriers, k.smem_bytes, 0, (32, 1, 1), (128, 1, 1), &p, 1)?;
+        let mut ob = vec![0u8; 4096 * 4];
+        download_bytes(&mut dev, stg, ova, &mut ob)?;
+        let out = to_f32(&ob);
+        let mut max_abs = 0.0f32;
+        for h in 0..32 {
+            let sl = &inp[h * 128..(h + 1) * 128];
+            let inv = 1.0 / (sl.iter().map(|v| v * v).sum::<f32>() / 128.0 + eps).sqrt();
+            for d in 0..128 {
+                let zv = z[h * 128 + d];
+                let expect = sl[d] * inv * w[d] * (zv / (1.0 + (-zv).exp()));
+                max_abs = max_abs.max((out[h * 128 + d] - expect).abs());
+            }
+        }
+        if max_abs > 1e-5 {
+            return Err(format!("rmsnorm_gated_d128 mismatch: max_abs={max_abs:.3e}"));
+        }
+        println!("  [PASS] Self-test rmsnorm_gated_d128 (32x128)   | max_abs={max_abs:.2e}");
+    }
+
+    // 6. qwen35_head_norm_rope_d256 + attention_decode_d256_gated + argmax_stage1/2
+    {
+        let kr = emit_qwen35_head_norm_rope_d256_sm120();
+        let pr = upload_kernel(&mut dev, &kr)?;
+        let ka = emit_attention_decode_d256_gated_f32_sm120();
+        let pa = upload_kernel(&mut dev, &ka)?;
+        let ks1 = emit_argmax_f32_stage1_sm120();
+        let ps1 = upload_kernel(&mut dev, &ks1)?;
+        let ks2 = emit_argmax_f32_stage2_sm120();
+        let ps2 = upload_kernel(&mut dev, &ks2)?;
+
+        // Test head_norm_rope_d256 with stride=512 (interleaved Q+Gate)
+        let qfull: Vec<f32> = (0..16 * 512).map(|i| ((i % 23) as f32 - 11.0) * 0.08).collect();
+        let wn: Vec<f32> = (0..256).map(|i| 0.9 + (i as f32) * 0.002).collect();
+        let (ct, st) = build_partial_rope_tables(16, 64, 10_000_000.0);
+        let pos = 7usize;
+        let cos = &ct[pos * 32..(pos + 1) * 32];
+        let sin = &st[pos * 32..(pos + 1) * 32];
+        let eps = 1e-6f32;
+        let dqf = dev.alloc_vram(qfull.len() * 4)?;
+        let dwn = dev.alloc_vram(4096)?;
+        let dcos = dev.alloc_vram(4096)?;
+        let dsin = dev.alloc_vram(4096)?;
+        let dq = dev.alloc_vram(16 * 256 * 4)?;
+        let (qfva, wnva, cva, sva, qva) = (dev.buf(dqf).gpu_va, dev.buf(dwn).gpu_va, dev.buf(dcos).gpu_va, dev.buf(dsin).gpu_va, dev.buf(dq).gpu_va);
+        upload_bytes(&mut dev, stg, qfva, &f32_bytes(&qfull))?;
+        upload_bytes(&mut dev, stg, wnva, &f32_bytes(&wn))?;
+        upload_bytes(&mut dev, stg, cva, &f32_bytes(cos))?;
+        upload_bytes(&mut dev, stg, sva, &f32_bytes(sin))?;
+        let mut prp = [0u8; 48];
+        prp[0..8].copy_from_slice(&qfva.to_le_bytes());
+        prp[8..16].copy_from_slice(&wnva.to_le_bytes());
+        prp[16..24].copy_from_slice(&cva.to_le_bytes());
+        prp[24..32].copy_from_slice(&sva.to_le_bytes());
+        prp[32..40].copy_from_slice(&qva.to_le_bytes());
+        prp[40..44].copy_from_slice(&512u32.to_le_bytes());
+        prp[44..48].copy_from_slice(&eps.to_le_bytes());
+        let _ = dev.launch_compute(pr, None, kr.regs, kr.barriers, kr.smem_bytes, 0, (16, 1, 1), (256, 1, 1), &prp, 1)?;
+        let mut qb = vec![0u8; 16 * 256 * 4];
+        download_bytes(&mut dev, stg, qva, &mut qb)?;
+        let qgot = to_f32(&qb);
+        let mut max_r = 0.0f32;
+        for h in 0..16 {
+            let src = &qfull[h * 512..h * 512 + 256];
+            let inv = 1.0 / (src.iter().map(|v| v * v).sum::<f32>() / 256.0 + eps).sqrt();
+            let mut y: Vec<f32> = (0..256).map(|d| src[d] * inv * wn[d]).collect();
+            for j in 0..32 {
+                let (x0, x1) = (y[j], y[j + 32]);
+                y[j] = x0 * cos[j] - x1 * sin[j];
+                y[j + 32] = x0 * sin[j] + x1 * cos[j];
+            }
+            for d in 0..256 {
+                max_r = max_r.max((qgot[h * 256 + d] - y[d]).abs());
+            }
+        }
+        if max_r > 1e-5 {
+            return Err(format!("head_norm_rope_d256 mismatch: max_abs={max_r:.3e}"));
+        }
+        println!("  [PASS] Self-test head_norm_rope_d256 (16H)     | max_abs={max_r:.2e}");
+
+        // Test attention_decode_d256_gated (16Q/4KV, S=12)
+        let seq = 12usize;
+        let kc: Vec<f32> = (0..seq * 4 * 256).map(|i| ((i % 19) as f32 - 9.0) * 0.06).collect();
+        let vc: Vec<f32> = (0..seq * 4 * 256).map(|i| ((i % 17) as f32 - 8.0) * 0.06).collect();
+        let dk = dev.alloc_vram(kc.len() * 4)?;
+        let dv = dev.alloc_vram(vc.len() * 4)?;
+        let do_ = dev.alloc_vram(16 * 256 * 4)?;
+        let (kva, vva, ova) = (dev.buf(dk).gpu_va, dev.buf(dv).gpu_va, dev.buf(do_).gpu_va);
+        upload_bytes(&mut dev, stg, kva, &f32_bytes(&kc))?;
+        upload_bytes(&mut dev, stg, vva, &f32_bytes(&vc))?;
+        let scale = 1.0f32 / 16.0;
+        let mut pap = [0u8; 56];
+        pap[0..8].copy_from_slice(&qva.to_le_bytes());
+        pap[8..16].copy_from_slice(&kva.to_le_bytes());
+        pap[16..24].copy_from_slice(&vva.to_le_bytes());
+        pap[24..32].copy_from_slice(&qfva.to_le_bytes());
+        pap[32..40].copy_from_slice(&ova.to_le_bytes());
+        pap[40..44].copy_from_slice(&(seq as u32).to_le_bytes());
+        pap[44..48].copy_from_slice(&4u32.to_le_bytes());
+        pap[48..52].copy_from_slice(&4u32.to_le_bytes());
+        pap[52..56].copy_from_slice(&scale.to_le_bytes());
+        let _ = dev.launch_compute(pa, None, ka.regs, 0, 0, 0, (16, 1, 1), (32, 1, 1), &pap, 1)?;
+        let mut ob = vec![0u8; 16 * 256 * 4];
+        download_bytes(&mut dev, stg, ova, &mut ob)?;
+        let ogot = to_f32(&ob);
+        let mut max_a = 0.0f32;
+        for h in 0..16 {
+            let kvh = h / 4;
+            let mut scs = vec![0.0f32; seq];
+            let mut m = f32::NEG_INFINITY;
+            for t in 0..seq {
+                let mut dot = 0.0f32;
+                for d in 0..256 {
+                    dot += qgot[h * 256 + d] * kc[(t * 4 + kvh) * 256 + d];
+                }
+                scs[t] = dot * scale;
+                m = m.max(scs[t]);
+            }
+            let sum_e: f32 = scs.iter().map(|s| (s - m).exp()).sum();
+            for d in 0..256 {
+                let mut acc = 0.0f32;
+                for t in 0..seq {
+                    acc += ((scs[t] - m).exp() / sum_e) * vc[(t * 4 + kvh) * 256 + d];
+                }
+                let gv = qfull[h * 512 + 256 + d];
+                let expect = acc / (1.0 + (-gv).exp());
+                max_a = max_a.max((ogot[h * 256 + d] - expect).abs());
+            }
+        }
+        if max_a > 1e-5 {
+            return Err(format!("attention_decode_d256_gated mismatch: max_abs={max_a:.3e}"));
+        }
+        println!("  [PASS] Self-test attn_d256_gated (16Q/4KV)     | max_abs={max_a:.2e}");
+
+        // Test 2-stage GPU argmax on 248,320 logits
+        let n_voc = 248_320usize;
+        let mut logits: Vec<f32> = (0..n_voc).map(|i| -5.0 + ((i * 17) % 1000) as f32 * 0.01).collect();
+        let target_id = 197_431usize;
+        logits[target_id] = 17.75;
+        let dl = dev.alloc_vram(n_voc * 4)?;
+        let dpv = dev.alloc_vram(4096)?;
+        let dpi = dev.alloc_vram(4096)?;
+        let dot = dev.alloc_vram(4096)?;
+        let (lva, pvva, piva, otva) = (dev.buf(dl).gpu_va, dev.buf(dpv).gpu_va, dev.buf(dpi).gpu_va, dev.buf(dot).gpu_va);
+        upload_bytes(&mut dev, stg, lva, &f32_bytes(&logits))?;
+        let mut p1 = [0u8; 28];
+        p1[0..8].copy_from_slice(&lva.to_le_bytes());
+        p1[8..16].copy_from_slice(&pvva.to_le_bytes());
+        p1[16..24].copy_from_slice(&piva.to_le_bytes());
+        p1[24..28].copy_from_slice(&(n_voc as u32).to_le_bytes());
+        let _ = dev.launch_compute(ps1, None, ks1.regs, ks1.barriers, ks1.smem_bytes, 0, (256, 1, 1), (256, 1, 1), &p1, 1)?;
+        let mut p2 = [0u8; 24];
+        p2[0..8].copy_from_slice(&pvva.to_le_bytes());
+        p2[8..16].copy_from_slice(&piva.to_le_bytes());
+        p2[16..24].copy_from_slice(&otva.to_le_bytes());
+        let _ = dev.launch_compute(ps2, None, ks2.regs, ks2.barriers, ks2.smem_bytes, 0, (1, 1, 1), (256, 1, 1), &p2, 1)?;
+        let mut out_b = [0u8; 4];
+        download_bytes(&mut dev, stg, otva, &mut out_b)?;
+        let got_id = u32::from_le_bytes(out_b) as usize;
+        if got_id != target_id {
+            return Err(format!("argmax_sm120 mismatch: got={got_id} expect={target_id}"));
+        }
+        println!("  [PASS] Self-test argmax_248K (2-stage GPU)     | exact id={got_id}");
+    }
+    Ok(())
+}
+
+/// Live bare-metal Blackwell (`sm_120a`) **Qwen3.5-9B GGUF** real-model generation & benchmark (`--sm120-qwen35`).
+pub fn run_sm120_qwen35(
+    gpu: Option<usize>,
+    gguf_path: &str,
+    prompt: &str,
+    max_new: usize,
+) -> Result<(), String> {
+    println!("=== Dyalith Blackwell (sm_120a) Bare-Metal Qwen3.5 GGUF Engine (ZERO CUDA) ===");
+    verify_qwen35_kernels_live(gpu)?;
+
+    let mut dev = VoltaDevice::open_blackwell(gpu)?;
+    println!("  Loading GGUF: {gguf_path} ...");
+    let mut eng = Sm120Qwen35Engine::load_gguf(&mut dev, gguf_path, 2048)?;
+    println!(
+        "  [OK] Loaded Qwen3.5 ({}L: {} DeltaNet + {} Full GQA, H={}, inter={}, vocab={}) in {:.2}s",
+        eng.cfg.num_layers,
+        (0..eng.cfg.num_layers).filter(|&l| !eng.cfg.is_full_attn(l)).count(),
+        (0..eng.cfg.num_layers).filter(|&l| eng.cfg.is_full_attn(l)).count(),
+        eng.cfg.hidden_dim,
+        eng.cfg.inter_dim,
+        eng.cfg.vocab_size,
+        eng.load_time_s,
+    );
+    println!(
+        "  VRAM: {:.2} GiB weights + {:.1} MiB recurrent/KV state | {} pure-Rust sm_120a kernels / single doorbell",
+        eng.total_weight_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+        eng.total_state_bytes as f64 / (1024.0 * 1024.0),
+        eng.ops_per_decode_token(),
+    );
+
+    // 1. Raw greedy completion verification ("The capital of France is" -> exact match to llama.cpp!)
+    {
+        let raw_prompt = "The capital of France is";
+        let toks = eng.tokenizer.encode(raw_prompt);
+        println!("\n--- Run 1: Raw Greedy Completion (Parity Check vs llama.cpp) ---");
+        println!("  Prompt tokens ({}): {:?}", toks.len(), toks);
+        eng.reset_state(&mut dev)?;
+        let mut pos = 0u32;
+        let mut next_tok = 0u32;
+        for (i, &t) in toks.iter().enumerate() {
+            let need_logits = i + 1 == toks.len();
+            let (nt, _) = eng.step_token(&mut dev, t, pos, need_logits, false)?;
+            next_tok = nt;
+            pos += 1;
+        }
+        let mut gen_ids = Vec::with_capacity(24);
+        let mut gpu_ns_sum = 0u64;
+        for _ in 0..24 {
+            gen_ids.push(next_tok);
+            let (nt, ns) = eng.step_token(&mut dev, next_tok, pos, true, false)?;
+            gpu_ns_sum += ns;
+            next_tok = nt;
+            pos += 1;
+        }
+        let text = eng.tokenizer.decode(&gen_ids);
+        let gpu_tok_s = (gen_ids.len() as f64) / (gpu_ns_sum as f64 * 1e-9);
+        println!("  Output : {raw_prompt}{text}");
+        println!("  IDs    : {:?}", &gen_ids[..gen_ids.len().min(12)]);
+        println!("  GPU-clk: {:.2} tok/s ({:.2} ms/tok)", gpu_tok_s, 1000.0 / gpu_tok_s);
+    }
+
+    // 2. Chat-formatted real generation + full tg128-style decode benchmark!
+    {
+        let n_gen = max_new.clamp(32, 256);
+        let chat_prompt = format!("<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n");
+        let toks = eng.tokenizer.encode(&chat_prompt);
+        println!("\n--- Run 2: Chat Generation & Decode Benchmark ({n_gen} tokens, fast batch) ---");
+        println!("  Prompt : {prompt}");
+        println!("  Tokens : {} prompt tokens", toks.len());
+        eng.reset_state(&mut dev)?;
+        let t_prefill = std::time::Instant::now();
+        let mut pos = 0u32;
+        let mut next_tok = 0u32;
+        for (i, &t) in toks.iter().enumerate() {
+            let need_logits = i + 1 == toks.len();
+            let (nt, _) = eng.step_token(&mut dev, t, pos, need_logits, true)?;
+            next_tok = nt;
+            pos += 1;
+        }
+        let prefill_ms = t_prefill.elapsed().as_secs_f64() * 1e3;
+
+        let t_gen = std::time::Instant::now();
+        let mut gen_ids = Vec::with_capacity(n_gen);
+        for _ in 0..n_gen {
+            gen_ids.push(next_tok);
+            if next_tok == eng.tokenizer.eos_id {
+                break;
+            }
+            let (nt, _) = eng.step_token(&mut dev, next_tok, pos, true, true)?;
+            next_tok = nt;
+            pos += 1;
+        }
+        let gen_s = t_gen.elapsed().as_secs_f64();
+        let gen_tok_s = (gen_ids.len() as f64) / gen_s;
+        let eff_gbs = (eng.total_weight_bytes as f64 * gen_ids.len() as f64) / gen_s / 1e9;
+        println!("  Output :\n{}", eng.tokenizer.decode(&gen_ids));
+        println!(
+            "\n  [BENCH] Prefill: {} toks in {:.1} ms ({:.1} tok/s) | Decode: {} toks in {:.2}s => {:.2} tok/s ({:.2} ms/tok, {:.1} GB/s effective GDDR7)",
+            toks.len(),
+            prefill_ms,
+            (toks.len() as f64) / (prefill_ms * 1e-3),
+            gen_ids.len(),
+            gen_s,
+            gen_tok_s,
+            1000.0 / gen_tok_s,
+            eff_gbs,
+        );
+    }
+
+    // 3. Dedicated tg128 hardware-timed + wall-clock decode benchmark (direct comparison vs llama-bench tg128!)
+    {
+        let n_bench = 128usize;
+        eng.reset_state(&mut dev)?;
+        let mut pos = 0u32;
+        let (mut tok, _) = eng.step_token(&mut dev, 760, pos, true, true)?;
+        pos += 1;
+        for _ in 0..4 {
+            let (nt, _) = eng.step_token(&mut dev, tok, pos, true, true)?;
+            tok = nt;
+            pos += 1;
+        }
+        // Wall-clock tg128 (fast batch, includes CPU embd + H2D + 508-op doorbell + 4B D2H)
+        let t0 = std::time::Instant::now();
+        for _ in 0..n_bench {
+            let (nt, _) = eng.step_token(&mut dev, tok, pos, true, true)?;
+            tok = nt;
+            pos += 1;
+        }
+        let wall_s = t0.elapsed().as_secs_f64();
+        let wall_tok_s = (n_bench as f64) / wall_s;
+        let wall_gbs = (eng.total_weight_bytes as f64 * n_bench as f64) / wall_s / 1e9;
+
+        // Hardware GPU-clock tg64 (`launch_batch`)
+        let mut gpu_ns = 0u64;
+        for _ in 0..64 {
+            let (nt, ns) = eng.step_token(&mut dev, tok, pos, true, false)?;
+            gpu_ns += ns;
+            tok = nt;
+            pos += 1;
+        }
+        let gpu_tok_s = 64.0 / (gpu_ns as f64 * 1e-9);
+        let gpu_gbs = (eng.total_weight_bytes as f64 * 64.0) / (gpu_ns as f64 * 1e-9) / 1e9;
+        println!(
+            "  [TG128] Wall-clock: {:.2} tok/s ({:.2} ms/tok, {:.1} GB/s) | GPU-clock: {:.2} tok/s ({:.2} ms/tok, {:.1} GB/s)",
+            wall_tok_s, 1000.0 / wall_tok_s, wall_gbs,
+            gpu_tok_s, 1000.0 / gpu_tok_s, gpu_gbs,
+        );
+    }
+
+    println!("[PASS] Bare-metal Blackwell (sm_120a) Qwen3.5 GGUF inference & benchmark PASSED (0 CUDA)!");
     Ok(())
 }

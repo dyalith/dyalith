@@ -2137,6 +2137,7 @@ fn main() {
                 "  --sm120-suite                Run live Blackwell sm_120a Tensor Core suite (IMMA/HMMA/OMMA MXFP4)\n",
                 "  --sm120-ops                  Run live Blackwell sm_120a inference primitives & GDDR7 bandwidth suite\n",
                 "  --sm120-infer-bench          Run live Blackwell sm_120a GQA Transformer verify & 32L Llama-3-8B bench\n",
+                "  --sm120-qwen35 <GGUF>        Run real Qwen3.5 GGUF generation & tg128 benchmark on Blackwell (0 CUDA)\n",
                 "  --probe                      Enumerate GPUs directly via /dev/nvidiactl\n",
                 "  --print-systemd-unit         Print a ready-to-install systemd --user unit\n",
                 "  --export-cubin <PATH>        Emit standalone sm_70 ELF64 .cubin (zero ptxas)\n",
@@ -2279,6 +2280,10 @@ fn main() {
             "--sm120-suite" => mode = "sm120-suite".into(),
             "--sm120-ops" => mode = "sm120-ops".into(),
             "--sm120-infer-bench" => mode = "sm120-infer-bench".into(),
+            "--sm120-qwen35" => {
+                mode = "sm120-qwen35".into();
+                dump_path = next_arg(&args, &mut i, "--sm120-qwen35");
+            }
             "--pr6-prof" => mode = "pr6-prof".into(),
             "--pr7-live-bench" => mode = "pr7-live-bench".into(),
             "--pr7-numa-bench" => mode = "pr7-numa-bench".into(),
@@ -2460,6 +2465,7 @@ fn main() {
         "sm120-suite" => volta_tc_nocuda::sm120_bench::run_sm120_suite(gpu, iters),
         "sm120-ops" => volta_tc_nocuda::sm120_bench::run_sm120_ops_suite(gpu, iters),
         "sm120-infer-bench" => volta_tc_nocuda::sm120_bench::run_sm120_infer_bench(gpu, iters),
+        "sm120-qwen35" => volta_tc_nocuda::sm120_bench::run_sm120_qwen35(gpu, &dump_path, &prompt_text, maya.default_sampling.max_tokens),
         "pr6-prof" => volta_tc_nocuda::ds4_bench::run_pr6_prof(gpu),
         "pr7-live-bench" => volta_tc_nocuda::ds4_bench::run_pr7_live_bench(&maya),
         "pr7-numa-bench" => volta_tc_nocuda::ds4_bench::run_pr7_numa_bench(),
