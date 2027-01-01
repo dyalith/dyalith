@@ -3,10 +3,12 @@
 //!
 //! Endpoints:
 //! - `GET  /`                     Embedded zero-CDN dark WebUI
-//! - `GET  /health`               Liveness & Blackwell `sm_120a` engine metadata (`zero_cuda: true`)
+//! - `GET  /health`               Liveness & Blackwell `sm_120a` engine metadata (`zero_cuda: true`, `kv_format`)
 //! - `GET  /v1/models`            OpenAI model list with loaded GGUF model name & context length
 //! - `POST /v1/chat/completions`  OpenAI Chat Completions (SSE streaming + non-streaming,
-//!                                `reasoning_content`, OpenAI `prediction`, `SamDrafter`, `prompt_guard`)
+//!                                `reasoning_content`, zero-leak hold-back `tools` / `tool_calls`,
+//!                                multi-turn prefix KV + DeltaNet caching, OpenAI `prediction`,
+//!                                `SamDrafter`, `prompt_guard`)
 //! - `POST /v1/completions`       OpenAI Legacy Completions (SSE streaming + non-streaming)
 //! - `GET  /api/config`           Redacted `MayaConfig` JSON
 //! - `GET  /api/metrics`          Non-blocking `dyatop`-compatible telemetry snapshot
@@ -23,7 +25,9 @@ use std::time::{Duration, Instant};
 
 use dyalith_config::maya_config::{json_quote, MayaConfig, ReasoningEffort, SamplingParams};
 use dyalith_engine::ds4_engine::{ChatMessage, PromptInput, RECENT_REQUESTS_CAP};
-use dyalith_engine::qwen35_sm120_engine::{Qwen35SpecStats, Sm120Qwen35Engine};
+use dyalith_engine::qwen35_sm120_engine::{
+    Qwen35SpecStats, Sm120Qwen35Engine, Sm120StateSnapshot,
+};
 use dyalith_hal_nvrm::volta_dev::VoltaDevice;
 
 use crate::prompt_guard::{
@@ -36,38 +40,87 @@ use crate::server::{
     write_http_response, write_json, ActiveHttpConnGuard, DisconnectGuard, ACTIVE_HTTP_CONNS,
     MAX_CONCURRENT_HTTP_CONNS, REQ_COUNTER,
 };
+use crate::tool_stream_parser::{
+    format_qwen35_chat_history_with_thinking, ParsedStreamEvent, ParsedToolCall, QwenChatMessage,
+    ToolStreamParser,
+};
 use crate::webui::WEBUI_HTML;
+
+/// Default host-RAM prefix cache budget for Blackwell (`2 GiB`; override via `DYALITH_SM120_PREFIX_CACHE_MB`).
+const DEFAULT_SM120_PREFIX_CACHE_BYTES: usize = 2 * 1024 * 1024 * 1024;
+
+/// Format OpenAI `ChatMessage` turns + optional OpenAI `tools` JSON schemas into official Qwen3.5
+/// ChatML (`# Tools <tools>...</tools>`, `<tool_response>`, `<think>`), returning:
+/// `(full_prompt, root_end_byte, turn_prefix_end_byte)` where:
+/// - `root_end_byte`: byte offset right after `<|im_start|>system\n...<|im_end|>\n` (for root pinning)
+/// - `turn_prefix_end_byte`: byte offset right after `<|im_start|>assistant\n` before `<think>` (for multi-turn reuse)
+pub fn format_qwen35_chat_prompt_with_tools(
+    messages: &[ChatMessage],
+    tools: &[String],
+    enable_thinking: bool,
+) -> (String, Option<usize>, Option<usize>) {
+    let mut system_parts: Vec<&str> = Vec::new();
+    let mut q_msgs: Vec<QwenChatMessage> = Vec::with_capacity(messages.len());
+    let mut seen_non_sys = false;
+    for m in messages {
+        let is_sys =
+            m.role.eq_ignore_ascii_case("system") || m.role.eq_ignore_ascii_case("developer");
+        if is_sys && !seen_non_sys {
+            if !m.content.is_empty() {
+                system_parts.push(m.content.as_str());
+            }
+            continue;
+        }
+        seen_non_sys = true;
+        let role = if is_sys {
+            "system".to_string()
+        } else {
+            m.role.clone()
+        };
+        let tool_calls = m
+            .tool_calls
+            .iter()
+            .enumerate()
+            .map(|(idx, tc)| ParsedToolCall {
+                index: idx,
+                id: tc.id.clone(),
+                name: tc.name.clone(),
+                arguments: tc.arguments.clone(),
+            })
+            .collect();
+        q_msgs.push(QwenChatMessage {
+            role,
+            content: m.content.clone(),
+            reasoning_content: m.reasoning_content.clone(),
+            tool_calls,
+        });
+    }
+    let system_joined = if system_parts.is_empty() {
+        None
+    } else {
+        Some(system_parts.join("\n\n"))
+    };
+    let (prompt, root_end_byte) = format_qwen35_chat_history_with_thinking(
+        system_joined.as_deref(),
+        tools,
+        &q_msgs,
+        enable_thinking,
+    );
+    let think_suffix = if enable_thinking {
+        "<think>\n"
+    } else {
+        "<think>\n\n</think>\n\n"
+    };
+    let turn_prefix_end_byte = prompt
+        .strip_suffix(think_suffix)
+        .map(|prefix| prefix.len())
+        .filter(|&len| len > 0);
+    (prompt, root_end_byte, turn_prefix_end_byte)
+}
 
 /// Format OpenAI `ChatMessage` turns into Qwen3.5 ChatML (`<|im_start|>role\n...<|im_end|>\n`).
 pub fn format_qwen35_chat_prompt(messages: &[ChatMessage], enable_thinking: bool) -> String {
-    let mut out = String::with_capacity(512);
-    for m in messages {
-        let role = if m.role.eq_ignore_ascii_case("developer") {
-            "system"
-        } else {
-            m.role.as_str()
-        };
-        out.push_str("<|im_start|>");
-        out.push_str(role);
-        out.push('\n');
-        if role == "assistant" {
-            if let Some(ref rc) = m.reasoning_content {
-                if !rc.is_empty() {
-                    out.push_str("<think>\n");
-                    out.push_str(rc);
-                    out.push_str("\n</think>\n\n");
-                }
-            }
-        }
-        out.push_str(&m.content);
-        out.push_str("<|im_end|>\n");
-    }
-    if enable_thinking {
-        out.push_str("<|im_start|>assistant\n<think>\n");
-    } else {
-        out.push_str("<|im_start|>assistant\n<think>\n\n</think>\n\n");
-    }
-    out
+    format_qwen35_chat_prompt_with_tools(messages, &[], enable_thinking).0
 }
 
 /// Derive a clean OpenAI model identifier from a `.gguf` file path.
@@ -79,10 +132,175 @@ pub fn model_id_from_gguf_path(path: &Path) -> String {
         .to_string()
 }
 
+fn format_tool_call_json(tc: &ParsedToolCall, include_index: bool) -> String {
+    if include_index {
+        format!(
+            "{{\"index\":{},\"id\":{},\"type\":\"function\",\"function\":{{\"name\":{},\"arguments\":{}}}}}",
+            tc.index,
+            json_quote(&tc.id),
+            json_quote(&tc.name),
+            json_quote(&tc.arguments),
+        )
+    } else {
+        format!(
+            "{{\"id\":{},\"type\":\"function\",\"function\":{{\"name\":{},\"arguments\":{}}}}}",
+            json_quote(&tc.id),
+            json_quote(&tc.name),
+            json_quote(&tc.arguments),
+        )
+    }
+}
+
+struct Sm120PrefixEntry {
+    tenant_id: u64,
+    tokens: Vec<u32>,
+    snap: Arc<Sm120StateSnapshot>,
+    pinned: bool,
+    last_tick: u64,
+}
+
+/// Tenant-isolated host-RAM prefix checkpoint cache for Blackwell hybrid DeltaNet + GQA KV states.
+/// Pins shared `system + tools` roots and LRU-caches multi-turn conversation prefixes so Turn `N+1`
+/// skips re-prefilling prior context in ~2 ms PCIe Gen5 DMA restore.
+struct Sm120PrefixCache {
+    entries: Vec<Sm120PrefixEntry>,
+    max_bytes: usize,
+    tick: u64,
+    hits: u64,
+    reused_tokens_total: u64,
+}
+
+impl Sm120PrefixCache {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            entries: Vec::new(),
+            max_bytes,
+            tick: 0,
+            hits: 0,
+            reused_tokens_total: 0,
+        }
+    }
+
+    fn from_env() -> Self {
+        let bytes = std::env::var("DYALITH_SM120_PREFIX_CACHE_MB")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .map(|mb| mb.saturating_mul(1024 * 1024))
+            .unwrap_or(DEFAULT_SM120_PREFIX_CACHE_BYTES);
+        Self::new(bytes)
+    }
+
+    fn enabled(&self) -> bool {
+        self.max_bytes > 0
+    }
+
+    fn total_bytes(&self) -> usize {
+        self.entries.iter().map(|e| e.snap.byte_size()).sum()
+    }
+
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn has_exact(&self, tenant_id: u64, tokens: &[u32]) -> bool {
+        self.entries
+            .iter()
+            .any(|e| e.tenant_id == tenant_id && e.tokens == tokens)
+    }
+
+    /// Find the longest cached exact prefix strictly shorter than `prompt_tokens.len()`.
+    fn match_longest(
+        &mut self,
+        tenant_id: u64,
+        prompt_tokens: &[u32],
+    ) -> Option<(usize, Arc<Sm120StateSnapshot>)> {
+        if !self.enabled() {
+            return None;
+        }
+        let mut best_idx: Option<usize> = None;
+        let mut best_len = 0usize;
+        for (i, e) in self.entries.iter().enumerate() {
+            if e.tenant_id != tenant_id {
+                continue;
+            }
+            let n = e.tokens.len();
+            if n > best_len && n < prompt_tokens.len() && prompt_tokens[..n] == e.tokens[..] {
+                best_len = n;
+                best_idx = Some(i);
+            }
+        }
+        if let Some(i) = best_idx {
+            self.tick += 1;
+            self.entries[i].last_tick = self.tick;
+            self.hits += 1;
+            self.reused_tokens_total += best_len as u64;
+            return Some((best_len, Arc::clone(&self.entries[i].snap)));
+        }
+        None
+    }
+
+    fn insert(
+        &mut self,
+        tenant_id: u64,
+        tokens: Vec<u32>,
+        snap: Arc<Sm120StateSnapshot>,
+        pinned: bool,
+    ) {
+        if !self.enabled() || tokens.is_empty() {
+            return;
+        }
+        let snap_bytes = snap.byte_size();
+        if snap_bytes > self.max_bytes {
+            return;
+        }
+        self.tick += 1;
+        if let Some(existing) = self
+            .entries
+            .iter_mut()
+            .find(|e| e.tenant_id == tenant_id && e.tokens == tokens)
+        {
+            existing.snap = snap;
+            existing.pinned |= pinned;
+            existing.last_tick = self.tick;
+            return;
+        }
+        self.entries.push(Sm120PrefixEntry {
+            tenant_id,
+            tokens,
+            snap,
+            pinned,
+            last_tick: self.tick,
+        });
+        while self.total_bytes() > self.max_bytes && self.entries.len() > 1 {
+            let victim = self
+                .entries
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| !e.pinned)
+                .min_by_key(|(_, e)| e.last_tick)
+                .map(|(i, _)| i)
+                .or_else(|| {
+                    self.entries
+                        .iter()
+                        .enumerate()
+                        .min_by_key(|(_, e)| e.last_tick)
+                        .map(|(i, _)| i)
+                });
+            match victim {
+                Some(i) => {
+                    self.entries.remove(i);
+                }
+                None => break,
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 struct Sm120RecentReq {
     req_id: u64,
     prompt_tokens: usize,
+    prefix_reuse: usize,
     prefill_tok_s: f64,
     ttft_ms: f64,
     gen_tok: usize,
@@ -96,12 +314,14 @@ struct Sm120RecentReq {
 
 impl Sm120RecentReq {
     fn to_json(&self) -> String {
+        let prefill_tok = self.prompt_tokens.saturating_sub(self.prefix_reuse);
         format!(
-            "{{\"req_id\":{},\"slot\":0,\"ctx_pos\":{},\"prompt_tokens\":{},\"prefix_reuse\":0,\"prefill_tok\":{},\"prefill_tok_s\":{:.2},\"ttft_ms\":{:.2},\"gen_tok\":{},\"think_tok\":0,\"decode_tok_s\":{:.2},\"dspark_accept\":{:.2},\"suffix_hits\":{},\"copy_draft_tok\":0,\"coupled\":false,\"reasoning_effort\":{},\"reasoning_budget\":0,\"gpu_hit\":1.0,\"cold_per_l\":0.0,\"temp\":{:.2},\"status\":{}}}",
+            "{{\"req_id\":{},\"slot\":0,\"ctx_pos\":{},\"prompt_tokens\":{},\"prefix_reuse\":{},\"prefill_tok\":{},\"prefill_tok_s\":{:.2},\"ttft_ms\":{:.2},\"gen_tok\":{},\"think_tok\":0,\"decode_tok_s\":{:.2},\"dspark_accept\":{:.2},\"suffix_hits\":{},\"copy_draft_tok\":0,\"coupled\":false,\"reasoning_effort\":{},\"reasoning_budget\":0,\"gpu_hit\":1.0,\"cold_per_l\":0.0,\"temp\":{:.2},\"status\":{}}}",
             self.req_id,
             self.prompt_tokens + self.gen_tok,
             self.prompt_tokens,
-            self.prompt_tokens,
+            self.prefix_reuse,
+            prefill_tok,
             self.prefill_tok_s,
             self.ttft_ms,
             self.gen_tok,
@@ -118,11 +338,17 @@ impl Sm120RecentReq {
 struct Sm120MetricsState {
     started_at: Instant,
     active_requests: AtomicU64,
+    queued_requests: AtomicU64,
     total_requests: AtomicU64,
     aborted_requests: AtomicU64,
     total_tokens_generated: AtomicU64,
     total_prefill_tokens: AtomicU64,
     total_spec_steps: AtomicU64,
+    total_tool_calls: AtomicU64,
+    sys_prefix_hits: AtomicU64,
+    prefix_tokens_reused: AtomicU64,
+    prefix_cache_entries: AtomicU64,
+    prefix_cache_bytes: AtomicU64,
     last_stats: Mutex<LastStats>,
     recent: Mutex<VecDeque<Sm120RecentReq>>,
 }
@@ -137,19 +363,27 @@ struct LastStats {
 }
 
 enum Sm120StreamMsg {
-    Delta { text: String, is_reasoning: bool },
+    ReasoningDelta(String),
+    ContentDelta(String),
+    ToolCall(ParsedToolCall),
     Done {
         finish_reason: String,
         reasoning_text: String,
         content_text: String,
+        tool_calls: Vec<ParsedToolCall>,
         stats: Qwen35SpecStats,
+        prefix_reused: usize,
     },
     Error(String),
 }
 
 struct Sm120Job {
     req_id: u64,
+    tenant_id: u64,
     prompt_text: String,
+    root_end_byte: Option<usize>,
+    turn_prefix_end_byte: Option<usize>,
+    parse_tools: bool,
     sampling: SamplingParams,
     use_spec: bool,
     start_in_think: bool,
@@ -163,6 +397,7 @@ struct Sm120ServerState {
     cfg: MayaConfig,
     model_id: String,
     arch_label: String,
+    kv_format_label: String,
     max_seq: usize,
     total_weight_bytes: usize,
     ops_per_tok: usize,
@@ -188,17 +423,24 @@ impl Sm120ServerState {
         let m = &self.metrics;
         let uptime = m.started_at.elapsed().as_secs_f64();
         let active = m.active_requests.load(Ordering::Relaxed);
+        let queued = m.queued_requests.load(Ordering::Relaxed);
         let total_req = m.total_requests.load(Ordering::Relaxed);
         let aborted = m.aborted_requests.load(Ordering::Relaxed);
         let total_gen = m.total_tokens_generated.load(Ordering::Relaxed);
         let total_pf = m.total_prefill_tokens.load(Ordering::Relaxed);
         let spec_steps = m.total_spec_steps.load(Ordering::Relaxed);
+        let tool_calls = m.total_tool_calls.load(Ordering::Relaxed);
+        let prefix_hits = m.sys_prefix_hits.load(Ordering::Relaxed);
+        let prefix_reused = m.prefix_tokens_reused.load(Ordering::Relaxed);
+        let prefix_entries = m.prefix_cache_entries.load(Ordering::Relaxed);
+        let prefix_bytes = m.prefix_cache_bytes.load(Ordering::Relaxed);
         let ls = m.last_stats.lock().unwrap();
         let (pg_flagged, pg_blocked) = prompt_guard_metrics();
         format!(
-            "{{\"uptime_sec\":{:.1},\"active_requests\":{},\"active_batch_size\":{},\"total_requests\":{},\"aborted_requests\":{},\"total_tokens_generated\":{},\"last_decode_tok_s\":{:.2},\"last_prefill_tok_s\":{:.2},\"last_ttft_ms\":{:.2},\"active_prefill_done\":0,\"active_prefill_total\":0,\"active_prefill_tok_s\":0.0,\"total_prefill_tokens\":{},\"last_reasoning_effort\":{},\"last_reasoning_budget\":0,\"last_dspark_avg_accept\":{:.2},\"total_suffix_hits\":{},\"total_loop_guard_triggers\":0,\"gpu_hit_rate\":1.0,\"avg_cold_experts_per_layer\":0.0,\"lru_resident\":1,\"lru_capacity\":1,\"slot_positions\":[0],\"cont_batch_steps\":0,\"tree_spec_steps\":{},\"tree_spec_avg_nodes\":0.0,\"tree_spec_avg_accept\":{:.2},\"warm_ced_inline_runs\":0,\"warm_ced_skipped_toks\":0,\"decode_jitter_p50_us\":0.0,\"decode_jitter_p99_us\":0.0,\"engram_ram_gib\":0.0,\"sys_prefix_hits\":0,\"kv_format\":\"fp32+deltanet\",\"max_context\":{},\"engine\":\"dyalith-sm120\",\"arch\":\"sm_120a\",\"gpu\":{},\"zero_cuda\":true,\"weight_bytes\":{},\"ops_per_tok\":{},\"prompt_guard_mode\":{},\"prompt_guard_flagged\":{},\"prompt_guard_blocked\":{}}}",
+            "{{\"uptime_sec\":{:.1},\"active_requests\":{},\"queued_requests\":{},\"active_batch_size\":{},\"total_requests\":{},\"aborted_requests\":{},\"total_tokens_generated\":{},\"last_decode_tok_s\":{:.2},\"last_prefill_tok_s\":{:.2},\"last_ttft_ms\":{:.2},\"active_prefill_done\":0,\"active_prefill_total\":0,\"active_prefill_tok_s\":0.0,\"total_prefill_tokens\":{},\"last_reasoning_effort\":{},\"last_reasoning_budget\":0,\"last_dspark_avg_accept\":{:.2},\"total_suffix_hits\":{},\"total_tool_calls\":{},\"total_loop_guard_triggers\":0,\"gpu_hit_rate\":1.0,\"avg_cold_experts_per_layer\":0.0,\"lru_resident\":1,\"lru_capacity\":1,\"slot_positions\":[0],\"cont_batch_steps\":0,\"tree_spec_steps\":{},\"tree_spec_avg_nodes\":0.0,\"tree_spec_avg_accept\":{:.2},\"warm_ced_inline_runs\":0,\"warm_ced_skipped_toks\":0,\"decode_jitter_p50_us\":0.0,\"decode_jitter_p99_us\":0.0,\"engram_ram_gib\":0.0,\"sys_prefix_hits\":{},\"prefix_tokens_reused\":{},\"prefix_cache_entries\":{},\"prefix_cache_bytes\":{},\"kv_format\":{},\"max_context\":{},\"engine\":\"dyalith-sm120\",\"arch\":\"sm_120a\",\"gpu\":{},\"zero_cuda\":true,\"weight_bytes\":{},\"ops_per_tok\":{},\"prompt_guard_mode\":{},\"prompt_guard_flagged\":{},\"prompt_guard_blocked\":{}}}",
             uptime,
             active,
+            queued,
             if active > 0 { 1 } else { 0 },
             total_req,
             aborted,
@@ -210,8 +452,14 @@ impl Sm120ServerState {
             json_quote(if ls.last_reasoning_effort.is_empty() { "none" } else { &ls.last_reasoning_effort }),
             ls.last_spec_accept,
             spec_steps,
+            tool_calls,
             spec_steps,
             ls.last_spec_accept,
+            prefix_hits,
+            prefix_reused,
+            prefix_entries,
+            prefix_bytes,
+            json_quote(&self.kv_format_label),
             self.max_seq,
             json_quote(&self.arch_label),
             self.total_weight_bytes,
@@ -223,10 +471,11 @@ impl Sm120ServerState {
     }
 }
 
-fn format_sm120_timings(st: &Qwen35SpecStats) -> String {
+fn format_sm120_timings(st: &Qwen35SpecStats, prefix_reused: usize) -> String {
     format!(
-        "{{\"prompt_n\":{},\"prompt_ms\":{:.2},\"prompt_per_second\":{:.2},\"predicted_n\":{},\"predicted_ms\":{:.2},\"predicted_per_second\":{:.2},\"ttft_ms\":{:.2},\"m1_steps\":{},\"spec_m16_steps\":{},\"spec_m32_steps\":{},\"rollbacks\":{},\"mean_tokens_per_step\":{:.2}}}",
+        "{{\"prompt_n\":{},\"prefix_reused_n\":{},\"prompt_ms\":{:.2},\"prompt_per_second\":{:.2},\"predicted_n\":{},\"predicted_ms\":{:.2},\"predicted_per_second\":{:.2},\"ttft_ms\":{:.2},\"m1_steps\":{},\"spec_m16_steps\":{},\"spec_m32_steps\":{},\"rollbacks\":{},\"mean_tokens_per_step\":{:.2}}}",
         st.prompt_tokens,
+        prefix_reused,
         st.prefill_ms,
         st.prefill_tok_s,
         st.generated_tokens,
@@ -241,14 +490,16 @@ fn format_sm120_timings(st: &Qwen35SpecStats) -> String {
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn format_sm120_chat_sse(
     id: &str,
     created: u64,
     model_id: &str,
     reasoning_delta: Option<&str>,
     content_delta: Option<&str>,
+    tool_call_delta: Option<&ParsedToolCall>,
     finish_reason: Option<&str>,
-    stats: Option<&Qwen35SpecStats>,
+    stats: Option<(&Qwen35SpecStats, usize)>,
 ) -> String {
     let mut delta_fields = Vec::new();
     if let Some(r) = reasoning_delta {
@@ -257,17 +508,21 @@ fn format_sm120_chat_sse(
     if let Some(c) = content_delta {
         delta_fields.push(format!("\"content\":{}", json_quote(c)));
     }
+    if let Some(tc) = tool_call_delta {
+        delta_fields.push(format!("\"tool_calls\":[{}]", format_tool_call_json(tc, true)));
+    }
     let fr = match finish_reason {
         Some(f) => json_quote(f),
         None => "null".to_string(),
     };
     let extra = match stats {
-        Some(st) => format!(
-            ",\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{}}},\"timings\":{}",
+        Some((st, prefix_reused)) => format!(
+            ",\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{},\"prompt_tokens_details\":{{\"cached_tokens\":{}}}}},\"timings\":{}",
             st.prompt_tokens,
             st.generated_tokens,
             st.prompt_tokens + st.generated_tokens,
-            format_sm120_timings(st),
+            prefix_reused,
+            format_sm120_timings(st, prefix_reused),
         ),
         None => String::new(),
     };
@@ -308,12 +563,15 @@ fn handle_sm120_connection(mut stream: TcpStream, state: Arc<Sm120ServerState>) 
     }
     if req.method == "GET" && req.path == "/health" {
         let uptime = state.metrics.started_at.elapsed().as_secs_f64();
+        let queued = state.metrics.queued_requests.load(Ordering::Relaxed);
         let body = format!(
-            "{{\"status\":\"ok\",\"engine\":\"dyalith-sm120\",\"arch\":\"sm_120a\",\"gpu\":{},\"model\":{},\"zero_cuda\":true,\"gpus\":1,\"max_context\":{},\"native_max_context\":{},\"kv_mode\":\"resident\",\"kv_format\":\"fp32+deltanet\",\"uptime_sec\":{:.1}}}",
+            "{{\"status\":\"ok\",\"engine\":\"dyalith-sm120\",\"arch\":\"sm_120a\",\"gpu\":{},\"model\":{},\"zero_cuda\":true,\"gpus\":1,\"max_context\":{},\"native_max_context\":{},\"kv_mode\":\"resident\",\"kv_format\":{},\"tools\":true,\"prefix_cache\":true,\"queued_requests\":{},\"uptime_sec\":{:.1}}}",
             json_quote(&state.arch_label),
             json_quote(&state.model_id),
             state.max_seq,
             state.max_seq,
+            json_quote(&state.kv_format_label),
+            queued,
             uptime,
         );
         write_json(&mut stream, 200, "OK", &cors, &body);
@@ -385,7 +643,8 @@ fn handle_sm120_connection(mut stream: TcpStream, state: Arc<Sm120ServerState>) 
             }
 
             let enable_thinking = !matches!(gen_req.reasoning_effort, ReasoningEffort::None);
-            let prompt_text = format_qwen35_chat_prompt(msgs, enable_thinking);
+            let (prompt_text, root_end_byte, turn_prefix_end_byte) =
+                format_qwen35_chat_prompt_with_tools(msgs, &gen_req.tools, enable_thinking);
             let req_seq = REQ_COUNTER.fetch_add(1, Ordering::Relaxed);
             let id = format!("chatcmpl-sm120-{req_seq}");
             let created = unix_ts();
@@ -394,7 +653,11 @@ fn handle_sm120_connection(mut stream: TcpStream, state: Arc<Sm120ServerState>) 
             let cancel = Arc::clone(&gen_req.cancel);
             let job = Sm120Job {
                 req_id: req_seq,
+                tenant_id: auth.tenant_id,
                 prompt_text,
+                root_end_byte,
+                turn_prefix_end_byte,
+                parse_tools: true,
                 sampling: gen_req.sampling,
                 use_spec,
                 start_in_think: enable_thinking,
@@ -410,7 +673,9 @@ fn handle_sm120_connection(mut stream: TcpStream, state: Arc<Sm120ServerState>) 
                 cancel: Arc::clone(&cancel),
                 tx,
             };
+            state.metrics.queued_requests.fetch_add(1, Ordering::Relaxed);
             if state.job_tx.lock().unwrap().send(job).is_err() {
+                state.metrics.queued_requests.fetch_sub(1, Ordering::Relaxed);
                 write_error(&mut stream, 503, "Service Unavailable", &cors, "GPU worker shut down");
                 return;
             }
@@ -419,12 +684,16 @@ fn handle_sm120_connection(mut stream: TcpStream, state: Arc<Sm120ServerState>) 
             if !is_stream {
                 while let Ok(msg) = rx.recv() {
                     match msg {
-                        Sm120StreamMsg::Delta { .. } => {}
+                        Sm120StreamMsg::ReasoningDelta(_)
+                        | Sm120StreamMsg::ContentDelta(_)
+                        | Sm120StreamMsg::ToolCall(_) => {}
                         Sm120StreamMsg::Done {
                             finish_reason,
                             reasoning_text,
                             content_text,
+                            tool_calls,
                             stats,
+                            prefix_reused,
                         } => {
                             disc_guard.disarm();
                             let rc_field = if reasoning_text.is_empty() {
@@ -432,18 +701,34 @@ fn handle_sm120_connection(mut stream: TcpStream, state: Arc<Sm120ServerState>) 
                             } else {
                                 format!(",\"reasoning_content\":{}", json_quote(&reasoning_text))
                             };
+                            let tc_field = if tool_calls.is_empty() {
+                                String::new()
+                            } else {
+                                let arr: Vec<String> = tool_calls
+                                    .iter()
+                                    .map(|tc| format_tool_call_json(tc, false))
+                                    .collect();
+                                format!(",\"tool_calls\":[{}]", arr.join(","))
+                            };
+                            let content_json = if content_text.trim().is_empty() && !tool_calls.is_empty() {
+                                "null".to_string()
+                            } else {
+                                json_quote(&content_text)
+                            };
                             let body = format!(
-                                "{{\"id\":{},\"object\":\"chat.completion\",\"created\":{},\"model\":{},\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":{}{}}},\"finish_reason\":{}}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{}}},\"timings\":{}}}",
+                                "{{\"id\":{},\"object\":\"chat.completion\",\"created\":{},\"model\":{},\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":{}{}{}}},\"finish_reason\":{}}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{},\"prompt_tokens_details\":{{\"cached_tokens\":{}}}}},\"timings\":{}}}",
                                 json_quote(&id),
                                 created,
                                 json_quote(&state.model_id),
-                                json_quote(&content_text),
+                                content_json,
                                 rc_field,
+                                tc_field,
                                 json_quote(&finish_reason),
                                 stats.prompt_tokens,
                                 stats.generated_tokens,
                                 stats.prompt_tokens + stats.generated_tokens,
-                                format_sm120_timings(&stats),
+                                prefix_reused,
+                                format_sm120_timings(&stats, prefix_reused),
                             );
                             write_json(&mut stream, 200, "OK", &cors, &body);
                             return;
@@ -472,22 +757,75 @@ fn handle_sm120_connection(mut stream: TcpStream, state: Arc<Sm120ServerState>) 
                     disc_guard.disarm();
                     return;
                 }
+                let role_line = format!(
+                    "data: {{\"id\":{},\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":{},\"choices\":[{{\"index\":0,\"delta\":{{\"role\":\"assistant\",\"content\":\"\"}},\"finish_reason\":null}}]}}\n\n",
+                    json_quote(&id),
+                    created,
+                    json_quote(&state.model_id),
+                );
+                if write_http_chunk(&mut stream, role_line.as_bytes()).is_err() || stream.flush().is_err() {
+                    cancel.store(true, Ordering::Relaxed);
+                    disc_guard.disarm();
+                    return;
+                }
                 let disarm_sig = disc_guard.disarm_signal();
                 let mut sent_eof = false;
                 while let Ok(msg) = rx.recv() {
                     match msg {
-                        Sm120StreamMsg::Delta { text, is_reasoning } => {
-                            let line = if is_reasoning {
-                                format_sm120_chat_sse(&id, created, &state.model_id, Some(&text), None, None, None)
-                            } else {
-                                format_sm120_chat_sse(&id, created, &state.model_id, None, Some(&text), None, None)
-                            };
+                        Sm120StreamMsg::ReasoningDelta(text) => {
+                            let line = format_sm120_chat_sse(
+                                &id,
+                                created,
+                                &state.model_id,
+                                Some(&text),
+                                None,
+                                None,
+                                None,
+                                None,
+                            );
                             if write_http_chunk(&mut stream, line.as_bytes()).is_err() || stream.flush().is_err() {
                                 cancel.store(true, Ordering::Relaxed);
                                 break;
                             }
                         }
-                        Sm120StreamMsg::Done { finish_reason, stats, .. } => {
+                        Sm120StreamMsg::ContentDelta(text) => {
+                            let line = format_sm120_chat_sse(
+                                &id,
+                                created,
+                                &state.model_id,
+                                None,
+                                Some(&text),
+                                None,
+                                None,
+                                None,
+                            );
+                            if write_http_chunk(&mut stream, line.as_bytes()).is_err() || stream.flush().is_err() {
+                                cancel.store(true, Ordering::Relaxed);
+                                break;
+                            }
+                        }
+                        Sm120StreamMsg::ToolCall(tc) => {
+                            let line = format_sm120_chat_sse(
+                                &id,
+                                created,
+                                &state.model_id,
+                                None,
+                                None,
+                                Some(&tc),
+                                None,
+                                None,
+                            );
+                            if write_http_chunk(&mut stream, line.as_bytes()).is_err() || stream.flush().is_err() {
+                                cancel.store(true, Ordering::Relaxed);
+                                break;
+                            }
+                        }
+                        Sm120StreamMsg::Done {
+                            finish_reason,
+                            stats,
+                            prefix_reused,
+                            ..
+                        } => {
                             DisconnectGuard::signal_disarm(&disarm_sig);
                             let line = format_sm120_chat_sse(
                                 &id,
@@ -495,8 +833,9 @@ fn handle_sm120_connection(mut stream: TcpStream, state: Arc<Sm120ServerState>) 
                                 &state.model_id,
                                 None,
                                 None,
+                                None,
                                 Some(&finish_reason),
-                                Some(&stats),
+                                Some((&stats, prefix_reused)),
                             );
                             let _ = write_http_chunk(&mut stream, line.as_bytes());
                             let _ = write_http_chunk(&mut stream, b"data: [DONE]\n\n");
@@ -552,7 +891,11 @@ fn handle_sm120_connection(mut stream: TcpStream, state: Arc<Sm120ServerState>) 
             let cancel = Arc::clone(&gen_req.cancel);
             let job = Sm120Job {
                 req_id: req_seq,
+                tenant_id: auth.tenant_id,
                 prompt_text,
+                root_end_byte: None,
+                turn_prefix_end_byte: None,
+                parse_tools: false,
                 sampling: gen_req.sampling,
                 use_spec,
                 start_in_think: false,
@@ -561,7 +904,9 @@ fn handle_sm120_connection(mut stream: TcpStream, state: Arc<Sm120ServerState>) 
                 cancel: Arc::clone(&cancel),
                 tx,
             };
+            state.metrics.queued_requests.fetch_add(1, Ordering::Relaxed);
             if state.job_tx.lock().unwrap().send(job).is_err() {
+                state.metrics.queued_requests.fetch_sub(1, Ordering::Relaxed);
                 write_error(&mut stream, 503, "Service Unavailable", &cors, "GPU worker shut down");
                 return;
             }
@@ -570,8 +915,16 @@ fn handle_sm120_connection(mut stream: TcpStream, state: Arc<Sm120ServerState>) 
             if !is_stream {
                 while let Ok(msg) = rx.recv() {
                     match msg {
-                        Sm120StreamMsg::Delta { .. } => {}
-                        Sm120StreamMsg::Done { finish_reason, content_text, stats, .. } => {
+                        Sm120StreamMsg::ReasoningDelta(_)
+                        | Sm120StreamMsg::ContentDelta(_)
+                        | Sm120StreamMsg::ToolCall(_) => {}
+                        Sm120StreamMsg::Done {
+                            finish_reason,
+                            content_text,
+                            stats,
+                            prefix_reused,
+                            ..
+                        } => {
                             disc_guard.disarm();
                             let body = format!(
                                 "{{\"id\":{},\"object\":\"text_completion\",\"created\":{},\"model\":{},\"choices\":[{{\"index\":0,\"text\":{},\"finish_reason\":{}}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{}}},\"timings\":{}}}",
@@ -583,7 +936,7 @@ fn handle_sm120_connection(mut stream: TcpStream, state: Arc<Sm120ServerState>) 
                                 stats.prompt_tokens,
                                 stats.generated_tokens,
                                 stats.prompt_tokens + stats.generated_tokens,
-                                format_sm120_timings(&stats),
+                                format_sm120_timings(&stats, prefix_reused),
                             );
                             write_json(&mut stream, 200, "OK", &cors, &body);
                             return;
@@ -615,7 +968,7 @@ fn handle_sm120_connection(mut stream: TcpStream, state: Arc<Sm120ServerState>) 
                 let mut sent_eof = false;
                 while let Ok(msg) = rx.recv() {
                     match msg {
-                        Sm120StreamMsg::Delta { text, .. } => {
+                        Sm120StreamMsg::ContentDelta(text) | Sm120StreamMsg::ReasoningDelta(text) => {
                             let line = format!(
                                 "data: {{\"id\":{},\"object\":\"text_completion\",\"created\":{},\"model\":{},\"choices\":[{{\"index\":0,\"text\":{},\"finish_reason\":null}}]}}\n\n",
                                 json_quote(&id),
@@ -628,7 +981,13 @@ fn handle_sm120_connection(mut stream: TcpStream, state: Arc<Sm120ServerState>) 
                                 break;
                             }
                         }
-                        Sm120StreamMsg::Done { finish_reason, stats, .. } => {
+                        Sm120StreamMsg::ToolCall(_) => {}
+                        Sm120StreamMsg::Done {
+                            finish_reason,
+                            stats,
+                            prefix_reused,
+                            ..
+                        } => {
                             DisconnectGuard::signal_disarm(&disarm_sig);
                             let line = format!(
                                 "data: {{\"id\":{},\"object\":\"text_completion\",\"created\":{},\"model\":{},\"choices\":[{{\"index\":0,\"text\":\"\",\"finish_reason\":{}}}],\"timings\":{}}}\n\n",
@@ -636,7 +995,7 @@ fn handle_sm120_connection(mut stream: TcpStream, state: Arc<Sm120ServerState>) 
                                 created,
                                 json_quote(&state.model_id),
                                 json_quote(&finish_reason),
-                                format_sm120_timings(&stats),
+                                format_sm120_timings(&stats, prefix_reused),
                             );
                             let _ = write_http_chunk(&mut stream, line.as_bytes());
                             let _ = write_http_chunk(&mut stream, b"data: [DONE]\n\n");
@@ -674,6 +1033,69 @@ fn handle_sm120_connection(mut stream: TcpStream, state: Arc<Sm120ServerState>) 
     }
 }
 
+/// Prepare GPU prefix state from host-RAM `Sm120PrefixCache` (restoring the longest matched prefix
+/// snapshot and pinning fresh `system + tools` / multi-turn checkpoints when beneficial).
+/// Returns `(cur_gpu_pos, prefix_reused_tokens, extra_prefill_ms)`.
+#[allow(clippy::too_many_arguments)]
+fn prepare_sm120_prefix(
+    eng: &mut Sm120Qwen35Engine,
+    dev: &mut VoltaDevice,
+    cache: &mut Sm120PrefixCache,
+    tenant_id: u64,
+    prompt_tokens: &[u32],
+    root_tok_len: Option<usize>,
+    turn_tok_len: Option<usize>,
+) -> Result<(usize, usize, f64), String> {
+    if !cache.enabled() {
+        return Ok((0, 0, 0.0));
+    }
+    let t0 = Instant::now();
+    let (mut cur_pos, reused) = if let Some((matched, snap)) = cache.match_longest(tenant_id, prompt_tokens) {
+        eng.restore_state_snapshot(dev, &snap)?;
+        (matched, matched)
+    } else {
+        eng.reset_state(dev)?;
+        (0, 0)
+    };
+
+    // Pin shared `system + tools` root when >= 32 tokens so new conversations skip system prefill.
+    if let Some(rlen) = root_tok_len {
+        if rlen >= 32
+            && rlen > cur_pos
+            && rlen < prompt_tokens.len()
+            && !cache.has_exact(tenant_id, &prompt_tokens[..rlen])
+        {
+            let _ = eng.prefill_tokens(dev, &prompt_tokens[cur_pos..rlen], cur_pos as u32, false, true)?;
+            if let Ok(rsnap) = eng.save_state_snapshot(dev, rlen) {
+                cache.insert(tenant_id, prompt_tokens[..rlen].to_vec(), Arc::new(rsnap), true);
+            }
+            cur_pos = rlen;
+        }
+    }
+
+    // Cache full multi-turn prefix right up to `<|im_start|>assistant\n` so Turn N+1 reuses 100% of prior history!
+    if let Some(tlen) = turn_tok_len {
+        let min_gain = if cur_pos == 0 { 16 } else { 8 };
+        if tlen >= cur_pos + min_gain
+            && tlen < prompt_tokens.len()
+            && !cache.has_exact(tenant_id, &prompt_tokens[..tlen])
+        {
+            let _ = eng.prefill_tokens(dev, &prompt_tokens[cur_pos..tlen], cur_pos as u32, false, true)?;
+            if let Ok(tsnap) = eng.save_state_snapshot(dev, tlen) {
+                cache.insert(tenant_id, prompt_tokens[..tlen].to_vec(), Arc::new(tsnap), false);
+            }
+            cur_pos = tlen;
+        }
+    }
+
+    let extra_ms = if cur_pos > 0 {
+        t0.elapsed().as_secs_f64() * 1e3
+    } else {
+        0.0
+    };
+    Ok((cur_pos, reused, extra_ms))
+}
+
 /// Boot the bare-metal Blackwell (`sm_120a`) `Sm120Qwen35Engine` on a dedicated GPU worker thread
 /// and run the multi-threaded OpenAI HTTP/1.1 + SSE + WebUI + `dyatop` server (0 CUDA, 0 crates).
 pub fn run_sm120_http_server(
@@ -685,7 +1107,7 @@ pub fn run_sm120_http_server(
     install_graceful_shutdown_handlers();
     let bind_addr = format!("{}:{}", cfg.host, cfg.port);
     let model_id = model_id_from_gguf_path(gguf_path);
-    let max_seq_clamped = max_seq.clamp(512, 32768);
+    let max_seq_clamped = max_seq.clamp(512, 131_072);
     let gguf_owned = gguf_path.to_path_buf();
 
     println!("=== Dyalith Blackwell (sm_120a) Pure-Rust OpenAI + SSE Server (ZERO CUDA, ZERO Crates) ===");
@@ -695,16 +1117,22 @@ pub fn run_sm120_http_server(
         cfg.use_dspark,
     );
 
-    let (ready_tx, ready_rx) = mpsc::channel::<Result<(String, usize, usize, f64), String>>();
+    let (ready_tx, ready_rx) = mpsc::channel::<Result<(String, String, usize, usize, f64), String>>();
     let (job_tx, job_rx) = mpsc::channel::<Sm120Job>();
     let metrics = Arc::new(Sm120MetricsState {
         started_at: Instant::now(),
         active_requests: AtomicU64::new(0),
+        queued_requests: AtomicU64::new(0),
         total_requests: AtomicU64::new(0),
         aborted_requests: AtomicU64::new(0),
         total_tokens_generated: AtomicU64::new(0),
         total_prefill_tokens: AtomicU64::new(0),
         total_spec_steps: AtomicU64::new(0),
+        total_tool_calls: AtomicU64::new(0),
+        sys_prefix_hits: AtomicU64::new(0),
+        prefix_tokens_reused: AtomicU64::new(0),
+        prefix_cache_entries: AtomicU64::new(0),
+        prefix_cache_bytes: AtomicU64::new(0),
         last_stats: Mutex::new(LastStats::default()),
         recent: Mutex::new(VecDeque::with_capacity(RECENT_REQUESTS_CAP)),
     });
@@ -729,9 +1157,18 @@ pub fn run_sm120_http_server(
             }
         };
         let ops_per_tok = eng.ops_per_decode_token();
-        let _ = ready_tx.send(Ok((arch_label, eng.total_weight_bytes, ops_per_tok, eng.load_time_s)));
+        let kv_format_label = eng.kv_format().as_str().to_string();
+        let mut prefix_cache = Sm120PrefixCache::from_env();
+        let _ = ready_tx.send(Ok((
+            arch_label,
+            kv_format_label,
+            eng.total_weight_bytes,
+            ops_per_tok,
+            eng.load_time_s,
+        )));
 
         while let Ok(job) = job_rx.recv() {
+            worker_metrics.queued_requests.fetch_sub(1, Ordering::Relaxed);
             if job.cancel.load(Ordering::Relaxed) {
                 worker_metrics.aborted_requests.fetch_add(1, Ordering::Relaxed);
                 continue;
@@ -754,30 +1191,159 @@ pub fn run_sm120_http_server(
                 worker_metrics.active_requests.fetch_sub(1, Ordering::Relaxed);
                 continue;
             }
+
+            let root_tok_len = job.root_end_byte.and_then(|b| {
+                let rids = eng.tokenizer.encode(&job.prompt_text[..b]);
+                if !rids.is_empty()
+                    && rids.len() < prompt_tokens.len()
+                    && prompt_tokens[..rids.len()] == rids[..]
+                {
+                    Some(rids.len())
+                } else {
+                    None
+                }
+            });
+            let turn_tok_len = job.turn_prefix_end_byte.and_then(|b| {
+                let tids = eng.tokenizer.encode(&job.prompt_text[..b]);
+                if !tids.is_empty()
+                    && tids.len() < prompt_tokens.len()
+                    && prompt_tokens[..tids.len()] == tids[..]
+                {
+                    Some(tids.len())
+                } else {
+                    None
+                }
+            });
+
+            let (cur_pos, prefix_reused, extra_prefix_ms) = match prepare_sm120_prefix(
+                &mut eng,
+                &mut dev,
+                &mut prefix_cache,
+                job.tenant_id,
+                &prompt_tokens,
+                root_tok_len,
+                turn_tok_len,
+            ) {
+                Ok(triple) => triple,
+                Err(e) => {
+                    worker_metrics.active_requests.fetch_sub(1, Ordering::Relaxed);
+                    let _ = job.tx.send(Sm120StreamMsg::Error(e));
+                    continue;
+                }
+            };
+            worker_metrics
+                .sys_prefix_hits
+                .store(prefix_cache.hits, Ordering::Relaxed);
+            worker_metrics
+                .prefix_tokens_reused
+                .store(prefix_cache.reused_tokens_total, Ordering::Relaxed);
+            worker_metrics
+                .prefix_cache_entries
+                .store(prefix_cache.len() as u64, Ordering::Relaxed);
+            worker_metrics
+                .prefix_cache_bytes
+                .store(prefix_cache.total_bytes() as u64, Ordering::Relaxed);
+
             let pred_tokens = job
                 .prediction_text
                 .as_deref()
                 .map(|s| eng.tokenizer.encode(s));
             let tx_stream = job.tx.clone();
-            let res = eng.generate_stream_sampled(
+            let mut tool_parser =
+                ToolStreamParser::with_call_id_prefix(format!("call_sm120_{}_", job.req_id));
+            let mut clean_reasoning = String::new();
+            let mut clean_content = String::new();
+            let mut tool_calls: Vec<ParsedToolCall> = Vec::new();
+            let parse_tools = job.parse_tools;
+            let wm_tc = Arc::clone(&worker_metrics);
+
+            let res = eng.generate_stream_sampled_from_prefix(
                 &mut dev,
                 &prompt_tokens,
+                cur_pos,
                 &job.sampling,
                 job.use_spec,
                 job.start_in_think,
                 pred_tokens.as_deref(),
                 &job.cancel,
                 |delta, is_reasoning| {
-                    let _ = tx_stream.send(Sm120StreamMsg::Delta {
-                        text: delta.to_string(),
-                        is_reasoning,
-                    });
+                    if delta.is_empty() {
+                        return;
+                    }
+                    if !parse_tools {
+                        if is_reasoning {
+                            clean_reasoning.push_str(delta);
+                            let _ = tx_stream.send(Sm120StreamMsg::ReasoningDelta(delta.to_string()));
+                        } else {
+                            clean_content.push_str(delta);
+                            let _ = tx_stream.send(Sm120StreamMsg::ContentDelta(delta.to_string()));
+                        }
+                        return;
+                    }
+                    if is_reasoning {
+                        clean_reasoning.push_str(delta);
+                        let _ = tx_stream.send(Sm120StreamMsg::ReasoningDelta(delta.to_string()));
+                    } else {
+                        for ev in tool_parser.push(delta) {
+                            match ev {
+                                ParsedStreamEvent::ContentDelta(s) => {
+                                    if !s.is_empty() {
+                                        clean_content.push_str(&s);
+                                        let _ = tx_stream.send(Sm120StreamMsg::ContentDelta(s));
+                                    }
+                                }
+                                ParsedStreamEvent::ReasoningDelta(s) => {
+                                    if !s.is_empty() {
+                                        clean_reasoning.push_str(&s);
+                                        let _ = tx_stream.send(Sm120StreamMsg::ReasoningDelta(s));
+                                    }
+                                }
+                                ParsedStreamEvent::ToolCallDelta(tc) => {
+                                    wm_tc.total_tool_calls.fetch_add(1, Ordering::Relaxed);
+                                    tool_calls.push(tc.clone());
+                                    let _ = tx_stream.send(Sm120StreamMsg::ToolCall(tc));
+                                }
+                            }
+                        }
+                    }
                 },
             );
 
             worker_metrics.active_requests.fetch_sub(1, Ordering::Relaxed);
             match res {
-                Ok((finish_reason, reasoning_text, content_text, stats)) => {
+                Ok((mut finish_reason, _raw_reason, _raw_content, mut stats)) => {
+                    if parse_tools {
+                        for ev in tool_parser.finish() {
+                            match ev {
+                                ParsedStreamEvent::ContentDelta(s) => {
+                                    if !s.is_empty() {
+                                        clean_content.push_str(&s);
+                                        let _ = job.tx.send(Sm120StreamMsg::ContentDelta(s));
+                                    }
+                                }
+                                ParsedStreamEvent::ReasoningDelta(s) => {
+                                    if !s.is_empty() {
+                                        clean_reasoning.push_str(&s);
+                                        let _ = job.tx.send(Sm120StreamMsg::ReasoningDelta(s));
+                                    }
+                                }
+                                ParsedStreamEvent::ToolCallDelta(tc) => {
+                                    worker_metrics.total_tool_calls.fetch_add(1, Ordering::Relaxed);
+                                    tool_calls.push(tc.clone());
+                                    let _ = job.tx.send(Sm120StreamMsg::ToolCall(tc));
+                                }
+                            }
+                        }
+                        if !tool_calls.is_empty() && finish_reason == "stop" {
+                            finish_reason = "tool_calls".to_string();
+                        }
+                    }
+                    // Include prefix restore + checkpoint prefill time in end-to-end TTFT!
+                    stats.prefill_ms += extra_prefix_ms;
+                    let uncached_toks = stats.prompt_tokens.saturating_sub(prefix_reused);
+                    stats.prefill_tok_s =
+                        (uncached_toks as f64) / (stats.prefill_ms * 1e-3).max(1e-9);
+
                     if finish_reason == "cancelled" {
                         worker_metrics.aborted_requests.fetch_add(1, Ordering::Relaxed);
                     }
@@ -786,7 +1352,7 @@ pub fn run_sm120_http_server(
                         .fetch_add(stats.generated_tokens as u64, Ordering::Relaxed);
                     worker_metrics
                         .total_prefill_tokens
-                        .fetch_add(stats.prompt_tokens as u64, Ordering::Relaxed);
+                        .fetch_add(uncached_toks as u64, Ordering::Relaxed);
                     let spec_steps = stats.spec_m16_steps + stats.spec_m32_steps;
                     worker_metrics
                         .total_spec_steps
@@ -807,6 +1373,7 @@ pub fn run_sm120_http_server(
                         rec.push_back(Sm120RecentReq {
                             req_id: job.req_id,
                             prompt_tokens: stats.prompt_tokens,
+                            prefix_reuse: prefix_reused,
                             prefill_tok_s: stats.prefill_tok_s,
                             ttft_ms: stats.prefill_ms,
                             gen_tok: stats.generated_tokens,
@@ -820,9 +1387,11 @@ pub fn run_sm120_http_server(
                     }
                     let _ = job.tx.send(Sm120StreamMsg::Done {
                         finish_reason,
-                        reasoning_text,
-                        content_text,
+                        reasoning_text: clean_reasoning,
+                        content_text: clean_content,
+                        tool_calls,
                         stats,
+                        prefix_reused,
                     });
                 }
                 Err(e) => {
@@ -832,12 +1401,12 @@ pub fn run_sm120_http_server(
         }
     });
 
-    let (arch_label, total_weight_bytes, ops_per_tok, load_s) = ready_rx
+    let (arch_label, kv_format_label, total_weight_bytes, ops_per_tok, load_s) = ready_rx
         .recv()
         .map_err(|_| "Blackwell GPU worker panicked during startup".to_string())??;
 
     println!(
-        "  [OK] Loaded {model_id} on {arch_label} in {load_s:.2}s ({:.2} GiB VRAM, {ops_per_tok} fused sm_120a ops/doorbell)",
+        "  [OK] Loaded {model_id} on {arch_label} in {load_s:.2}s ({:.2} GiB VRAM, kv={kv_format_label}, {ops_per_tok} fused sm_120a ops/doorbell)",
         total_weight_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
     );
 
@@ -845,6 +1414,7 @@ pub fn run_sm120_http_server(
         cfg,
         model_id,
         arch_label,
+        kv_format_label,
         max_seq: max_seq_clamped,
         total_weight_bytes,
         ops_per_tok,
@@ -906,6 +1476,7 @@ pub fn run_sm120_http_server(
 mod tests {
     use super::*;
     use dyalith_core::json::parse_json;
+    use dyalith_engine::qwen35_sm120_engine::Sm120KvFormat;
 
     #[test]
     fn test_qwen35_chat_prompt_and_sse_formatting() {
@@ -918,8 +1489,17 @@ mod tests {
         assert!(p_nothink.contains("<|im_start|>user\nHello Blackwell!<|im_end|>\n"));
         assert!(p_nothink.ends_with("<|im_start|>assistant\n<think>\n\n</think>\n\n"));
 
-        let p_think = format_qwen35_chat_prompt(&msgs, true);
-        assert!(p_think.ends_with("<|im_start|>assistant\n<think>\n"));
+        let (p_tools, root_b, turn_b) = format_qwen35_chat_prompt_with_tools(
+            &msgs,
+            &[r#"{"type":"function","function":{"name":"get_weather","parameters":{"type":"object"}}}"#.to_string()],
+            true,
+        );
+        assert!(p_tools.contains("# Tools"));
+        assert!(p_tools.contains("get_weather"));
+        assert!(p_tools.ends_with("<|im_start|>assistant\n<think>\n"));
+        assert!(root_b.is_some() && turn_b.is_some());
+        assert!(p_tools[..root_b.unwrap()].ends_with("<|im_end|>\n"));
+        assert!(p_tools[..turn_b.unwrap()].ends_with("<|im_start|>assistant\n"));
 
         assert_eq!(
             model_id_from_gguf_path(Path::new("/home/eric/models/Qwen3.5-9B-Q4_K_M.gguf")),
@@ -942,15 +1522,103 @@ mod tests {
             mean_accept_per_spec_step: 15.5,
             mean_tokens_per_step: 10.67,
         };
-        let sse = format_sm120_chat_sse("chatcmpl-sm120-1", 1700000000, "Qwen3.5-9B-Q4_K_M", None, Some("hi"), None, None);
+        let sse = format_sm120_chat_sse(
+            "chatcmpl-sm120-1",
+            1700000000,
+            "Qwen3.5-9B-Q4_K_M",
+            None,
+            Some("hi"),
+            None,
+            None,
+            None,
+        );
         assert!(sse.starts_with("data: {") && sse.ends_with("\n\n"));
         let payload = sse.strip_prefix("data: ").unwrap().trim();
         let parsed = parse_json(payload.as_bytes()).expect("valid SSE chunk JSON");
         assert_eq!(parsed.get("model").and_then(|v| v.as_str()), Some("Qwen3.5-9B-Q4_K_M"));
 
-        let fin = format_sm120_chat_sse("chatcmpl-sm120-1", 1700000000, "Qwen3.5-9B-Q4_K_M", None, None, Some("stop"), Some(&st));
-        let fin_p = parse_json(fin.strip_prefix("data: ").unwrap().trim().as_bytes()).expect("valid final SSE JSON");
+        let tc = ParsedToolCall {
+            index: 0,
+            id: "call_sm120_1_0".into(),
+            name: "get_weather".into(),
+            arguments: r#"{"city":"Paris"}"#.into(),
+        };
+        let tc_sse = format_sm120_chat_sse(
+            "chatcmpl-sm120-1",
+            1700000000,
+            "Qwen3.5-9B-Q4_K_M",
+            None,
+            None,
+            Some(&tc),
+            None,
+            None,
+        );
+        let tc_p = parse_json(tc_sse.strip_prefix("data: ").unwrap().trim().as_bytes())
+            .expect("valid tool_call SSE JSON");
+        let tc_name = tc_p
+            .get("choices")
+            .and_then(|v| v.as_arr())
+            .and_then(|a| a.first())
+            .and_then(|c| c.get("delta"))
+            .and_then(|d| d.get("tool_calls"))
+            .and_then(|v| v.as_arr())
+            .and_then(|a| a.first())
+            .and_then(|t| t.get("function"))
+            .and_then(|f| f.get("name"))
+            .and_then(|n| n.as_str());
+        assert_eq!(tc_name, Some("get_weather"));
+
+        let fin = format_sm120_chat_sse(
+            "chatcmpl-sm120-1",
+            1700000000,
+            "Qwen3.5-9B-Q4_K_M",
+            None,
+            None,
+            None,
+            Some("stop"),
+            Some((&st, 96)),
+        );
+        let fin_p = parse_json(fin.strip_prefix("data: ").unwrap().trim().as_bytes())
+            .expect("valid final SSE JSON");
         assert!(fin_p.get("timings").is_some());
-        assert!(fin_p.get("usage").is_some());
+        assert_eq!(
+            fin_p
+                .get("usage")
+                .and_then(|u| u.get("prompt_tokens_details"))
+                .and_then(|d| d.get("cached_tokens"))
+                .and_then(|c| c.as_i64()),
+            Some(96)
+        );
+    }
+
+    #[test]
+    fn test_sm120_prefix_cache_lru_pin_and_tenant_isolation() {
+        let mk_snap = |used_seq: usize, sz: usize| {
+            Arc::new(Sm120StateSnapshot {
+                used_seq,
+                kv_format: Sm120KvFormat::Q8G32,
+                delta_conv: vec![vec![0u8; sz]],
+                delta_ssm: Vec::new(),
+                gqa_k: Vec::new(),
+                gqa_v: Vec::new(),
+                gqa_ks: Vec::new(),
+                gqa_vs: Vec::new(),
+            })
+        };
+        let mut cache = Sm120PrefixCache::new(250);
+        cache.insert(1, vec![1, 2, 3], mk_snap(3, 100), true); // pinned root
+        cache.insert(1, vec![1, 2, 3, 4, 5], mk_snap(5, 100), false); // turn 1
+        // Tenant 2 must NOT see tenant 1's cached prefixes!
+        assert!(cache.match_longest(2, &[1, 2, 3, 4, 5, 6]).is_none());
+        // Tenant 1 hits longest prefix (5 tokens)
+        let (n, _) = cache.match_longest(1, &[1, 2, 3, 4, 5, 6]).unwrap();
+        assert_eq!(n, 5);
+        assert_eq!(cache.hits, 1);
+        assert_eq!(cache.reused_tokens_total, 5);
+        // Inserting another 100B entry evicts non-pinned turn 1 while keeping pinned root!
+        cache.insert(1, vec![1, 2, 3, 9, 9], mk_snap(5, 100), false);
+        assert!(cache.has_exact(1, &[1, 2, 3]));
+        assert!(!cache.has_exact(1, &[1, 2, 3, 4, 5]));
+        assert!(cache.has_exact(1, &[1, 2, 3, 9, 9]));
     }
 }

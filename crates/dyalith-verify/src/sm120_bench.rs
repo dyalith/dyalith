@@ -23,7 +23,9 @@ use dyalith_isa_sm120::ops_sm120::{
 use dyalith_isa_sm120::qwen35_batched_sm120::{
     emit_argmax_f32_stage1_multi_sm120, emit_argmax_f32_stage2_multi_sm120,
     emit_attention_causal_br8_d256_gated_f32_sm120,
-    emit_attention_causal_multi_d256_gated_f32_sm120, emit_conv1d_silu_k4_multi_f32_sm120,
+    emit_attention_causal_br8_q8_d256_gated_f32_sm120,
+    emit_attention_causal_multi_d256_gated_f32_sm120,
+    emit_attention_causal_q8_d256_gated_f32_sm120, emit_conv1d_silu_k4_multi_f32_sm120,
     emit_deltanet_multi_d128_f32_sm120, emit_deltanet_prep_multi_f32_sm120,
     emit_deltanet_slim_multi_d128_f32_sm120, emit_dequant_q4g32_to_bf16_sm120,
     emit_dequant_q5g32_to_bf16_sm120, emit_dequant_q6g16_to_bf16_sm120,
@@ -40,6 +42,7 @@ use dyalith_isa_sm120::qwen35_batched_sm120::{
     emit_gemv_q4g32_m_bf16_f32_sm120, emit_gemv_q4g32_swiglu_f32_sm120,
     emit_gemv_q5g32_m_bf16_f32_sm120,
     emit_gemv_q6g16_m_bf16_f32_sm120, emit_gemv_q8g32_m_f32_sm120,
+    emit_quantize_kv_q8g32_multi_sm120,
     emit_qwen35_head_norm_rope_d256_multi_sm120, emit_res_add_rmsnorm_f32_sm120,
     emit_rmsnorm_gated_d128_multi_f32_sm120, emit_swiglu_packed_f32_sm120,
 };
@@ -3418,6 +3421,142 @@ fn verify_qwen35_kernels_live(gpu: Option<usize>) -> Result<(), String> {
                     return Err(format!("attention_causal_br8 (M=35, pos={pos_b}) mismatch: max_abs={max_e:.3e}"));
                 }
                 println!("  [PASS] Self-test attention_causal_br8 (M=35,p={pos_b:2})| max_abs={max_e:.2e}");
+            }
+        }
+
+        // 6c) Compressed Q8_G32 KV cache pipeline: quantize_kv_q8g32_multi + attention_causal_q8 + attention_causal_br8_q8
+        {
+            let k_qkv = emit_quantize_kv_q8g32_multi_sm120();
+            let k_aq8 = emit_attention_causal_q8_d256_gated_f32_sm120();
+            let k_br8q8 = emit_attention_causal_br8_q8_d256_gated_f32_sm120();
+            let p_qkv = upload_kernel(&mut dev, &k_qkv)?;
+            let p_aq8 = upload_kernel(&mut dev, &k_aq8)?;
+            let p_br8q8 = upload_kernel(&mut dev, &k_br8q8)?;
+            for &pos_b in &[0usize, 17usize] {
+                let (m, nh, nkv, gqa, qk_stride) = (35usize, 16usize, 4usize, 4usize, 9216usize);
+                let max_s = pos_b + m;
+                let q: Vec<f32> = (0..m * nh * 256).map(|i| (((i * 11 + 3) % 23) as f32 - 11.0) * 0.05).collect();
+                let kc: Vec<f32> = (0..max_s * nkv * 256).map(|i| (((i * 13 + 5) % 19) as f32 - 9.0) * 0.05).collect();
+                let vc: Vec<f32> = (0..max_s * nkv * 256).map(|i| (((i * 17 + 7) % 21) as f32 - 10.0) * 0.05).collect();
+                let qkf: Vec<f32> = (0..m * qk_stride).map(|i| (((i * 5 + 1) % 25) as f32 - 12.0) * 0.08).collect();
+                let va_q = bva;
+                let va_k_f32 = bva + 2 * 1024 * 1024;
+                let va_v_f32 = bva + 3 * 1024 * 1024;
+                let va_kq = bva + 4 * 1024 * 1024;
+                let va_ks = bva + 4 * 1024 * 1024 + 512 * 1024;
+                let va_vq = bva + 5 * 1024 * 1024;
+                let va_vs = bva + 5 * 1024 * 1024 + 512 * 1024;
+                let va_qkf = bva + 6 * 1024 * 1024;
+                let va_o1 = bva + 10 * 1024 * 1024;
+                let va_o2 = bva + 12 * 1024 * 1024;
+                upload_bytes(&mut dev, stg, va_q, &f32_bytes(&q))?;
+                upload_bytes(&mut dev, stg, va_k_f32, &f32_bytes(&kc))?;
+                upload_bytes(&mut dev, stg, va_v_f32, &f32_bytes(&vc))?;
+                upload_bytes(&mut dev, stg, va_qkf, &f32_bytes(&qkf))?;
+
+                // Quantize all `max_s` K and V rows into Q8_G32 cache (also tests pos_base=0 and split pos_base>0!)
+                let mut pq = [0u8; 36];
+                pq[0..8].copy_from_slice(&va_k_f32.to_le_bytes());
+                pq[8..16].copy_from_slice(&va_kq.to_le_bytes());
+                pq[16..24].copy_from_slice(&va_ks.to_le_bytes());
+                pq[24..28].copy_from_slice(&0u32.to_le_bytes());
+                pq[28..32].copy_from_slice(&(nkv as u32).to_le_bytes());
+                pq[32..36].copy_from_slice(&((nkv * 256) as u32).to_le_bytes());
+                let _ = dev.launch_compute(p_qkv, None, k_qkv.regs, k_qkv.barriers, k_qkv.smem_bytes, 0, (nkv as u32, max_s as u16, 1), (32, 1, 1), &pq, 1)?;
+                pq[0..8].copy_from_slice(&va_v_f32.to_le_bytes());
+                pq[8..16].copy_from_slice(&va_vq.to_le_bytes());
+                pq[16..24].copy_from_slice(&va_vs.to_le_bytes());
+                let _ = dev.launch_compute(p_qkv, None, k_qkv.regs, k_qkv.barriers, k_qkv.smem_bytes, 0, (nkv as u32, max_s as u16, 1), (32, 1, 1), &pq, 1)?;
+
+                // Download quantized K/V & build exact dequantized CPU reference
+                let mut kq_b = vec![0u8; max_s * nkv * 256];
+                let mut ks_b = vec![0u8; max_s * nkv * 32];
+                let mut vq_b = vec![0u8; max_s * nkv * 256];
+                let mut vs_b = vec![0u8; max_s * nkv * 32];
+                download_bytes(&mut dev, stg, va_kq, &mut kq_b)?;
+                download_bytes(&mut dev, stg, va_ks, &mut ks_b)?;
+                download_bytes(&mut dev, stg, va_vq, &mut vq_b)?;
+                download_bytes(&mut dev, stg, va_vs, &mut vs_b)?;
+                let ks_f = to_f32(&ks_b);
+                let vs_f = to_f32(&vs_b);
+                let mut kc_dq = vec![0.0f32; max_s * nkv * 256];
+                let mut vc_dq = vec![0.0f32; max_s * nkv * 256];
+                let mut max_q_err = 0.0f32;
+                for idx in 0..max_s * nkv * 256 {
+                    let kd = (kq_b[idx] as i8 as f32) * ks_f[idx / 32];
+                    let vd = (vq_b[idx] as i8 as f32) * vs_f[idx / 32];
+                    kc_dq[idx] = kd;
+                    vc_dq[idx] = vd;
+                    max_q_err = max_q_err.max((kd - kc[idx]).abs()).max((vd - vc[idx]).abs());
+                }
+                if max_q_err > 6e-3 {
+                    return Err(format!("quantize_kv_q8g32_multi (pos={pos_b}) dequant error too large: {max_q_err:.3e}"));
+                }
+
+                // Launch Split-K Q8 attention (M=35) and Br=8 Q8 attention (M=35)
+                let scale = 1.0f32 / 16.0;
+                let mut p80 = [0u8; 80];
+                p80[0..8].copy_from_slice(&va_q.to_le_bytes());
+                p80[8..16].copy_from_slice(&va_kq.to_le_bytes());
+                p80[16..24].copy_from_slice(&va_ks.to_le_bytes());
+                p80[24..32].copy_from_slice(&va_vq.to_le_bytes());
+                p80[32..40].copy_from_slice(&va_vs.to_le_bytes());
+                p80[40..48].copy_from_slice(&va_qkf.to_le_bytes());
+                p80[48..56].copy_from_slice(&va_o1.to_le_bytes());
+                p80[56..60].copy_from_slice(&(pos_b as u32).to_le_bytes());
+                p80[60..64].copy_from_slice(&(nkv as u32).to_le_bytes());
+                p80[64..68].copy_from_slice(&(gqa as u32).to_le_bytes());
+                p80[68..72].copy_from_slice(&scale.to_le_bytes());
+                p80[72..76].copy_from_slice(&(qk_stride as u32).to_le_bytes());
+                p80[76..80].copy_from_slice(&(nh as u32).to_le_bytes());
+                let _ = dev.launch_compute(p_aq8, None, k_aq8.regs, k_aq8.barriers, k_aq8.smem_bytes, 0, (nh as u32, m as u16, 1), (k_aq8.block_x as u16, 1, 1), &p80, 1)?;
+
+                p80[48..56].copy_from_slice(&va_o2.to_le_bytes());
+                p80[76..80].copy_from_slice(&((nh as u32) | ((m as u32) << 16)).to_le_bytes());
+                let _ = dev.launch_compute(p_br8q8, None, k_br8q8.regs, k_br8q8.barriers, k_br8q8.smem_bytes, 0, (nh as u32, ((m + 7) / 8) as u16, 1), (k_br8q8.block_x as u16, 1, 1), &p80, 1)?;
+
+                let mut o1b = vec![0u8; m * nh * 256 * 4];
+                let mut o2b = vec![0u8; m * nh * 256 * 4];
+                download_bytes(&mut dev, stg, va_o1, &mut o1b)?;
+                download_bytes(&mut dev, stg, va_o2, &mut o2b)?;
+                let o1 = to_f32(&o1b);
+                let o2 = to_f32(&o2b);
+
+                let mut max_e1 = 0.0f32;
+                let mut max_e2 = 0.0f32;
+                for &t in &[0usize, 7, 8, 19, 32, 34] {
+                    let seq = pos_b + t + 1;
+                    for &h in &[0usize, 5, 11, 15] {
+                        let kvh = h / gqa;
+                        let q_sl = &q[(t * nh + h) * 256..(t * nh + h + 1) * 256];
+                        let mut scores = vec![0.0f32; seq];
+                        let mut smax = f32::NEG_INFINITY;
+                        for s in 0..seq {
+                            let k_sl = &kc_dq[(s * nkv + kvh) * 256..(s * nkv + kvh + 1) * 256];
+                            let sc: f32 = q_sl.iter().zip(k_sl.iter()).map(|(a, b)| a * b).sum::<f32>() * scale;
+                            scores[s] = sc;
+                            smax = smax.max(sc);
+                        }
+                        let exps: Vec<f32> = scores.iter().map(|&s| (s - smax).exp()).collect();
+                        let ssum: f32 = exps.iter().sum();
+                        for d in 0..256 {
+                            let mut acc = 0.0f32;
+                            for s in 0..seq {
+                                acc += (exps[s] / ssum) * vc_dq[(s * nkv + kvh) * 256 + d];
+                            }
+                            let g = qkf[t * qk_stride + h * 512 + 256 + d];
+                            let exp = acc / (1.0 + (-g).exp());
+                            max_e1 = max_e1.max((o1[(t * nh + h) * 256 + d] - exp).abs());
+                            max_e2 = max_e2.max((o2[(t * nh + h) * 256 + d] - exp).abs());
+                        }
+                    }
+                }
+                if max_e1 > 1e-4 || max_e2 > 1e-4 {
+                    return Err(format!("Q8_G32 KV attention (pos={pos_b}) mismatch: splitk={max_e1:.3e} br8={max_e2:.3e}"));
+                }
+                println!(
+                    "  [PASS] Self-test Q8_G32 KV attn (M=35,p={pos_b:2})   | q_err={max_q_err:.2e} splitk={max_e1:.2e} br8={max_e2:.2e}"
+                );
             }
         }
 

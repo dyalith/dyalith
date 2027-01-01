@@ -195,7 +195,7 @@ impl SysCollector {
                 util_pct: p[2].parse().unwrap_or(0.0),
                 mem_used_mib: p[3].parse().unwrap_or(0),
                 mem_total_mib: mem_total,
-                temp_c: p[5].parse().unwrap_or(0),
+                temp_c: parse_gpu_temp_c(p[5]),
                 power_w: p[6].parse().unwrap_or(0.0),
                 sm_mhz: p[8].parse().unwrap_or(0),
                 ecc_uncorr: p[9].parse().unwrap_or(0),
@@ -307,6 +307,17 @@ fn raw_pct(di: u64, dt: u64) -> f64 {
     }
 }
 
+/// Parse `nvidia-smi` `temperature.gpu` field — accepts both integer (`"42"`) and
+/// Blackwell R620+ fractional Celsius (`"35.80"` -> `36`).
+pub(crate) fn parse_gpu_temp_c(s: &str) -> u32 {
+    s.trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .map(|v| v.round() as u32)
+        .unwrap_or(0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -316,5 +327,14 @@ mod tests {
         assert!((delta_pct((50, 200), (0, 100)) - 50.0).abs() < 1e-6);
         assert!((delta_pct((100, 200), (0, 100)) - 0.0).abs() < 1e-6);
         assert!((delta_pct((0, 200), (0, 100)) - 100.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_parse_gpu_temp_int_and_float() {
+        assert_eq!(parse_gpu_temp_c("42"), 42);
+        assert_eq!(parse_gpu_temp_c(" 35.80 "), 36);
+        assert_eq!(parse_gpu_temp_c("48.40"), 48);
+        assert_eq!(parse_gpu_temp_c("N/A"), 0);
+        assert_eq!(parse_gpu_temp_c("-5.0"), 0);
     }
 }

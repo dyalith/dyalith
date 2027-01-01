@@ -2612,7 +2612,7 @@ pub fn run_http_server(cfg: MayaConfig) -> Result<(), String> {
                 if target_is_blackwell && is_gguf_file {
                     let gguf_p = md.to_path_buf();
                     let req_gpu = cfg.gpus.first().copied();
-                    let max_seq = if cfg.max_context > 0 && cfg.max_context <= 32768 {
+                    let max_seq = if cfg.max_context > 0 && cfg.max_context <= 131_072 {
                         cfg.max_context
                     } else {
                         4096

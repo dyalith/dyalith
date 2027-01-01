@@ -687,12 +687,18 @@ fn render_gpu_panel(st: &FrameState<'_>, w: usize, h: usize) -> Vec<String> {
         rows.push(format!(" {}nvidia-smi unavailable{}", th.dim(), th.text()));
     }
 
-    // Remaining vertical space: aggregate 4-GPU utilization Braille graph
+    // Remaining vertical space: aggregate GPU utilization Braille graph
     let gh = inner_h.saturating_sub(rows.len() + 1);
     if gh >= 2 && inner_w > 12 {
+        let util_lbl = if st.gpus.len() == 1 {
+            "1-GPU util %".to_string()
+        } else {
+            format!("{}-GPU avg util %", st.gpus.len().max(1))
+        };
         rows.push(format!(
-            " {}4-GPU avg util % (0..100%)   VRAM {}/{} MiB/GPU{}",
+            " {}{} (0..100%)   VRAM {}/{} MiB/GPU{}",
             th.dim(),
+            util_lbl,
             st.gpus.first().map(|g| g.mem_used_mib).unwrap_or(0),
             st.gpus.first().map(|g| g.mem_total_mib).unwrap_or(32768),
             th.text()
@@ -713,7 +719,38 @@ fn render_gpu_panel(st: &FrameState<'_>, w: usize, h: usize) -> Vec<String> {
         }
     }
 
-    box_panel("GPUs · 4× Volta PCIe (0 CUDA)", &hdr_right, &rows, w, h, th)
+    let gpu_title = format_gpu_panel_title(&st.gpus);
+    box_panel(&gpu_title, &hdr_right, &rows, w, h, th)
+}
+
+pub(crate) fn format_gpu_panel_title(gpus: &[GpuStat]) -> String {
+    if gpus.is_empty() {
+        return "GPUs · 0 CUDA".to_string();
+    }
+    let n = gpus.len();
+    let raw = gpus[0].name.trim();
+    let lower = raw.to_ascii_lowercase();
+    let short = if lower.contains("v100") || lower.contains("pg500") || lower.contains("volta") {
+        "Volta PCIe".to_string()
+    } else {
+        let stripped = raw
+            .strip_prefix("NVIDIA GeForce ")
+            .or_else(|| raw.strip_prefix("NVIDIA "))
+            .unwrap_or(raw)
+            .trim();
+        let is_bw = lower.contains("rtx 50")
+            || lower.contains("rtx pro 6000")
+            || lower.contains("b200")
+            || lower.contains("gb20");
+        if is_bw && !stripped.to_ascii_lowercase().contains("blackwell") {
+            format!("Blackwell {stripped}")
+        } else if stripped.is_empty() {
+            "GPU".to_string()
+        } else {
+            stripped.to_string()
+        }
+    };
+    format!("GPUs · {n}× {short} (0 CUDA)")
 }
 
 fn render_cpu_mem_panel(st: &FrameState<'_>, w: usize, h: usize) -> Vec<String> {
@@ -1461,6 +1498,31 @@ mod tests {
         assert_eq!(format_effort_badge("max", 100), "max(100)");
         assert_eq!(format_effort_badge("63", 63), "63/100");
         assert_eq!(format_effort_badge("", 0), "-");
+        assert_eq!(format_gpu_panel_title(&[]), "GPUs · 0 CUDA");
+        let bw_gpu = vec![GpuStat {
+            idx: 0,
+            name: "NVIDIA GeForce RTX 5080".to_string(),
+            util_pct: 82.0,
+            mem_used_mib: 6120,
+            mem_total_mib: 16303,
+            temp_c: 36,
+            power_w: 185.0,
+            sm_mhz: 2730,
+            ecc_uncorr: 0,
+        }];
+        assert_eq!(
+            format_gpu_panel_title(&bw_gpu),
+            "GPUs · 1× Blackwell RTX 5080 (0 CUDA)"
+        );
+        let v100s = vec![
+            GpuStat {
+                idx: 0,
+                name: "Tesla V100-PCIE-32GB".to_string(),
+                ..GpuStat::default()
+            };
+            4
+        ];
+        assert_eq!(format_gpu_panel_title(&v100s), "GPUs · 4× Volta PCIe (0 CUDA)");
 
         // Also test live prefill rendering path + dynamic 10M TurboQuant KV title
         let mut pf_metrics = metrics.clone();

@@ -2698,7 +2698,7 @@ fn main() {
             Ok(())
         })(),
         "serve-sm120" => {
-            let max_seq = if maya.max_context > 0 && maya.max_context <= 32768 {
+            let max_seq = if maya.max_context > 0 && maya.max_context <= 131_072 {
                 maya.max_context
             } else {
                 4096
