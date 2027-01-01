@@ -1399,6 +1399,16 @@ impl RankCtx {
         } else {
             1
         };
+        let can_fuse_ar4_hc = self.turbo_flags.fused_kernels
+            && self.fused_ops
+            && self.tp == 4
+            && use_gpu_ar_attn
+            && !has_ablate
+            && !layer_focus
+            && !layer_countersteer
+            && (is_mtp || self.deferred_promo.is_none())
+            && HIDDEN_DIM == 5120;
+        let mut fused_ar4_args: Option<(u32, usize, bool, Option<u64>)> = None;
         let mut attn_sub_va = if bf16_ar_direct || !use_bf16_ar { self.ar_in_va } else { self.sc.o_f16 };
         if bf16_ar_direct {
             let (gpu_attn_seq, gpu_attn_slot) = if use_gpu_ar_attn {
@@ -1436,17 +1446,22 @@ impl RankCtx {
                 // Zero-CPU PCIe BAR1 P2P AllReduce stays inside `self.cmd` -> fuses straight into Post-HC + FFN-Gate + TopK!
                 attn_sub_va = self.run_p2p_bf16_ar(m * HIDDEN_DIM, true, is_mtp)?;
             } else if use_gpu_ar_attn {
-                // PR #36 Pillar 1: Zero-Host GPU-Resident BF16 AllReduce fuses straight into Post-HC + Gate + Sh13!
-                attn_sub_va = self.append_gpu_ar_attn_steps(
-                    gpu_attn_seq,
-                    gpu_attn_slot,
-                    m * HIDDEN_DIM,
-                    true,
-                    local_bf16_self_va,
-                );
-                if !is_mtp && self.deferred_promo.is_some() {
-                    let _ = self.cmd.kick_async(&mut self.dev)?;
-                    self.run_deferred_promo(weights)?;
+                if can_fuse_ar4_hc {
+                    // Track 9: defer AR4 + hc_post + hc_pre_rms_f16 into ONE single-pass kernel (3 -> 1 launches!).
+                    fused_ar4_args = Some((gpu_attn_seq, gpu_attn_slot, true, local_bf16_self_va));
+                } else {
+                    // PR #36 Pillar 1: Zero-Host GPU-Resident BF16 AllReduce fuses straight into Post-HC + Gate + Sh13!
+                    attn_sub_va = self.append_gpu_ar_attn_steps(
+                        gpu_attn_seq,
+                        gpu_attn_slot,
+                        m * HIDDEN_DIM,
+                        true,
+                        local_bf16_self_va,
+                    );
+                    if !is_mtp && self.deferred_promo.is_some() {
+                        let _ = self.cmd.kick_async(&mut self.dev)?;
+                        self.run_deferred_promo(weights)?;
+                    }
                 }
             } else {
                 if !is_mtp && self.deferred_promo.is_some() {
@@ -1477,16 +1492,21 @@ impl RankCtx {
             let attn_out_dst = self.gpu_ar.as_ref().unwrap().attn_src_va(self.rank, gpu_attn_slot);
             self.push_fp8(m, self.sc.olora_f16, wob_w, wob_s, self.sc.sub_f32, HIDDEN_DIM as u32, olora_k, 1.0, 0.0, true);
             self.push_copy_f32_vec4(self.sc.sub_f32, attn_out_dst, (m * HIDDEN_DIM / 4) as u32, true);
-            attn_sub_va = self.append_gpu_ar_attn_steps(
-                gpu_attn_seq,
-                gpu_attn_slot,
-                m * HIDDEN_DIM,
-                false,
-                Some(self.sc.sub_f32),
-            );
-            if !is_mtp && self.deferred_promo.is_some() {
-                let _ = self.cmd.kick_async(&mut self.dev)?;
-                self.run_deferred_promo(weights)?;
+            if can_fuse_ar4_hc {
+                // Track 9: defer AR4 + hc_post + hc_pre_rms_f16 into ONE single-pass kernel (3 -> 1 launches!).
+                fused_ar4_args = Some((gpu_attn_seq, gpu_attn_slot, false, Some(self.sc.sub_f32)));
+            } else {
+                attn_sub_va = self.append_gpu_ar_attn_steps(
+                    gpu_attn_seq,
+                    gpu_attn_slot,
+                    m * HIDDEN_DIM,
+                    false,
+                    Some(self.sc.sub_f32),
+                );
+                if !is_mtp && self.deferred_promo.is_some() {
+                    let _ = self.cmd.kick_async(&mut self.dev)?;
+                    self.run_deferred_promo(weights)?;
+                }
             }
         } else {
             self.push_fp8(m, self.sc.olora_f16, wob_w, wob_s, self.sc.sub_f32, HIDDEN_DIM as u32, olora_k, 1.0, 0.0, true);
@@ -1523,20 +1543,59 @@ impl RankCtx {
         // ------------------------------------------------------------------
         // 2. Post-Attn HC -> FFN HC -> ffn_norm -> Router Gate + Shared w1/w3 (concurrent!)
         // ------------------------------------------------------------------
-        if use_bf16_ar {
-            let k_hcb = self.kb.hc_post_bf16.clone();
-            let sub_va = attn_sub_va;
-            let mut p = Vec::with_capacity(44);
-            pu64(&mut p, sub_va); pu64(&mut p, self.sc.hc_x); pu64(&mut p, self.sc.attn_post);
-            pu64(&mut p, self.sc.attn_comb); pu64(&mut p, self.sc.hc_x2); pu32(&mut p, HIDDEN_DIM as u32);
-            self.cmd.push(&k_hcb, ((HIDDEN_DIM / 1024) as u32, m as u16, 1), p, true);
+        let can_fuse_hc_post_pre = self.turbo_flags.fused_kernels
+            && self.fused_ops
+            && HIDDEN_DIM == 5120;
+        let did_fused_hc_post_pre = if let Some((gpu_attn_seq, gpu_attn_slot, is_bf16, local_self_va)) =
+            fused_ar4_args
+        {
+            self.push_ds4_fused_ar4_hc_post_pre_rms_f16(
+                gpu_attn_seq,
+                gpu_attn_slot,
+                m,
+                is_bf16,
+                local_self_va,
+                self.sc.hc_x,
+                self.sc.attn_post,
+                self.sc.attn_comb,
+                self.sc.attn_pre,
+                self.sc.hc_x2,
+                fnorm,
+                self.sc.norm_f16,
+            );
+            true
+        } else if can_fuse_hc_post_pre {
+            self.push_ds4_fused_hc_post_pre_rms_f16(
+                m,
+                attn_sub_va,
+                self.sc.hc_x,
+                self.sc.attn_post,
+                self.sc.attn_comb,
+                self.sc.attn_pre,
+                self.sc.hc_x2,
+                fnorm,
+                self.sc.norm_f16,
+                use_bf16_ar,
+                true,
+            );
+            true
         } else {
-            let k_hcp = self.kb.hc_post.clone();
-            let mut p = Vec::with_capacity(44);
-            pu64(&mut p, attn_sub_va); pu64(&mut p, self.sc.hc_x); pu64(&mut p, self.sc.attn_post);
-            pu64(&mut p, self.sc.attn_comb); pu64(&mut p, self.sc.hc_x2); pu32(&mut p, HIDDEN_DIM as u32);
-            self.cmd.push(&k_hcp, ((HIDDEN_DIM / 256) as u32, m as u16, 1), p, true);
-        }
+            if use_bf16_ar {
+                let k_hcb = self.kb.hc_post_bf16.clone();
+                let sub_va = attn_sub_va;
+                let mut p = Vec::with_capacity(44);
+                pu64(&mut p, sub_va); pu64(&mut p, self.sc.hc_x); pu64(&mut p, self.sc.attn_post);
+                pu64(&mut p, self.sc.attn_comb); pu64(&mut p, self.sc.hc_x2); pu32(&mut p, HIDDEN_DIM as u32);
+                self.cmd.push(&k_hcb, ((HIDDEN_DIM / 1024) as u32, m as u16, 1), p, true);
+            } else {
+                let k_hcp = self.kb.hc_post.clone();
+                let mut p = Vec::with_capacity(44);
+                pu64(&mut p, attn_sub_va); pu64(&mut p, self.sc.hc_x); pu64(&mut p, self.sc.attn_post);
+                pu64(&mut p, self.sc.attn_comb); pu64(&mut p, self.sc.hc_x2); pu32(&mut p, HIDDEN_DIM as u32);
+                self.cmd.push(&k_hcp, ((HIDDEN_DIM / 256) as u32, m as u16, 1), p, true);
+            }
+            false
+        };
 
         let n_exp = if is_mtp { DSPARK_EXPERTS } else { N_ROUTED_EXPERTS };
         let top_k = if is_mtp { DSPARK_TOP_K } else { TOP_K };
@@ -1629,7 +1688,9 @@ impl RankCtx {
             //   Wave 2: `hc_mixes_sinkhorn || gate_w[l] || sh13[l] || [gate_w[l+1]] || [gate_w[l+2]] || [copy_norm_sysmem]`
             //   Wave 3: `gate_topk[l] || swiglu_f16[l] || [gate_topk[l+1]] || [gate_topk[l+2]]` -> `cmd.exec()`!
             self.push_hc_mixes_proj(m, self.sc.hc_x2, hc_ffn, true);
-            self.push_hc_pre_rms_f16(m, self.sc.hc_x2, self.sc.attn_pre, fnorm, self.sc.norm_f16, HIDDEN_DIM as u32, false);
+            if !did_fused_hc_post_pre {
+                self.push_hc_pre_rms_f16(m, self.sc.hc_x2, self.sc.attn_pre, fnorm, self.sc.norm_f16, HIDDEN_DIM as u32, false);
+            }
             self.push_hc_mixes_sinkhorn(m, hc_fsc, hc_fbs, self.sc.ffn_pre, self.sc.ffn_post, self.sc.ffn_comb, true);
             if need_norm_sysmem {
                 let norm_vec4s = (m * HIDDEN_DIM * 2 / 16) as u32;

@@ -834,6 +834,10 @@ pub(super) struct EngineRuntime {
     pub(super) shadow_cache: KvShadowCache,
     /// PR #30 Pillar 2 (`OBS-11`): bounded in-RAM read-only system+tools prefix cache (`>= 256` tokens).
     pub(super) sys_prefix_cache: KvShadowCache,
+    /// Track 9: optional Tier-3 persistent NVMe prefix cache (`--prefix-cache-dir`, CRC32 + SHA-256).
+    pub(super) nvme_prefix_tier: Option<dyalith_kv::nvme_prefix_tier::NvmePrefixTier>,
+    pub(super) nvme_prefix_hits: u64,
+    pub(super) nvme_prefix_saves: u64,
 }
 
 /// PR #31 (`OBS-16`): Minimum partial-LCP overlap eligible for compaction/branch/retry KV rewind

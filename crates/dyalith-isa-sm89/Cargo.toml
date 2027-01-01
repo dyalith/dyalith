@@ -1,0 +1,11 @@
+[package]
+name = "dyalith-isa-sm89"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Pure-Rust NVIDIA Ada Lovelace (AD10x / sm_89) 128-bit SASS assembler, ELF64 cubin emitter, static auditor, FP8/BF16/INT8 Tensor Core & Qwen3.5 kernels (0 external crates)"
+
+[dependencies]
+dyalith-core.workspace = true

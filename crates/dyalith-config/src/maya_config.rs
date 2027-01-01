@@ -35,7 +35,7 @@ pub fn is_maya_iq2_dir(model_dir: &str) -> bool {
 }
 
 pub use dyalith_core::json::json_quote;
-pub use dyalith_spec::kv_layout::{KvFormat, KvMode};
+pub use dyalith_spec::kv_layout::{EmbdMmapMode, KvCacheMode, KvFormat, KvMode};
 
 /// Default local directory for `.brain` containers (`$HOME/.local/share/volta-tc-nocuda/brains`).
 pub fn default_brain_dir() -> String {
@@ -675,9 +675,18 @@ pub struct MayaConfig {
     /// PR #30 Pillar 2 (`OBS-11`): Bounded in-RAM read-only system+tools prefix cache cap in MiB (`0` disables; default `2048` MiB = `2 GiB`).
     /// Automatically caches shared `<｜System｜> + tools` KV prefixes (`>= 256` tokens) across independent requests for `~2–4 ms` TTFT!
     pub system_prefix_cache_mib: usize,
+    /// Optional NVMe Tier-3 persistent directory for pinned `system + tools` prefix snapshots (`--prefix-cache-dir <PATH>`).
+    pub prefix_cache_dir: Option<String>,
+    /// Optional pruned draft vocabulary size for native MTP / `DSpark` heads (`--mtp-pruned-vocab <N>`,
+    /// e.g. `40500`; `None` = full model vocabulary with zero fallback overhead).
+    pub mtp_pruned_vocab: Option<usize>,
     pub max_context: usize,
     pub yarn_factor: Option<f64>,
     pub kv_mode: KvMode,
+    /// Auto-TurboQuant KV cache precision policy (`--kv-mode auto|fp32|k8v4|sealkv4`, default `auto`).
+    pub kv_cache_mode: KvCacheMode,
+    /// Zero-VRAM disk `mmap` embedding policy (`--embd-mmap auto|on|off`, default `auto`).
+    pub embd_mmap_mode: EmbdMmapMode,
     pub kv_format: KvFormat,
     pub expert_slots: ExpertSlotsSpec,
     pub vram_reserve_mib: usize,
@@ -750,9 +759,13 @@ impl Default for MayaConfig {
             parallel: 1,
             kv_shadow_ram_gib: 8,
             system_prefix_cache_mib: 2048,
+            prefix_cache_dir: None,
+            mtp_pruned_vocab: None,
             max_context: 32768,
             yarn_factor: None,
             kv_mode: KvMode::Resident,
+            kv_cache_mode: KvCacheMode::Auto,
+            embd_mmap_mode: EmbdMmapMode::Auto,
             kv_format: KvFormat::Fp16,
             expert_slots: ExpertSlotsSpec::Auto,
             vram_reserve_mib: 768,
@@ -1028,6 +1041,15 @@ impl MayaConfig {
         if let Some(v) = val.get("system_prefix_cache_mib").and_then(|x| x.as_u64()) {
             self.system_prefix_cache_mib = v as usize;
         }
+        if let Some(v) = val.get("prefix_cache_dir") {
+            self.prefix_cache_dir = v
+                .as_str()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+        }
+        if let Some(v) = val.get("mtp_pruned_vocab") {
+            self.mtp_pruned_vocab = v.as_u64().map(|n| n as usize).filter(|&n| n > 0);
+        }
         if let Some(v) = val.get("max_context").and_then(|x| x.as_u64()) {
             self.max_context = v as usize;
         }
@@ -1036,6 +1058,12 @@ impl MayaConfig {
         }
         if let Some(s) = val.get("kv_mode").and_then(|v| v.as_str()) {
             self.kv_mode = KvMode::parse(s)?;
+        }
+        if let Some(s) = val.get("kv_cache_mode").and_then(|v| v.as_str()) {
+            self.kv_cache_mode = KvCacheMode::parse(s)?;
+        }
+        if let Some(s) = val.get("embd_mmap_mode").and_then(|v| v.as_str()) {
+            self.embd_mmap_mode = EmbdMmapMode::parse(s)?;
         }
         if let Some(s) = val.get("kv_format").and_then(|v| v.as_str()) {
             self.kv_format = KvFormat::parse(s)?;
@@ -1197,12 +1225,16 @@ impl MayaConfig {
                 "  \"parallel\": {},\n",
                 "  \"kv_shadow_ram_gib\": {},\n",
                 "  \"system_prefix_cache_mib\": {},\n",
+                "  \"prefix_cache_dir\": {},\n",
+                "  \"mtp_pruned_vocab\": {},\n",
                 "  \"max_context\": {},\n",
                 "  \"native_max_context\": {},\n",
                 "  \"exceeds_native_1m\": {},\n",
                 "  \"yarn_factor\": {},\n",
                 "  \"effective_yarn_factor\": {:.4},\n",
                 "  \"kv_mode\": {},\n",
+                "  \"kv_cache_mode\": {},\n",
+                "  \"embd_mmap_mode\": {},\n",
                 "  \"kv_format\": {},\n",
                 "  \"expert_slots\": {},\n",
                 "  \"vram_reserve_mib\": {},\n",
@@ -1271,12 +1303,21 @@ impl MayaConfig {
             self.parallel,
             self.kv_shadow_ram_gib,
             self.system_prefix_cache_mib,
+            self.prefix_cache_dir
+                .as_deref()
+                .map(json_quote)
+                .unwrap_or_else(|| "null".to_string()),
+            self.mtp_pruned_vocab
+                .map(|n| n.to_string())
+                .unwrap_or_else(|| "null".to_string()),
             self.max_context,
             NATIVE_MAX_CONTEXT,
             self.max_context > NATIVE_MAX_CONTEXT,
             yarn_s,
             self.effective_yarn_factor(),
             json_quote(self.kv_mode.as_str()),
+            json_quote(self.kv_cache_mode.as_str()),
+            json_quote(self.embd_mmap_mode.as_str()),
             json_quote(self.kv_format.as_str()),
             es_s,
             self.vram_reserve_mib,
@@ -1422,6 +1463,23 @@ pub fn parse_maya_cli_two_pass(
                 let v = take_val(args, &mut i, inline_val, "--system-prefix-cache-mib")?;
                 maya.system_prefix_cache_mib = v.parse().map_err(|_| format!("invalid --system-prefix-cache-mib '{v}'"))?;
             }
+            "--prefix-cache-dir" => {
+                let v = take_val(args, &mut i, inline_val, "--prefix-cache-dir")?;
+                let trimmed = v.trim();
+                maya.prefix_cache_dir = if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.to_string())
+                };
+            }
+            "--mtp-pruned-vocab" => {
+                let v = take_val(args, &mut i, inline_val, "--mtp-pruned-vocab")?;
+                let n: usize = v
+                    .trim()
+                    .parse()
+                    .map_err(|_| format!("invalid --mtp-pruned-vocab '{v}'"))?;
+                maya.mtp_pruned_vocab = if n == 0 { None } else { Some(n) };
+            }
             "--max-seq" | "--max-context" => {
                 let v = take_val(args, &mut i, inline_val, flag)?;
                 maya.max_context = v.parse().map_err(|_| format!("invalid {flag} '{v}'"))?;
@@ -1432,6 +1490,14 @@ pub fn parse_maya_cli_two_pass(
             }
             "--kv-resident" => maya.kv_mode = KvMode::Resident,
             "--kv-streaming" => maya.kv_mode = KvMode::Streaming,
+            "--kv-mode" => {
+                let v = take_val(args, &mut i, inline_val, "--kv-mode")?;
+                maya.kv_cache_mode = KvCacheMode::parse(&v)?;
+            }
+            "--embd-mmap" => {
+                let v = take_val(args, &mut i, inline_val, "--embd-mmap")?;
+                maya.embd_mmap_mode = EmbdMmapMode::parse(&v)?;
+            }
             "--kv-format" => {
                 let v = take_val(args, &mut i, inline_val, "--kv-format")?;
                 maya.kv_format = KvFormat::parse(&v)?;
@@ -1595,8 +1661,8 @@ pub fn parse_maya_cli_two_pass(
             "--stop" => {
                 maya.default_sampling.stop.push(take_val(args, &mut i, inline_val, "--stop")?);
             }
-            "--model-dir" => {
-                let d = take_val(args, &mut i, inline_val, "--model-dir")?;
+            "--model-dir" | "--model" => {
+                let d = take_val(args, &mut i, inline_val, flag)?;
                 maya.model_dir = d.clone();
                 model_dir_opt = Some(d);
             }
@@ -1604,7 +1670,7 @@ pub fn parse_maya_cli_two_pass(
             "--gpu" | "--gemm" | "--suite-v2" | "--export-cubin" | "--export-ds4-cubin"
             | "--save-config" | "--bench-repeat" | "--bench-out" | "--prompt" | "--tile"
             | "--swiz" | "--sass-one" | "--hmma-stall" | "--func" | "--M" | "--N" | "--K"
-            | "--iters" => {
+            | "--iters" | "--qwen35" | "--sm120-qwen35" | "--bench-tg" | "--bench-pp" => {
                 if inline_val.is_none() {
                     i += 1;
                 }
@@ -2451,5 +2517,48 @@ mod tests {
             b128.kv_vram_mib_per_gpu,
             b1m.resolved_expert_slots_per_gpu
         );
+    }
+
+    #[test]
+    fn test_kv_mode_and_prefix_cache_dir_cli_and_json_roundtrip() {
+        let def = MayaConfig::default();
+        assert_eq!(def.kv_cache_mode, KvCacheMode::Auto);
+        assert_eq!(def.embd_mmap_mode, EmbdMmapMode::Auto);
+        assert_eq!(def.prefix_cache_dir, None);
+        assert_eq!(def.mtp_pruned_vocab, None);
+
+        let args = vec![
+            "dyalith".to_string(),
+            "--kv-mode".to_string(),
+            "sealkv4".to_string(),
+            "--embd-mmap".to_string(),
+            "on".to_string(),
+            "--prefix-cache-dir=/nvme/dyalith-prefix".to_string(),
+            "--mtp-pruned-vocab".to_string(),
+            "40500".to_string(),
+        ];
+        let (parsed, _, _, _, _) = parse_maya_cli_two_pass(&args).unwrap();
+        assert_eq!(parsed.kv_cache_mode, KvCacheMode::SealKv4);
+        assert_eq!(parsed.embd_mmap_mode, EmbdMmapMode::On);
+        assert_eq!(
+            parsed.prefix_cache_dir.as_deref(),
+            Some("/nvme/dyalith-prefix")
+        );
+        assert_eq!(parsed.mtp_pruned_vocab, Some(40500));
+
+        let js = parsed.to_json();
+        let rt = MayaConfig::from_json_str(&js).unwrap();
+        assert_eq!(rt.kv_cache_mode, KvCacheMode::SealKv4);
+        assert_eq!(rt.embd_mmap_mode, EmbdMmapMode::On);
+        assert_eq!(
+            rt.prefix_cache_dir.as_deref(),
+            Some("/nvme/dyalith-prefix")
+        );
+        assert_eq!(rt.mtp_pruned_vocab, Some(40500));
+
+        let bad_args = vec!["dyalith".to_string(), "--kv-mode".to_string(), "invalid".to_string()];
+        assert!(parse_maya_cli_two_pass(&bad_args).is_err());
+        let bad_embd = vec!["dyalith".to_string(), "--embd-mmap".to_string(), "bogus".to_string()];
+        assert!(parse_maya_cli_two_pass(&bad_embd).is_err());
     }
 }

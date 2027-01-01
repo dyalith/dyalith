@@ -63,6 +63,10 @@ use super::planners::{
 };
 use super::rank_ctx::{ExpertPoolKind, RankCtx};
 use super::spec_tree::SpecTreeMeta;
+use super::turbo_spec::{
+    build_ds4_margin_protection, ds4_brain_to_nvme_snapshot, ds4_nvme_snapshot_to_brain,
+    open_ds4_nvme_prefix_tier,
+};
 use super::types::{
     BrainIngestRequest, BrainIngestResult, EngineMetricsSnapshot, GenerateRequest, GenerateStats,
     GpuTelemetry, MetricsCounters, PromptInput, RECENT_REQUESTS_CAP, RecentRequestEntry,
@@ -414,6 +418,8 @@ impl Ds4Engine {
             let exit_on_fatal = std::env::var("VOLTA_NO_EXIT_ON_FATAL").map(|v| v != "1").unwrap_or(true);
             let use_dspark_loaded = cfg.use_dspark && cfg.num_layers == NUM_BACKBONE_LAYERS;
 
+            let mp_rank = build_ds4_margin_protection(&t_arc);
+            let cfg_mtp_pruned = cfg_c.mtp_pruned_vocab;
             handles.push(thread::spawn(move || -> Result<(), String> {
                 let t_init = Instant::now();
                 let mut ctx = match RankCtx::init(
@@ -445,6 +451,8 @@ impl Ds4Engine {
                     cs_arc,
                     cfg_c.shield_countersteer_scale,
                     shield_probe_arc,
+                    cfg_mtp_pruned,
+                    mp_rank,
                     tq_arcs,
                     cp_arc,
                     Arc::clone(&w_arc),
@@ -656,6 +664,34 @@ impl Ds4Engine {
         let n_slots = cfg.parallel.max(1);
         let shadow_max_bytes = cfg.kv_shadow_ram_gib.saturating_mul(1024 * 1024 * 1024);
         let sys_prefix_max_bytes = cfg.system_prefix_cache_mib.saturating_mul(1024 * 1024);
+        let nvme_prefix_tier = match cfg
+            .prefix_cache_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(dir) => match open_ds4_nvme_prefix_tier(
+                dir,
+                &cfg.model_dir,
+                cfg.gpus.len(),
+                cfg.kv_format.as_str(),
+            ) {
+                Ok(tier) => {
+                    println!(
+                        "  [NVME-PREFIX] Tier-3 persistent prefix cache active at '{dir}' (entries={})",
+                        tier.stats().disk_entries
+                    );
+                    Some(tier)
+                }
+                Err(e) => {
+                    eprintln!(
+                        "  [NVME-PREFIX] WARNING: {e}; continuing without Tier-3 NVMe prefix cache"
+                    );
+                    None
+                }
+            },
+            None => None,
+        };
         Ok((
             EngineRuntime {
                 cfg,
@@ -678,6 +714,9 @@ impl Ds4Engine {
                     sys_prefix_max_bytes,
                     SYS_PREFIX_MIN_TOKENS_DEFAULT,
                 ),
+                nvme_prefix_tier,
+                nvme_prefix_hits: 0,
+                nvme_prefix_saves: 0,
             },
             budget,
             ab_name,
@@ -1863,6 +1902,45 @@ impl Ds4Engine {
                             } else {
                                 None
                             };
+                            // Track 9: Tier-3 NVMe prefix fallback (`--prefix-cache-dir`) survives restarts!
+                            let nvme_hit = if req_focus_milli == 0
+                                && shadow_hit.is_none()
+                                && sys_hit.is_none()
+                                && sys_boundary_len >= rt.sys_prefix_cache.min_tokens()
+                                && sys_boundary_len <= full_ids.len()
+                            {
+                                let loaded = rt
+                                    .nvme_prefix_tier
+                                    .as_mut()
+                                    .and_then(|tier| tier.load_by_tokens(&full_ids[..sys_boundary_len]).ok());
+                                if let Some((_loc, ps)) = loaded {
+                                    match ds4_nvme_snapshot_to_brain(&ps, &fp) {
+                                        Ok(container) => {
+                                            rt.nvme_prefix_hits += 1;
+                                            let arc = Arc::new(container);
+                                            if rt.sys_prefix_cache.is_enabled() {
+                                                let _ = rt.sys_prefix_cache.spill_for_tenant(
+                                                    req.tenant_id,
+                                                    Arc::clone(&arc),
+                                                    sys_boundary_len,
+                                                    None,
+                                                );
+                                            }
+                                            Some(arc)
+                                        }
+                                        Err(e) => {
+                                            eprintln!(
+                                                "  [NVME-PREFIX] WARNING: rejected invalid DS4 snapshot ({e})"
+                                            );
+                                            None
+                                        }
+                                    }
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            };
                             if slot_is_unsteered
                                 && rt.shadow_cache.is_enabled()
                                 && !rt.slot_prefixes[sid].is_empty()
@@ -1880,6 +1958,13 @@ impl Ds4Engine {
                             } else if let Some((sys_container, _, _matched)) = sys_hit {
                                 sys_prefix_restore_ms =
                                     Self::dispatch_restore_shadow_locked(&mut rt, sid, sys_container, None)?;
+                                if sid < rt.slot_tenants.len() {
+                                    rt.slot_tenants[sid] = req.tenant_id;
+                                }
+                                self.sync_metrics_slots(&rt);
+                            } else if let Some(nvme_container) = nvme_hit {
+                                sys_prefix_restore_ms =
+                                    Self::dispatch_restore_shadow_locked(&mut rt, sid, nvme_container, None)?;
                                 if sid < rt.slot_tenants.len() {
                                     rt.slot_tenants[sid] = req.tenant_id;
                                 }
@@ -2056,6 +2141,25 @@ impl Ds4Engine {
         let mut rt = self.runtime.lock().unwrap();
         if sys_prefix_capture_pos > 0 {
             if let Some(captured_sys) = sys_prefix_capture_out.lock().unwrap().take() {
+                if req_focus_milli == 0 && sys_prefix_capture_pos <= prompt_ids_for_cache.len() {
+                    if let Some(ref mut tier) = rt.nvme_prefix_tier {
+                        match ds4_brain_to_nvme_snapshot(
+                            &prompt_ids_for_cache[..sys_prefix_capture_pos],
+                            &captured_sys,
+                        ) {
+                            Ok(ps) => {
+                                if let Err(e) = tier.save_snapshot(ps) {
+                                    eprintln!("  [NVME-PREFIX] WARNING: save_snapshot failed ({e})");
+                                } else {
+                                    rt.nvme_prefix_saves += 1;
+                                }
+                            }
+                            Err(e) => {
+                                eprintln!("  [NVME-PREFIX] WARNING: encode snapshot failed ({e})");
+                            }
+                        }
+                    }
+                }
                 let _ = rt.sys_prefix_cache.spill_for_tenant(
                     req.tenant_id,
                     Arc::new(captured_sys),

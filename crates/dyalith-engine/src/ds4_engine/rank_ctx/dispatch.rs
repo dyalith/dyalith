@@ -1,4 +1,4 @@
-use dyalith_runtime::multi_volta::upload_vram_chunked;
+use dyalith_runtime::multi_volta::{GPU_AR_SIG_ATTN_OFF, upload_vram_chunked};
 use dyalith_isa_sm70::ops_sm70::SplitKOut;
 use dyalith_kv::kv_store::{HEAD_DIM, WINDOW_RING_CAP, precompute_yarn_rope_window};
 use dyalith_formats::safetensors::{SafeTensorsSet, bf16_to_f32, f32_to_f16};
@@ -563,11 +563,174 @@ impl RankCtx {
     }
 
     pub(super) fn push_rms_f32(&mut self, m: usize, x: u64, w: u64, y: u64, d: u32, wb: bool) {
-        let k_cl = self.kb.rms_f32.clone();
+        // Track 9 single-pass register-fused RMSNorm (`LDG.E.128 -> STG.E.64`, BF16 weights, D <= 6144).
+        // Toggle via `DYALITH_DS4_FUSED=0` for instant A/B silicon parity checks.
+        let k_cl = if self.turbo_flags.fused_kernels && d >= 4 && d <= 6144 && d % 4 == 0 {
+            self.kb.ds4_fused_rmsnorm_f32.clone()
+        } else {
+            self.kb.rms_f32.clone()
+        };
         let mut p = Vec::with_capacity(36);
         pu64(&mut p, x); pu64(&mut p, w); pu64(&mut p, y);
         pu32(&mut p, d); pf32(&mut p, 1.0 / (d as f32)); pf32(&mut p, 1e-20);
         self.cmd.push(&k_cl, (m as u32, 1, 1), p, wb);
+    }
+
+    /// Track 9: Fused `hc_post + hc_pre + RMSNorm(BF16 w -> FP16)` (`ar_mode = 0`, `D = 5120`),
+    /// collapsing `2 -> 1` kernel launches and removing 80 KiB/row HBM2 round-trips.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn push_ds4_fused_hc_post_pre_rms_f16(
+        &mut self,
+        m: usize,
+        sub_va: u64,
+        res_va: u64,
+        post_va: u64,
+        comb_va: u64,
+        pre_va: u64,
+        out_va: u64,
+        w_va: u64,
+        y_va: u64,
+        sub_is_bf16: bool,
+        wb: bool,
+    ) {
+        debug_assert_eq!(HIDDEN_DIM, 5120);
+        let k_cl = if sub_is_bf16 {
+            self.kb.ds4_fused_hc_post_bf16_pre_rms_f16.clone()
+        } else {
+            self.kb.ds4_fused_hc_post_f32_pre_rms_f16.clone()
+        };
+        let mut p = Vec::with_capacity(76);
+        pu64(&mut p, sub_va);
+        pu64(&mut p, res_va);
+        pu64(&mut p, post_va);
+        pu64(&mut p, comb_va);
+        pu64(&mut p, pre_va);
+        pu64(&mut p, out_va);
+        pu64(&mut p, w_va);
+        pu64(&mut p, y_va);
+        pu32(&mut p, HIDDEN_DIM as u32);
+        pf32(&mut p, 1.0 / (HIDDEN_DIM as f32));
+        pf32(&mut p, 1e-20);
+        self.cmd.push(&k_cl, (m as u32, 1, 1), p, wb);
+    }
+
+    /// Track 9: Fused 4-GPU Zero-Host BAR1/GPU-AR `(s0+s1)+(s2+s3) + hc_post + hc_pre + RMSNorm -> FP16`
+    /// (`ar_mode = 4`, `D = 5120`), collapsing `3 -> 1` kernel launches in one pushbuffer!
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn push_ds4_fused_ar4_hc_post_pre_rms_f16(
+        &mut self,
+        attn_seq: u32,
+        attn_slot: usize,
+        m: usize,
+        is_bf16: bool,
+        local_self_va: Option<u64>,
+        res_va: u64,
+        post_va: u64,
+        comb_va: u64,
+        pre_va: u64,
+        out_va: u64,
+        w_va: u64,
+        y_va: u64,
+    ) {
+        debug_assert_eq!(self.tp, 4);
+        debug_assert_eq!(HIDDEN_DIM, 5120);
+        let (mut src_vas, sig_vas) = {
+            let ga = self
+                .gpu_ar
+                .as_ref()
+                .expect("push_ds4_fused_ar4_hc_post_pre_rms_f16 called with gpu_ar=None");
+            (
+                [
+                    ga.attn_src_va(0, attn_slot),
+                    ga.attn_src_va(1, attn_slot),
+                    ga.attn_src_va(2, attn_slot),
+                    ga.attn_src_va(3, attn_slot),
+                ],
+                [
+                    ga.sig_va(0, GPU_AR_SIG_ATTN_OFF),
+                    ga.sig_va(1, GPU_AR_SIG_ATTN_OFF),
+                    ga.sig_va(2, GPU_AR_SIG_ATTN_OFF),
+                    ga.sig_va(3, GPU_AR_SIG_ATTN_OFF),
+                ],
+            )
+        };
+        let r = self.rank;
+        if let Some(self_vram) = local_self_va {
+            src_vas[r] = self_vram;
+        }
+        self.cmd.push_sys_membar();
+        self.cmd.push_sem_release(sig_vas[r], attn_seq);
+        for p in 0..4usize {
+            if p != r {
+                self.cmd.push_sem_acquire_geq(sig_vas[p], attn_seq);
+            }
+        }
+        self.cmd.push_invalidate_l1();
+
+        let k_cl = if is_bf16 {
+            self.kb.ds4_fused_ar4_bf16_hc_post_pre_rms_f16.clone()
+        } else {
+            self.kb.ds4_fused_ar4_f32_hc_post_pre_rms_f16.clone()
+        };
+        let mut p = Vec::with_capacity(100);
+        for va in src_vas {
+            pu64(&mut p, va);
+        }
+        pu64(&mut p, res_va);
+        pu64(&mut p, post_va);
+        pu64(&mut p, comb_va);
+        pu64(&mut p, pre_va);
+        pu64(&mut p, out_va);
+        pu64(&mut p, w_va);
+        pu64(&mut p, y_va);
+        pu32(&mut p, HIDDEN_DIM as u32);
+        pf32(&mut p, 1.0 / (HIDDEN_DIM as f32));
+        pf32(&mut p, 1e-20);
+        self.cmd.push(&k_cl, (m as u32, 1, 1), p, false);
+    }
+
+    /// Track 6/9: `DFlash-2` / `Plasm` single-read `B=8` native BF16 GEMM (`[8, K] x [N, K]^T -> [8, N]`).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn push_gemm_b8_bf16(&mut self, w_va: u64, x_va: u64, y_va: u64, n: u32, k: u32, wb: bool) {
+        let k_cl = self.kb.gemm_b8_bf16.clone();
+        let mut p = Vec::with_capacity(32);
+        pu64(&mut p, w_va);
+        pu64(&mut p, x_va);
+        pu64(&mut p, y_va);
+        pu32(&mut p, n);
+        pu32(&mut p, k);
+        self.cmd.push(&k_cl, ((n + 7) / 8, 1, 1), p, wb);
+    }
+
+    /// Track 6/9: Batched `B=8` Zero-Host PCIe BAR1 P2P AllReduce (`tp = 2..=4`, 8× barrier amortization).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn push_allreduce_b8_bar1(
+        &mut self,
+        peer_vas: [u64; 4],
+        out_va: u64,
+        sem_va: u64,
+        status_va: u64,
+        epoch: u32,
+        n_vec4_per_tok: u32,
+        timeout_ns: u64,
+        wb: bool,
+    ) {
+        let k_cl = match self.tp {
+            2 => self.kb.allreduce_b8_bar1_tp2.clone(),
+            3 => self.kb.allreduce_b8_bar1_tp3.clone(),
+            _ => self.kb.allreduce_b8_bar1_tp4.clone(),
+        };
+        let mut p = Vec::with_capacity(72);
+        for va in peer_vas {
+            pu64(&mut p, va);
+        }
+        pu64(&mut p, out_va);
+        pu64(&mut p, sem_va);
+        pu64(&mut p, status_va);
+        pu32(&mut p, epoch);
+        pu32(&mut p, n_vec4_per_tok);
+        pu64(&mut p, timeout_ns);
+        self.cmd.push(&k_cl, (1, 1, 1), p, wb);
     }
 
     #[allow(clippy::too_many_arguments)]

@@ -11,7 +11,7 @@
 [![CI](https://github.com/dyalith/dyalith/actions/workflows/ci.yml/badge.svg)](https://github.com/dyalith/dyalith/actions/workflows/ci.yml)
 ![Pure Rust](https://img.shields.io/badge/Rust-std--only%20%C2%B7%200%20crates-ea580c?style=flat-square&logo=rust&logoColor=white)
 ![Zero CUDA](https://img.shields.io/badge/CUDA-0%20libs%20%C2%B7%200%20ptxas-0891b2?style=flat-square)
-![SASS Audit](https://img.shields.io/badge/SASS%20Audit-229%20sm__70%20%2B%2054%20sm__120a%20PASS-0e7490?style=flat-square)
+![SASS Audit](https://img.shields.io/badge/SASS%20Audit-626%20kernels%20%C2%B7%2010%20archs%20PASS-0e7490?style=flat-square)
 [![License: MIT-NoClaude-OpenAI-1.0](https://img.shields.io/badge/License-MIT--NoClaude--OpenAI--1.0-dc2626?style=flat-square)](LICENSE)
 
 <h4>
@@ -19,8 +19,9 @@
   <a href="#verify-in-30-seconds">Quick Verify</a> &nbsp;·&nbsp;
   <a href="#verified-production-benchmarks">Benchmarks</a> &nbsp;·&nbsp;
   <a href="#architecture">Architecture</a> &nbsp;·&nbsp;
-  <a href="#multi-architecture-zero-cuda-roadmap">Roadmap</a> &nbsp;·&nbsp;
-  <a href="#foundations-and-prior-art">Foundations</a> &nbsp;·&nbsp;
+  <a href="#10-architecture-matrix">10-Arch Matrix</a> &nbsp;·&nbsp;
+  <a href="#foundations">Foundations</a> &nbsp;·&nbsp;
+  <a href="ACKNOWLEDGMENTS.md">Acknowledgments</a> &nbsp;·&nbsp;
   <a href="#operate-and-serve">Serve</a> &nbsp;·&nbsp;
   <a href="SECURITY.md">Security</a> &nbsp;·&nbsp;
   <a href="LICENSE">License</a>
@@ -30,9 +31,9 @@
 
 ---
 
-**Dyalith** is a pure-Rust (`std`-only) modular GPU inference engine featuring native 128-bit **`sm_70` (Volta)** and **`sm_120a` (Blackwell)** SASS assemblers, static kernel verifiers, an OpenAI/SSE server with integrated prompt-injection defense (`dyalith-shield`), and a live `btop`-style terminal monitor (`dyatop`).
+**Dyalith** is a pure-Rust (`std`-only) modular GPU inference engine. It ships native pure-Rust SASS assemblers, ELF64 cubin emitters, and offline static auditors for **10 NVIDIA architectures** (`sm_50`, `sm_52`, `sm_60`, `sm_61`, `sm_70`, `sm_75`, `sm_80`, `sm_86`, `sm_89`, `sm_120a`), an OpenAI/SSE server with prompt-injection defense (`dyalith-shield`), and a live terminal monitor (`dyatop`).
 
-The `20`-crate acyclic workspace has **zero external crates**, **zero Python**, and **zero CUDA user-space libraries** (`libcuda.so`, `libcublas.so`, `libcudart.so`, `libnccl.so`, `libnvrtc.so`, and `ptxas` are absent at compile time and runtime). It compiles into single static LTO binaries (`dyalith` ~13 MiB, `dyatop` ~668 KiB) that talk directly to `/dev/nvidiactl`, `/dev/nvidia*`, and `/dev/nvidia-uvm` via Linux `ioctl` and MMIO `BAR0` doorbells.
+The `24`-crate acyclic workspace (`23` library/monitor crates plus the root CLI) has **zero external crates**, **zero Python**, and **zero CUDA user-space libraries** (`libcuda.so`, `libcublas.so`, `libcudart.so`, `libnccl.so`, `libnvrtc.so`, and `ptxas` are absent at compile time and runtime). It compiles into single static binaries that talk directly to `/dev/nvidiactl`, `/dev/nvidia*`, and `/dev/nvidia-uvm` via Linux `ioctl` and MMIO doorbells.
 
 <div align="center">
 <picture>
@@ -43,8 +44,8 @@ The `20`-crate acyclic workspace has **zero external crates**, **zero Python**, 
 </div>
 
 > [!NOTE]
-> **Supported Hardware Today:** Live zero-CUDA GPU execution targets both **NVIDIA Volta (`sm_70`: V100 / V100S / PG500 / TITAN V)** on Linux `nvidia.ko` (R580+) and **NVIDIA Consumer/Workstation Blackwell (`sm_120a`: GeForce RTX 5080 / 5090 / RTX PRO Blackwell, GB20x)** on Linux Open GPU Kernel Modules + GSP (R615/R620+), with multi-arch exact-integer IR contracts in place across `sm_75`–`sm_100a`.
-> **No GPU is required** to build and verify the workspace: all 246 unit tests, `ldd` zero-CUDA verification, `--audit-sass` (229 `sm_70` kernels), `--audit-sass-sm120` (54 `sm_120a` kernels), `--pr52-verify` (Dyalith Shield), `--export-ds4-cubin`, and `--pr24-cpu-bench` (AVX-512 exact MoE) run completely offline on CPU.
+> **Supported Hardware Status:** Three architectures are **`[LIVE SILICON VERIFIED]`** today: **Pascal `sm_61`** (GTX 1070 8 GB), **Volta `sm_70`** (4× Tesla V100 / PG500 32 GiB), and **Blackwell `sm_120a`** (RTX 5080 16 GiB). Seven more architectures (`sm_50`, `sm_52`, `sm_60`, `sm_75`, `sm_80`, `sm_86`, `sm_89`) are **`[STATICALLY-AUDITED + NVDISASM-VERIFIED — CALL FOR SILICON TESTERS]`**.
+> **No GPU is required** to build and verify the workspace: all **406** unit tests, `ldd` zero-CUDA verification, all **10** static SASS audits (**626** kernels, **0** violations), `--verify-ds4-turbo` (6/6 CPU gates), `--pr52-verify` (Dyalith Shield), and `--pr24-cpu-bench` run offline on CPU.
 
 ---
 
@@ -53,22 +54,27 @@ The `20`-crate acyclic workspace has **zero external crates**, **zero Python**, 
 No CUDA toolkit, no Python environment, and no crates.io downloads required:
 
 ```bash
-# 1. Run all 246 workspace unit tests (debug or release, warnings denied)
-RUSTFLAGS="-D warnings" cargo test --release --workspace
+# 1. Run all 406 workspace unit tests (warnings denied)
+RUSTFLAGS="-D warnings" cargo test --workspace
 
-# 2. Build static LTO binaries and confirm zero CUDA linkage
-RUSTFLAGS="-D warnings" cargo build --release --workspace
+# 2. Build release binary and confirm zero CUDA linkage and zero external crates
+RUSTFLAGS="-D warnings" cargo build --release --bin dyalith
+grep -c 'source =' Cargo.lock || true   # must be 0
 ldd target/release/dyalith
 
-# 3. Statically verify all hand-emitted sm_70 (229) and sm_120a (54) SASS kernels (0 CUDA, 0 nvdisasm)
-./target/release/dyalith --audit-sass
-./target/release/dyalith --audit-sass-sm120
+# 3. Statically verify all 626 kernels across 10 NVIDIA architectures (0 CUDA, 0 nvdisasm)
+for flag in --audit-sass-sm50 --audit-sass-sm52 --audit-sass-sm60 --audit-sass-sm61 \
+            --audit-sass --audit-sass-sm75 --audit-sass-sm80 --audit-sass-sm86 \
+            --audit-sass-sm89 --audit-sass-sm120; do
+  ./target/release/dyalith "$flag"
+done
 
-# 4. Run offline Dyalith Shield red-team & parity gates (4/4 gates, <1 ms)
+# 4. Run offline CPU verification gates (Track 9 DS4 Turbo + Dyalith Shield)
+./target/release/dyalith --verify-ds4-turbo
 ./target/release/dyalith --pr52-verify
 ```
 
-Expected linkage & static SASS audit output:
+Expected linkage & Volta `sm_70` static SASS audit output:
 
 ```text
 $ ldd target/release/dyalith
@@ -80,12 +86,10 @@ $ ldd target/release/dyalith
 
 $ ./target/release/dyalith --audit-sass
 === VOLTA sm_70 STATIC SASS AUDITOR (--audit-sass, ZERO CUDA / ZERO nvdisasm) ===
-  Kernels audited : 229
-  Instructions    : 99304 (1551.6 KiB raw sm_70 SASS)
-  HMMA.884 insns  : 10196
-  .reuse insns    : 15682
+  Kernels audited : 382
+  Instructions    : 133592 (2087.4 KiB raw sm_70 SASS)
   Min GPR headroom: 0 (tightest: sass_hmma_16x16x16_sm70 (max=R29, regs=32))
-  PASS: 0 violations across all 229 kernels
+  PASS: 0 violations across all 382 kernels
 ```
 
 ---
@@ -95,7 +99,7 @@ $ ./target/release/dyalith --audit-sass
 - **Unmodified `SafeTensors` & `GGUF` — Beyond Legacy CUDA Limits:** Loads stock Hugging Face `SafeTensors` shards (and `GGUF`) directly with zero offline conversion or Python tooling, executing native **`MXFP4` (`E2M1` + `E8M0`)**, deterministic **`BF16`**, and **`FP4` / `TurboQuant` KV** on 2017 `sm_70` Volta GPUs where official CUDA / cuBLAS lack native `MXFP4` and `BF16` Tensor Core support (normally gated to Ampere `sm_80` / Blackwell `sm_100`).
 - **Bit-Exact Associative `MXFP4` MoE (`0 ULP`):** Dyadic `P=4` 2-bit math, a 256 KiB deterministic `BF16` SiLU LUT, and associative integer superaccumulators (`BinnedAcc16`) deliver **0 / 5,120 diffs (`0 ULP`)** across GPUs, `AVX-512 VNNI` CPU workers, and batch sizes `M = 1..32`.
 - **Direct-to-Silicon GPU Execution:** Talks straight to `/dev/nvidiactl`, `/dev/nvidia*`, and `/dev/nvidia-uvm` via Linux `ioctl`, MMIO `BAR0` doorbells, dual Copy Engine async DMA, GPU-resident Zero-Host AllReduce, and hand-assembled 128-bit `sm_70` SASS.
-- **Statically Checked Machine Code (`--audit-sass`):** Decodes and audits every emitted 128-bit SASS instruction across all 229 kernels (Volta top-2 reserved ITS GPRs, vector register alignment, `TABLES_opex` scheduling, `.reuse` legality, branch bounds, SMEM/barrier limits) with **0 violations** and zero `nvdisasm`.
+- **Statically Checked Machine Code (`--audit-sass`):** Decodes and audits every emitted 128-bit SASS instruction across all 382 Volta `sm_70` kernels (top-2 reserved ITS GPRs, vector register alignment, `TABLES_opex` scheduling, `.reuse` legality, branch bounds, SMEM/barrier limits) with **0 violations** and zero `nvdisasm` — 626 audited kernels across 10 architectures.
 - **Production Scale on Live Silicon (`1M–10.5M` Context):** Executes unmodified 476 GiB Native 4-bit `MXFP4` `DeepSeek-V4.1-Flash-1214` (40 layers, 384+1 experts, 3-layer `DSpark`, 189.17 GiB `Engram`, 1M `FP4` KV) and `IQ2_XXS` `Maya-S` up to **10.5M (`10,485,760`) `TurboQuant` context** on 4× 32 GiB Volta PCIe Gen3 GPUs with **0 XIDs** and **0 / 0 / 0 / 0 ECC errors**.
 - **Integrated Security & Live Telemetry:** Ships pure-Rust OpenAI/SSE serving + embedded zero-CDN WebUI, `dyalith-shield` (KV provenance tracking, quarantined Q-LLM grammar, trusted plan fork, egress tool firewall), and `dyatop` (live `btop`-style Braille-waveform monitor).
 
@@ -107,7 +111,7 @@ $ ./target/release/dyalith --audit-sass
 | **`FP8 E4M3FN` + `UE8M0` (32×32)** | Unsupported (gated to Ada/Hopper `sm_89`/`sm_90`+) | Hand-emitted `sm_70` FP8 `HMMA` kernels (`16×16×128` / `16×32×128`), zero FP16 upcast |
 | **Native `BF16` Tensor Cores** | Unsupported (gated to Ampere `sm_80`+); errors or forces FP16/FP32 cast | Native `sm_70` `BF16` `HMMA` (`64×64×32`, `16×32×64`) + exact 256 KiB `BF16` SiLU LUT |
 | **Direct `SafeTensors` & `GGUF`** | Requires Python, PyTorch, CUDA toolkit, or offline conversion | Zero-copy `mmap` stock Hugging Face `SafeTensors` + `GGUF` (`F32/F16/BF16/FP8/MXFP4/Q8/Q6/Q4/IQ2_XXS/IQ1_S`), **284.1 tok/s** `IQ2_XXS` |
-| **Volta Lifecycle (CUDA 12.8 / 13+)** | Deprecated / dropped by modern CUDA toolchains | Immune: direct Linux `nvidia.ko` `ioctl` + `BAR0` MMIO, **229/229** verified `sm_70` SASS kernels |
+| **Volta Lifecycle (CUDA 12.8 / 13+)** | Deprecated / dropped by modern CUDA toolchains | Immune: direct Linux `nvidia.ko` `ioctl` + `BAR0` MMIO, **382/382** verified `sm_70` SASS kernels |
 | **2-Bit Ternary GEMM vs cuBLAS** | No native 2-bit Tensor Core kernel | **77.94 TF** (+19.1% vs cuBLAS FP16), **97.01 eff TF** (1.48×) `X@Xᵀ`, **6.75 µs** (4.16×) decode |
 | **Multi-GPU (No NVLink) + CPU** | NCCL stalls on PCIe Gen3 host sync; non-deterministic GPU/CPU drift | Zero-Host PCIe `BAR1` P2P AllReduce (**13.7–38.5 µs**, **37×** less wait) + `43× AVX-512` 5th rank at **0 ULP** |
 | **10.5M Context & KV Security** | OOMs or requires multi-node cluster; no KV-level prompt-injection guard | **10.5M** TurboQuant KV (**582.7 µs**/step, 1.24M hot), 189 GiB pinned `Engram`, 50.8 ms `.brain`, `dyalith-shield` (0.0% ASR) |
@@ -124,15 +128,15 @@ $ ./target/release/dyalith --audit-sass
 </picture>
 </div>
 
-Dyalith separates **compile-time modularity** (20 crates across 8 acyclic DAG layers, zero-cost static generics) from **runtime deployment** (single static LTO binary with zero IPC overhead).
+Dyalith separates **compile-time modularity** (24 crates across 8 acyclic DAG layers, zero-cost static generics) from **runtime deployment** (single static LTO binary with zero IPC overhead).
 
 <details>
-<summary><strong>Explore the 20-crate workspace DAG (8 layers, 0 cycles, 0 external crates)</strong></summary>
+<summary><strong>Explore the 24-crate workspace DAG (8 layers, 0 cycles, 0 external crates)</strong></summary>
 
 | Layer | Crate(s) | Role |
 | :---: | --- | --- |
 | **L0** | `dyalith-core` | Scalar codecs, RFC8259 JSON, IQ2 LUT, multi-arch IR, `IsaBackend`, `ExactnessObligation` |
-| **L1** | `dyalith-hal-nvrm`, `dyalith-isa-sm70`, `dyalith-isa-sm120`, `dyalith-formats`, `dyalith-spec` | `/dev/nvidia*` `ioctl`, `QmdV02_02` & `QmdV05_00`, `GpuHal`, `sm_70` & `sm_120a` SASS, static auditors, SafeTensors/GGUF, `ModelArchitecture` (`DeepSeekV4FlashArch`, `DenseGqaArch`) |
+| **L1** | `dyalith-hal-nvrm`, `dyalith-isa-sm6x`, `dyalith-isa-sm70`, `dyalith-isa-sm75`, `dyalith-isa-sm8x`, `dyalith-isa-sm89`, `dyalith-isa-sm120`, `dyalith-formats`, `dyalith-spec` | `/dev/nvidia*` `ioctl`, `QmdV02_02` & `QmdV05_00`, `GpuHal`, 10-arch SASS assemblers & static auditors (`sm_50`/`52`/`60`/`61`/`70`/`75`/`80`/`86`/`89`/`120a`), SafeTensors/GGUF/EXL3, `ModelArchitecture` |
 | **L2** | `dyalith-exact-moe`, `dyalith-config`, `dyalith-shield` | `P=4+2bit` MXFP4 math, `BinnedAcc16`, config & budget planner, prompt-injection & KV provenance defense |
 | **L3** | `dyalith-cpu`, `dyalith-kv`, `dyalith-sampling`, `dyalith-tokenizer` | NUMA `AVX-512 VNNI` pool, `1M` FP4 / `10.5M` TurboQuant KV, TreeSpark samplers, BPE + Engram hash |
 | **L4** | `dyalith-brain`, `dyalith-runtime` | `#![forbid(unsafe_code)]` SHA-256 `.brain` / `VTKV0001`, multi-arch `arch_dispatch`, `TP=1..4`, Zero-Host AR, `ExpertCachePolicy` |
@@ -193,7 +197,7 @@ Dyalith separates **compile-time modularity** (20 crates across 8 acyclic DAG la
 
 #### Real-Model Head-to-Head: `Qwen3.5-9B-Q4_K_M.gguf` vs `llama.cpp` CUDA (Same RTX 5080 & GGUF)
 
-Full 32-layer hybrid architecture (**24 Gated DeltaNet recurrent layers + 8 Full Gated GQA `d=256` layers with QK-Norm, partial NeoX RoPE & 8-warp Split-K FlashDecoding + 248K vocab LM head + 2-stage GPU argmax**), losslessly repacked from stock `Q4_K_M` GGUF (`Q4_K`/`Q5_K`/`Q6_K`/`Q8_0` → `5.20 GiB` VRAM in `1.97 s`), executing **381 fused pure-Rust `sm_120a` SASS ops per token** via `ReplayTemplate` + `QmdV05_00::DEPENDENT_QMD` hardware chaining, GPU-resident `Q4` embeddings, pinned sysmem token I/O (0 CE DMAs/tok), **`HMMA.16816.BF16` Tensor Core prefill**, and **V100S-ported `SamDrafter` lossless speculative decoding** verified in a **single GDDR7 weight pass** via fused `M = 16 / 32` `Q4/Q5/Q6 → BF16 → HMMA.16816.F32.BF16` kernels with zero-copy ping-pong DeltaNet checkpointing and exact rollback:
+Full 32-layer hybrid architecture (**24 Gated DeltaNet recurrent layers + 8 Full Gated GQA `d=256` layers with QK-Norm, partial NeoX RoPE & 8-warp Split-K FlashDecoding + 248K vocab LM head + 2-stage GPU argmax**), losslessly repacked from stock `Q4_K_M` GGUF (`Q4_K`/`Q5_K`/`Q6_K`/`Q8_0` → `5.20 GiB` VRAM in `1.97 s`), executing **381 fused pure-Rust `sm_120a` SASS ops per token** via `ReplayTemplate` + `QmdV05_00::DEPENDENT_QMD` hardware chaining, GPU-resident `Q4` embeddings, pinned sysmem token I/O (0 CE DMAs/tok), **`HMMA.16816.BF16` Tensor Core prefill**, and **V100S-ported `SamDrafter` lossless speculative decoding** verified in a **single GDDR7 weight pass** via fused `M = 16 / 32` `Q4/Q5/Q6 → BF16 → HMMA.16816.F32.BF16` kernels with zero-copy ping-pong DeltaNet checkpointing and exact rollback (**57 audited `sm_120a` kernels**):
 
 | Engine / Mode | Backend & Workload | Throughput | Latency | Notes |
 | --- | --- | ---: | ---: | --- |
@@ -219,20 +223,65 @@ Full 32-layer hybrid architecture (**24 Gated DeltaNet recurrent layers + 8 Full
 | **`Sm120GqaEngine` Q8 / BF16** (`--sm120-infer-bench`) | 32L Llama-3-8B (`6.51 / 13.00 GiB`) | `max_abs = 4.47e-6 / 2.15e-6` | **103.66 / 59.06 tok/s** | **724.1 / 824.5 GB/s** GDDR7 (85.9% peak), `513` kernels / 1 doorbell |
 | **PCIe DMA (`0xCAB5`)** (`--probe`) | 16 MiB H2D / D2H roundtrip | **bit-exact** | **43.14 / 51.41 GB/s** | Dual dedicated async Copy Engines |
 
+### Live Pascal (`sm_61`) Silicon Benchmarks (GTX 1070 8 GB, 0 CUDA)
+
+| Model / Format | Backend | Decode Speed | Notes |
+| --- | --- | ---: | --- |
+| **`Qwen3.5-9B-Q4_K_M`** (GGUF) | Pure Rust `sm_61` (**0 CUDA, 0 crates**) | **33.03–35.57 tok/s** | Track 10 live GP104 hazard fixes (`yield`, `RRO.EX2`, `CVT` stall) + `SealKV4` auto KV |
+| **`Qwen3.5-0.8B` (SafeTensors BF16)** | Pure Rust `sm_61` (**0 CUDA, 0 crates**) | **117.15–129.52 tok/s** | Direct unmodified SafeTensors BF16 on 2016 Pascal |
+
+### Live Volta (`sm_70`) `Qwen3.5` / `Qwen3.8` vs `llama.cpp` CUDA (Track 3, `95/95` Live Kernels PASS)
+
+| Model / Format | `tg128` (`TP=1`) | `tg128` (`TP=4`) | `pp512` (`TP=4`) | Notes |
+| --- | ---: | ---: | ---: | --- |
+| **`Qwen3.5-9B-Q4_K_M`** | **145.59 tok/s** (**+31.1%** vs `llama.cpp` CUDA) | **247.70 tok/s** (**2.31×** vs `llama.cpp` CUDA) | **2,948.45 tok/s** (**+4.2%** vs `llama.cpp` CUDA) | `CHUNK_M=512` `HMMA.884` + coalesced BF16 3-peer AllReduce, `16/16` greedy parity |
+| **`Qwen3.5-27B-UD-IQ4_XS`** (`13.00 GiB`) | **54.03 tok/s** (**+30.7%** vs `llama.cpp` CUDA) | **101.14 tok/s** (**2.47×** vs `llama.cpp` CUDA) | **1,137.35 tok/s** (**+40.4%** vs `llama.cpp` CUDA) | Native `IQ4_XS` dequant-to-FP16 + `HMMA.884`, `16/16` greedy parity |
+| **`Qwen3.5-9B-BF16`** | **1,972 tok/s** (`pp512`) | **155.02 tok/s** (**2,461.5 GB/s** agg HBM2) | **2,822.88 tok/s** | Direct zero-scratch BF16 `HMMA.884 64×64×32`, `16/16` greedy parity |
+
+Live 4-way Hermes Agent verification: **`4/4 EXACT`** tool-call completions in **`32 s`** / **`41 s`** on 4× V100 PCIe Gen3 (0 CUDA, 0 XIDs).
+
+### Live 4× V100 Head-to-Head: `Qwen4-35B-A3B-Q8_0` (`qwen4exp`, 0 CUDA vs CUDA)
+
+| Engine | Backend | `tg128` Decode | `pp512` | `pp2048` | VRAM / GPU | Load Time |
+| --- | --- | ---: | ---: | ---: | --- | ---: |
+| **Dyalith (`--qwen35moe`)** | Pure Rust `sm_70` (**0 CUDA, 0 crates**) | **`112.02 tok/s`** (`8.93 ms/tok`) | `109.58 tok/s` (`4,672.4 ms`, token-by-token) | `106.57 tok/s` (`19,217.8 ms`, token-by-token) | `9.41 GiB × 4` (+383.9 MiB state) | `6.97 s` (warm) / `329.56 s` (cold HDD) |
+| **`llama.cpp-qwen4` (`b1-525dba5`)** | CUDA + cuBLAS (`-ngl 99 -sm layer`) | `87.4 tok/s` (`79.7–84.3` other prompts) | **`1,294.6 t/s`** | **`2,466.7 t/s`** | `9,780 / 9,832 / 8,942 / 7,712 MiB` | ~10–15 s |
+| **`llama.cpp` (`inkling-b12916`)** | CUDA + cuBLAS | Unsupported | Unsupported | Unsupported | `unknown pre-tokenizer type: 'qwen4'` | — |
+| **Strata (`strata-native` v0.1.45.7)** | CUDA 12 | Shape mismatch | Shape mismatch | Shape mismatch | `layer 0 blob is 3342336 B but its formats make 5222400` (`ff_exp=800` build; `strata-qwen4-runtime` absent) | — |
+| **`strata-inkling` (`v0.1.71`)** | CUDA 12.9 | Unsupported | Unsupported | Unsupported | `Inkling-2-Mini Shape Engine` (`unknown option: --pack`) | — |
+
+Dyalith decode runs **+28.2% to +32.9% faster** than `llama.cpp-qwen4` CUDA on identical 4× V100 GPUs and GGUF weights. Batched Tensor-Core prefill for `qwen35moe`/`qwen4exp` is planned next.
+
+### Live 4× V100 A/B: `DeepSeek-V4.1-Flash` Maya-S `IQ2_XXS` (`DYALITH_DS4_FUSED=0` vs `1`)
+
+| Arm | Boot Time | `parity` (`8` tok) | `tg128` (`128` tok) | `pp512` (`685` prompt tok) | VRAM / GPU | Parity vs A |
+| --- | ---: | ---: | ---: | ---: | --- | --- |
+| **A: `DYALITH_DS4_FUSED=0`** | `76.26 s` | `79.58 tok/s` (`ar=4.091 ms`) | `74.36 tok/s` (`acc=2.67`, `ar=2.628 ms`) | `813.73 tok/s` (`dt=1.066 s`, uncached) | `32,102 MiB × 4` | baseline |
+| **B: `DYALITH_DS4_FUSED=1`** | `76.37 s` | **`85.05 tok/s`** (`ar=3.747 ms`) | **`76.00 tok/s`** (`acc=2.78`, `ar=2.546 ms`) | `dt=0.290 s` (prefix-cache hit) | `32,102 MiB × 4` | **exact match** (`parity`, `tg128`) |
+| **B2: `FUSED=1 --mtp-pruned-vocab 40500`** | `76.34 s` | **`85.12 tok/s`** (`ar=3.831 ms`) | `75.19 tok/s` (`acc=2.72`, `ar=2.598 ms`) | `dt=0.287 s` (prefix-cache hit) | `32,102 MiB × 4` | exact match (`parity`) |
+
+All 3 arms reported `zero_cuda: true`, `engine_ready: true`, `120` `/api/metrics` keys, **0 XIDs**, and released all 4 V100 GPUs to `1 MiB` on shutdown. Arms B and B2 used the live-silicon fix in `ds4_turbo_sm70.rs` (`L593`/`L739` `stall(1)` → `stall(6)` before `imad`).
+
 ---
 
-## Multi-Architecture Zero-CUDA Roadmap
+## 10-Architecture Matrix
 
-`dyalith-core::ir_contract` defines hardware capabilities and `0 ULP` exactness contracts across NVIDIA GPU generations while keeping existing `sm_70` behavior unchanged:
+All 10 NVIDIA architectures compile cleanly from pure Rust (`std`-only) and pass offline static SASS audits with **0 violations** (**626 total kernels**).
 
-| Step | Target | Tensor MMA & Async Path | Control Plane | Exactness Contract (`0 ULP`) |
-| :---: | --- | --- | --- | --- |
-| **Live** | **`sm_70`** (Volta) | `HMMA.884` + `IDP4A` (229 kernels) | Proprietary RM `ioctl` (R580) | Dyadic `P=4` 2-bit + `BinnedAcc16` |
-| **Live** | **`sm_120a`** (Blackwell) | `OMMA.SF.16864` MXFP4, `IMMA.16832` S8, `HMMA.16816` + Fused `M=16/32` Quant→HMMA + Qwen3.5/GQA Engines (54 kernels) | Open Modules + GSP (R615/R620+) | Exact `s8→s32` + `2.15B`-MMA `FpCharacterizationGate` |
-| **1** | **`sm_75`** (Turing) | `IMMA s8×s8→s32` (no weight planes) | Open GPU Kernel Modules + GSP | Exact `i32` sum (`K·128² < 2³¹`) |
-| **2** | **`sm_80/86/89`** | `m16n8k32 s8`, `cp.async`, FP8 (`sm_89`) | Open GPU Kernel Modules + GSP | Exact `s8→s32` + checked stall tables |
-| **3** | **`sm_90a`** (Hopper) | `wgmma s8`, TMA | Open GPU Kernel Modules + GSP | Exact `wgmma s8` + TMA schedule IR |
-| **4** | **`sm_100a`** | `tcgen05.mma` (`i8`, `mxf4`), TMEM, TMA | Open Modules + GSP | Exact `i8` / checked `mxf4` |
+| Arch | Generation | Audited Kernels | Status | Community Verify Commands |
+| --- | --- | ---: | --- | --- |
+| **`sm_50`** | Maxwell (GM107/GM108: GTX 750 Ti) | 20 | `[STATICALLY-AUDITED + NVDISASM-VERIFIED — CALL FOR SILICON TESTERS]` | `--audit-sass-sm50` · `--verify-maxwell` |
+| **`sm_52`** | Maxwell (GM200/204/206: GTX 980 Ti, M40) | 20 | `[STATICALLY-AUDITED + NVDISASM-VERIFIED — CALL FOR SILICON TESTERS]` | `--audit-sass-sm52` · `--verify-maxwell` |
+| **`sm_60`** | Pascal (GP100: Tesla P100 12/16 GB) | 21 | `[STATICALLY-AUDITED + NVDISASM-VERIFIED — CALL FOR SILICON TESTERS]` | `--audit-sass-sm60` · `--verify-pascal` |
+| **`sm_61`** | Pascal (GP102/104/106: GTX 1070, 1080 Ti, P40) | 23 | **`[LIVE SILICON VERIFIED]`** (GTX 1070 8 GB) | `--audit-sass-sm61` · `--verify-pascal` |
+| **`sm_70`** | Volta (GV100: V100 / V100S / PG500) | **382** | **`[LIVE SILICON VERIFIED]`** (4× V100 32 GiB) | `--audit-sass` · `--qwen35-verify` · `--verify-qwen35moe` |
+| **`sm_75`** | Turing (TU10x/TU11x: T4, RTX 2080 Ti, CMP 30/40/50HX) | 30 | `[STATICALLY-AUDITED + NVDISASM-VERIFIED — CALL FOR SILICON TESTERS]` | `--audit-sass-sm75` · `--verify-turing` |
+| **`sm_80`** | Ampere (GA100: A100 40/80 GB, A30, CMP 170HX) | 24 | `[STATICALLY-AUDITED + NVDISASM-VERIFIED — CALL FOR SILICON TESTERS]` | `--audit-sass-sm80` · `--verify-ampere` |
+| **`sm_86`** | Ampere (GA102..107: RTX 3090, A6000, A40, A10) | 23 | `[STATICALLY-AUDITED + NVDISASM-VERIFIED — CALL FOR SILICON TESTERS]` | `--audit-sass-sm86` · `--verify-ampere` |
+| **`sm_89`** | Ada Lovelace (AD10x: RTX 4090/4060, L40S, L4, FP8 `QMMA`) | 26 | `[STATICALLY-AUDITED + NVDISASM-VERIFIED — CALL FOR SILICON TESTERS]` | `--audit-sass-sm89` · `--verify-ada` |
+| **`sm_120a`** | Blackwell (GB20x: RTX 5080 / 5090 / PRO) | **57** | **`[LIVE SILICON VERIFIED]`** (RTX 5080 16 GiB) | `--audit-sass-sm120` · `--sm120-suite` |
+
+If you own Maxwell, Tesla P100, Turing, Ampere, or Ada Lovelace hardware on Linux, please run the matching `--verify-*` command and share the output in a GitHub issue.
 
 ---
 
@@ -273,12 +322,12 @@ C++20 callers can include `include/volta_tc_nocuda.h` and link `target/release/l
 
 ## Foundations
 
-The table below shows the highest-impact scientific works behind Dyalith in sequence from highest to lowest effect. See **[FOUNDATIONS.md](FOUNDATIONS.md)** for the full ranked table of 47 works with crate links and priority notes.
+The table below shows the highest-impact scientific works behind Dyalith in sequence from highest to lowest effect. See **[FOUNDATIONS.md](FOUNDATIONS.md)** for the full ranked table of 57 works with crate links and priority notes.
 
 | Rank | Country | Author | Year | Work | Effect on Dyalith |
 | --- | --- | --- | --- | --- | --- |
 | 1 | 🇨🇳 China | DeepSeek-AI | 2026 | *DeepSeek-V4.1-Flash* (`arXiv:2609.19969`) | 40-layer MoE backbone, CED skip, CSA2 index, 288-byte FP4 KV, DSpark, and Engram |
-| 2 | 🇺🇸 USA | Z. Jia, M. Maggioni, B. Staiger, and D. P. Scarpazza | 2018 | *Dissecting the NVIDIA Volta GPU Architecture* (`arXiv:1804.06826`) | Volta `sm_70` latencies, `.reuse` rules, and `HMMA.884` layouts for 229 SASS kernels |
+| 2 | 🇺🇸 USA | Z. Jia, M. Maggioni, B. Staiger, and D. P. Scarpazza | 2018 | *Dissecting the NVIDIA Volta GPU Architecture* (`arXiv:1804.06826`) | Volta `sm_70` latencies, `.reuse` rules, and `HMMA.884` layouts for 382 SASS kernels |
 | 3 | 🇬🇧 UK | M. Fasi, N. J. Higham, M. Mikaitis, and S. Pranesh | 2021 | *Numerical behavior of NVIDIA tensor cores* (*PeerJ CS* 7:e330) | Exact `HMMA.884` integer bounds for `0 ULP` math |
 | 4 | 🇺🇸 USA | P. Ahrens, J. Demmel, and H. D. Nguyen | 2020 | *Algorithms for Efficient Reproducible Floating Point Summation* (*ACM TOMS* 46(3)) | Fixed-grid binned `i64` exact summation (`BinnedAcc16`, `BinnedAcc24`) |
 | 5 | ☭ USSR | N. P. Brusentsov, S. L. Sobolev, and E. A. Zhogolev | 1958–1965 | *Small digital computing machine "Setun"* (*Setun*, 1958) | Balanced ternary `{-1, 0, +1}` 2-bit SASS GEMM and signed-digit `MXFP4` planes |
@@ -299,7 +348,9 @@ The table below shows the highest-impact scientific works behind Dyalith in sequ
 | 29 | ☭ USSR | L. V. Kantorovich | 1939 / 1948 | *Mathematical Methods of Organizing and Planning Production* (Leningrad, 1939) | Linear programming (8 years before Dantzig) behind CPU/GPU makespan scheduling |
 | 40–45 | ☭ USSR / 🇬🇧 UK / 🇷🇺 Russia | V. S. Burtsev, B. A. Babayan, V. Vovk, A. N. Tikhonov, V. N. Vapnik, A. Ya. Chervonenkis, and A. N. Shiryaev | 1943–2005 | *Elbrus-1/2*, *Algorithmic Randomness*, *Regularization*, *Generalized Portrait*, and *Quickest Detection* | Hardware-tagged KV provenance, Split Conformal bounds, `L2` covariance shrinkage, `SHP1` probes, and drift checks (`dyalith-shield`) |
 
-Full ranked bibliography (Ranks 1–47): **[FOUNDATIONS.md](FOUNDATIONS.md)** — also at **[dyalith.ai/foundations](https://dyalith.ai/foundations)**.
+Full ranked bibliography (Ranks 1–57): **[FOUNDATIONS.md](FOUNDATIONS.md)** — also at **[dyalith.ai/foundations](https://dyalith.ai/foundations)**.
+
+Contributors and open-source engineering adaptations are credited separately in **[ACKNOWLEDGMENTS.md](ACKNOWLEDGMENTS.md)**. Release attribution rules live in **[.agents/rules/release-attribution.md](.agents/rules/release-attribution.md)**.
 
 ---
 

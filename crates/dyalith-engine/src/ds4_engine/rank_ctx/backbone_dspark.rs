@@ -38,6 +38,10 @@ use super::super::constants::{
 };
 use super::super::cont_batch::{ContBatchAttnSpec, ContBatchSlotSlice};
 use super::super::spec_tree::SpecTreeMeta;
+use super::super::turbo_spec::{
+    ds4_zero_entropy_draft_sample, ds4_zero_entropy_verify_step, gather_pruned_logits,
+    verify_ds4_draft_block_b8, verify_ds4_tree_siblings_scalar_protected,
+};
 use super::super::weight_loader::{embed_row_to_f32, f32_bytes, pu32, pu64, u16_bytes, u32_bytes};
 
 impl RankCtx {
@@ -824,6 +828,88 @@ impl RankCtx {
                 }
             }
             out
+        // Track 9 (`arXiv:2612.25280`): when Zero-Entropy is active on unfiltered `T > 0`, use exact full-vocab
+        // coupled path directly (skips shard Top-64 truncation so drafter & verifier share identical RNG stream).
+        } else if coupled.is_some()
+            && self.turbo_flags.zero_entropy
+            && !sampling.has_penalties()
+            && sampling.temperature > 1e-6
+            && sampling.top_p >= 0.9999
+            && sampling.top_k == 0
+            && sampling.min_p <= 0.0
+        {
+            // Fall straight into the exact full-vocab coupled loop below.
+            if self.deferred_promo.is_some() {
+                let hd_sem = self.cmd.kick_async(&mut self.dev)?;
+                self.run_deferred_promo(weights)?;
+                if let Some(sem) = hd_sem {
+                    self.dev.compute_wait(sem)?;
+                }
+            } else {
+                self.cmd.exec(&mut self.dev)?;
+            }
+            let v_loc_u = v_loc as usize;
+            self.dev.dma_copy(self.ar_out_va, self.sc.head_logits, head_m * v_loc_u * 4)?;
+            let t_ar = Instant::now();
+            self.hub.all_gather_f32(self.rank, head_m * v_loc_u);
+            self.allreduce_us += t_ar.elapsed().as_secs_f64() * 1e6;
+            let (drafts, _) = coupled.unwrap();
+            let req_seed = sampling.seed.unwrap_or(0);
+            if self.rank == 0 {
+                let mut row_logits = vec![0.0f32; VOCAB_SIZE];
+                let mut accepted_drafts = 0usize;
+                let mut next_tok = 0u32;
+                let mut rejected = false;
+                {
+                    let flat = self.read_ar_in_f32(self.tp * head_m * v_loc_u);
+                    for mi in 0..head_m {
+                        for r in 0..self.tp {
+                            let s_off = (r * head_m + mi) * v_loc_u;
+                            row_logits[r * v_loc_u..(r + 1) * v_loc_u]
+                                .copy_from_slice(&flat[s_off..s_off + v_loc_u]);
+                        }
+                        let tok_pos = start_pos + mi;
+                        if mi < drafts.len() {
+                            match ds4_zero_entropy_verify_step(
+                                drafts[mi],
+                                &row_logits,
+                                sampling.temperature,
+                                req_seed,
+                                tok_pos,
+                            )? {
+                                dyalith_spec::zero_entropy_spec::StepVerifyDecision::Accept(_) => {
+                                    accepted_drafts += 1;
+                                }
+                                dyalith_spec::zero_entropy_spec::StepVerifyDecision::Reject { replacement } => {
+                                    next_tok = replacement;
+                                    rejected = true;
+                                    break;
+                                }
+                            }
+                        } else {
+                            next_tok = ds4_zero_entropy_draft_sample(
+                                &row_logits,
+                                sampling.temperature,
+                                req_seed,
+                                tok_pos,
+                            )?;
+                        }
+                    }
+                }
+                if !rejected && head_m <= drafts.len() {
+                    next_tok = drafts.last().copied().unwrap_or(0);
+                }
+                let pair = [accepted_drafts as u32, next_tok];
+                self.dev.buf_mut(self.ar_out_id).as_mut_slice()[..8]
+                    .copy_from_slice(u32_bytes(&pair));
+            }
+            self.hub.broadcast_from_rank0(self.rank, 8);
+            let (acc_n, nt) = unsafe {
+                let p = self.dev.buf(self.ar_in_id).cpu_ptr as *const u32;
+                (*p as usize, *p.add(1))
+            };
+            self.t_head_us += t_hd.elapsed().as_secs_f64() * 1e6;
+            return Ok((Vec::new(), Some((acc_n, nt))));
         } else if self.gpu_sample && !has_quarantine && !sampling.has_penalties() && sampling.temperature > 1e-6 {
             // PR #32 Pillar 1: Zero-Bias GPU Vocab-Shard `Top-64 + LogSumExp` (`528 B/row/shard`, 245× less PCIe,
             // 0 `history.to_vec()` clone, single-row `all_gather_f32` fallback ONLY on rare uncertified tail draws!).
@@ -1092,6 +1178,72 @@ impl RankCtx {
             self.allreduce_us += t_ar.elapsed().as_secs_f64() * 1e6;
 
             if let Some((drafts, draft_dists)) = coupled {
+                // Track 9 (`arXiv:2612.25280`): Deterministic Zero-Entropy Gumbel-max coupled verification
+                // on exact unfiltered `T > 0` sampling (`DYALITH_DS4_ZERO_ENTROPY=0` restores legacy path).
+                let use_zero_entropy = self.turbo_flags.zero_entropy
+                    && !sampling.has_penalties()
+                    && sampling.temperature > 1e-6
+                    && sampling.top_p >= 0.9999
+                    && sampling.top_k == 0
+                    && sampling.min_p <= 0.0;
+                if use_zero_entropy {
+                    let req_seed = sampling.seed.unwrap_or(0);
+                    if self.rank == 0 {
+                        let mut row_logits = vec![0.0f32; VOCAB_SIZE];
+                        let mut accepted_drafts = 0usize;
+                        let mut next_tok = 0u32;
+                        let mut rejected = false;
+                        {
+                            let flat = self.read_ar_in_f32(self.tp * head_m * v_loc_u);
+                            for mi in 0..head_m {
+                                for r in 0..self.tp {
+                                    let s_off = (r * head_m + mi) * v_loc_u;
+                                    row_logits[r * v_loc_u..(r + 1) * v_loc_u]
+                                        .copy_from_slice(&flat[s_off..s_off + v_loc_u]);
+                                }
+                                let tok_pos = start_pos + mi;
+                                if mi < drafts.len() {
+                                    match ds4_zero_entropy_verify_step(
+                                        drafts[mi],
+                                        &row_logits,
+                                        sampling.temperature,
+                                        req_seed,
+                                        tok_pos,
+                                    )? {
+                                        dyalith_spec::zero_entropy_spec::StepVerifyDecision::Accept(_) => {
+                                            accepted_drafts += 1;
+                                        }
+                                        dyalith_spec::zero_entropy_spec::StepVerifyDecision::Reject { replacement } => {
+                                            next_tok = replacement;
+                                            rejected = true;
+                                            break;
+                                        }
+                                    }
+                                } else {
+                                    next_tok = ds4_zero_entropy_draft_sample(
+                                        &row_logits,
+                                        sampling.temperature,
+                                        req_seed,
+                                        tok_pos,
+                                    )?;
+                                }
+                            }
+                        }
+                        if !rejected && head_m <= drafts.len() {
+                            next_tok = drafts.last().copied().unwrap_or(0);
+                        }
+                        let pair = [accepted_drafts as u32, next_tok];
+                        self.dev.buf_mut(self.ar_out_id).as_mut_slice()[..8]
+                            .copy_from_slice(u32_bytes(&pair));
+                    }
+                    self.hub.broadcast_from_rank0(self.rank, 8);
+                    let (acc_n, nt) = unsafe {
+                        let p = self.dev.buf(self.ar_in_id).cpu_ptr as *const u32;
+                        (*p as usize, *p.add(1))
+                    };
+                    self.t_head_us += t_hd.elapsed().as_secs_f64() * 1e6;
+                    return Ok((Vec::new(), Some((acc_n, nt))));
+                }
                 if self.rank == 0 {
                     let flat = self.read_ar_in_f32(self.tp * head_m * v_loc_u);
                     let mut ext_hist = compact_penalty_history(history, sampling, head_m);
@@ -2280,7 +2432,16 @@ impl RankCtx {
         let v_loc = (VOCAB_SIZE / self.tp) as u32;
         let v_loc_u = v_loc as usize;
 
-        let use_gpu_draft_sample = self.gpu_sample && !sampling.has_penalties() && sampling.temperature > 1e-6;
+        let use_zero_entropy = self.turbo_flags.zero_entropy
+            && !sampling.has_penalties()
+            && sampling.temperature > 1e-6
+            && sampling.top_p >= 0.9999
+            && sampling.top_k == 0
+            && sampling.min_p <= 0.0;
+        let use_gpu_draft_sample = self.gpu_sample
+            && !use_zero_entropy
+            && !sampling.has_penalties()
+            && sampling.temperature > 1e-6;
         let eff_draft_temp = (sampling.temperature * coupled_draft_temp.clamp(0.05, 2.0)).max(1e-4);
         let v_base = (self.rank * v_loc_u) as u32;
 
@@ -2477,13 +2638,28 @@ impl RankCtx {
                 if self.rank == 0 {
                     let flat = self.read_ar_in_f32(self.tp * v_loc_u);
                     row_logits.copy_from_slice(&flat[..VOCAB_SIZE]);
-                    let q = build_draft_distribution(&mut row_logits, coupled_draft_temp, sampling, &draft_hist);
-                    let gid = sample_from_sparse_dist(&q, draft_rng);
-                    let tok_p = q.prob_of(gid).max(q.top1_prob * 0.5);
-                    if sampling.has_penalties() {
-                        draft_hist.push(gid);
-                    }
-                    draft_dists.push(q);
+                    let (gid, tok_p) = if use_zero_entropy {
+                        let req_seed = sampling.seed.unwrap_or(0);
+                        let tok_pos = pos + 1 + drafts.len();
+                        let picked = if let Some(ref pv) = self.pruned_draft_vocab {
+                            let pl = gather_pruned_logits(&row_logits, pv)?;
+                            let d_idx = ds4_zero_entropy_draft_sample(&pl, sampling.temperature, req_seed, tok_pos)?;
+                            pv.to_full(d_idx)?
+                        } else {
+                            ds4_zero_entropy_draft_sample(&row_logits, sampling.temperature, req_seed, tok_pos)?
+                        };
+                        draft_dists.push(SparseDist::point_mass(picked));
+                        (picked, 1.0f32)
+                    } else {
+                        let q = build_draft_distribution(&mut row_logits, coupled_draft_temp, sampling, &draft_hist);
+                        let picked = sample_from_sparse_dist(&q, draft_rng);
+                        let p = q.prob_of(picked).max(q.top1_prob * 0.5);
+                        if sampling.has_penalties() {
+                            draft_hist.push(picked);
+                        }
+                        draft_dists.push(q);
+                        (picked, p)
+                    };
                     let pair = [gid, tok_p.to_bits()];
                     self.dev.buf_mut(self.ar_out_id).as_mut_slice()[..8]
                         .copy_from_slice(u32_bytes(&pair));
@@ -2525,6 +2701,67 @@ impl RankCtx {
             }
         }
         Ok((drafts, draft_dists, rounds_used))
+    }
+
+    /// Track 9 (`DFlash-2` / `Plasm` `B=8` single-read verify + batched BAR1 AllReduce helper):
+    /// Executes one single-read `B=8` BF16 projection (`gemm_b8_bf16_sm70`) + optional batched BAR1
+    /// AllReduce (`allreduce_b8_bar1_sm70`) when `p2p` mesh is ready, then verifies rollback positions
+    /// deterministically via [`verify_ds4_draft_block_b8`].
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::ds4_engine) fn verify_draft_block_b8_on_rank(
+        &mut self,
+        request_seed: u64,
+        base_pos: usize,
+        temperature: f32,
+        draft_tokens: &[u32],
+        target_logits: &[&[f32]],
+        b8_proj_addrs: Option<(u64, u64, u64, u32, u32)>, // (w_va, x_va, y_va, n, k)
+    ) -> Result<dyalith_spec::zero_entropy_spec::BlockVerifyOutcome, String> {
+        if self.turbo_flags.b8_verify && draft_tokens.len() <= 8 {
+            if let Some((w_va, x_va, y_va, n, k)) = b8_proj_addrs {
+                self.push_gemm_b8_bf16(w_va, x_va, y_va, n, k, true);
+                if let Some(ref mut p2p) = self.p2p {
+                    if self.tp >= 2 && (n as usize) % 4 == 0 {
+                        p2p.epoch = p2p.epoch.wrapping_add(1).max(1);
+                        let ep = p2p.epoch;
+                        let peer_vas = p2p.rx_vas[self.rank];
+                        let out_va = p2p.out_va;
+                        let sem_va = p2p.sig_vas[self.rank];
+                        let status_va = self.ar_out_va;
+                        let n_vec4 = n / 4;
+                        self.push_allreduce_b8_bar1(
+                            peer_vas,
+                            out_va,
+                            sem_va,
+                            status_va,
+                            ep,
+                            n_vec4,
+                            50_000_000,
+                            true,
+                        );
+                    }
+                }
+                self.cmd.exec(&mut self.dev)?;
+            }
+        }
+        verify_ds4_draft_block_b8(request_seed, base_pos, temperature, draft_tokens, target_logits)
+    }
+
+    /// Track 9 (`Basalt-Ada` scalar residual tree sibling verifier guarded by `self.margin_protection`).
+    pub(in crate::ds4_engine) fn verify_tree_siblings_protected(
+        &self,
+        siblings: &[(u32, f64)],
+        target_probs: &[f64],
+        margin_eps: f64,
+        uniforms: &[f64],
+    ) -> Result<(Option<u32>, dyalith_spec::zero_entropy_spec::ScalarResidualState, usize), String> {
+        verify_ds4_tree_siblings_scalar_protected(
+            siblings,
+            target_probs,
+            &self.margin_protection,
+            margin_eps,
+            uniforms,
+        )
     }
 
     /// PR #37 helper: Evaluate parent-conditioned `DSpark` Markov distribution `q_{d}(· | x_p) = softmax(U_d + B(x_p, ·))`

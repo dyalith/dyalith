@@ -1588,6 +1588,261 @@ pub fn emit_argmax_f32_stage2_sm120() -> GeneratedKernelSm120 {
     }
 }
 
+/// Parameterized fused Blackwell `sm_120a` Gated DeltaNet single-token recurrence (`S = 128`, ANY `H_k_local`, `H_v_local`).
+///
+/// Exact 68-byte parameter ABI parity with Volta `emit_deltanet_step_d128_f32_sm70`:
+/// - `+0x00`: `p_qkv_conv: u64` (`[Q: H_k_local*128, K: H_k_local*128, V: H_v_local*128]` f32)
+/// - `+0x08`: `p_alpha: u64`, `+0x10`: `p_beta: u64`, `+0x18`: `p_dt_bias: u64`, `+0x20`: `p_ssm_a: u64`
+/// - `+0x28`: `p_state: u64`, `+0x30`: `p_out: u64`
+/// - `+0x38`: `eps: f32` (uses exact `llama.cpp` `build_gdn_l2_norm`: `rsqrt(sum(x^2) + eps)`)
+/// - `+0x3c`: `h_k_local: u32`, `+0x40`: `h_v_local: u32`.
+///
+/// Launch with `grid = ((H_v_local * 128 + 7) / 8, 1, 1)`, `block = (256, 1, 1)`.
+pub fn emit_deltanet_step_d128_param_f32_sm120() -> GeneratedKernelSm120 {
+    let mut a = Sm120Asm::new();
+    let desc_ur = 4u8;
+    a.emit_prologue(desc_ur);
+
+    // R2:3=p_qkv, R4:5=p_alpha, R6:7=p_beta, R8:9=p_dt_bias, R10:11=p_ssm_a,
+    // R12:13=p_state, R14:15=p_out, R16=eps, R56=h_k_local, R57=h_v_local
+    a.ldc64(2, SM120_CBUF0_PARAM_BASE, Ctrl::stall(1).wr(1));
+    a.ldc64(4, SM120_CBUF0_PARAM_BASE + 8, Ctrl::stall(1).wr(1));
+    a.ldc64(6, SM120_CBUF0_PARAM_BASE + 16, Ctrl::stall(1).wr(1));
+    a.ldc64(8, SM120_CBUF0_PARAM_BASE + 24, Ctrl::stall(1).wr(1));
+    a.ldc64(10, SM120_CBUF0_PARAM_BASE + 32, Ctrl::stall(1).wr(1));
+    a.ldc64(12, SM120_CBUF0_PARAM_BASE + 40, Ctrl::stall(1).wr(1));
+    a.ldc64(14, SM120_CBUF0_PARAM_BASE + 48, Ctrl::stall(1).wr(1));
+    a.ldc(16, SM120_CBUF0_PARAM_BASE + 56, Ctrl::stall(1).wr(1));
+    a.ldc(56, SM120_CBUF0_PARAM_BASE + 60, Ctrl::stall(1).wr(1)); // h_k_local
+    a.ldc(57, SM120_CBUF0_PARAM_BASE + 64, Ctrl::stall(1).wr(1)); // h_v_local
+    a.s2r(17, SReg::TidX, Ctrl::stall(1).wr(2));
+    a.s2r(18, SReg::CtaIdX, Ctrl::stall(2).wr(2));
+
+    let l_exit = a.new_label();
+    // warp=R19, lane=R20, row=cta_x*8+warp (R21); exit if row >= h_v_local * 128
+    a.shf_r_u32_imm(19, 17, 5, Ctrl::alu_stall().wait_bar(2));
+    a.lop3_imm(20, 17, 31, RZ, 0xC0, Ctrl::stall(1));
+    a.imad_imm(21, 18, 8, 19, Ctrl::alu_stall());
+    a.shf_l_imm(57, 57, 7, Ctrl::alu_stall().wait_bar(1)); // h_v_local * 128
+    a.isetp(CmpOp::Ge, false, 0, 21, 57, Ctrl::pred_stall());
+    a.bra_p(Pred::P(0), l_exit, Ctrl::stall(5));
+
+    // h = row >> 7 (R22), kh = h % h_k_local (R24) via subtraction loop
+    a.shf_r_u32_imm(22, 21, 7, Ctrl::stall(1));
+    a.mov_reg(24, 22, Ctrl::alu_stall());
+    a.lop3_imm(58, 56, 0xFFFF_FFFF, RZ, 0x3C, Ctrl::alu_stall());
+    a.iadd_imm(58, 58, 1, Ctrl::alu_stall()); // -h_k_local
+    let l_mod = a.new_label();
+    let l_mod_done = a.new_label();
+    a.bind_label(l_mod);
+    a.isetp(CmpOp::Lt, false, 0, 24, 56, Ctrl::pred_stall());
+    a.bra_p(Pred::P(0), l_mod_done, Ctrl::stall(5));
+    a.iadd(24, 24, 58, Ctrl::alu_stall());
+    a.bra(l_mod, Ctrl::stall(5));
+    a.bind_label(l_mod_done);
+
+    // &Q[kh, lane*4] = p_qkv + kh * 512 + lane * 16 (R36:37)
+    // &K[kh, lane*4] = &Q + h_k_local * 512 (R26:27)
+    a.shf_l_imm(26, 24, 9, Ctrl::alu_stall());
+    a.imad_imm(26, 20, 16, 26, Ctrl::alu_stall());
+    a.mov_imm(27, 0, Ctrl::alu_stall());
+    a.iadd64(36, 2, 26, Ctrl::addr_stall());
+    a.shf_l_imm(58, 56, 9, Ctrl::alu_stall()); // h_k_local * 512 bytes
+    a.mov_imm(59, 0, Ctrl::alu_stall());
+    a.iadd64(26, 36, 58, Ctrl::addr_stall());
+    a.ldg(MemWidth::B128, 28, 36, desc_ur, 0, Ctrl::stall(1).wait_bar(0).wr(3));
+    a.ldg(MemWidth::B128, 32, 26, desc_ur, 0, Ctrl::stall(1).wr(3));
+
+    // &V[h, j] = p_qkv + (h_k_local * 256 + row) * 4 (R54:55)
+    a.shf_l_imm(58, 56, 8, Ctrl::alu_stall()); // h_k_local * 256
+    a.iadd(58, 58, 21, Ctrl::alu_stall());
+    a.shf_l_imm(58, 58, 2, Ctrl::alu_stall());
+    a.mov_imm(59, 0, Ctrl::alu_stall());
+    a.iadd64(54, 2, 58, Ctrl::addr_stall());
+    a.ldg(MemWidth::B32, 38, 54, desc_ur, 0, Ctrl::stall(1).wr(4)); // v_j
+
+    // Load alpha[h], beta[h], dt_bias[h], ssm_a[h]
+    a.shf_l_imm(58, 22, 2, Ctrl::alu_stall()); // h * 4
+    a.mov_imm(59, 0, Ctrl::alu_stall());
+    a.iadd64(4, 4, 58, Ctrl::stall(1));
+    a.iadd64(6, 6, 58, Ctrl::stall(1));
+    a.iadd64(8, 8, 58, Ctrl::stall(1));
+    a.iadd64(10, 10, 58, Ctrl::addr_stall());
+    a.ldg(MemWidth::B32, 39, 4, desc_ur, 0, Ctrl::stall(1).wr(4));
+    a.ldg(MemWidth::B32, 40, 6, desc_ur, 0, Ctrl::stall(1).wr(4));
+    a.ldg(MemWidth::B32, 41, 8, desc_ur, 0, Ctrl::stall(1).wr(4));
+    a.ldg(MemWidth::B32, 42, 10, desc_ur, 0, Ctrl::stall(1).wr(4));
+
+    // &M[h, j, lane*4] = p_state + row * 512 + lane * 16 (R12:13)
+    a.shf_l_imm(58, 21, 9, Ctrl::alu_stall());
+    a.imad_imm(58, 20, 16, 58, Ctrl::alu_stall());
+    a.mov_imm(59, 0, Ctrl::alu_stall());
+    a.iadd64(12, 12, 58, Ctrl::addr_stall());
+    a.ldg(MemWidth::B128, 44, 12, desc_ur, 0, Ctrl::stall(2).wr(2));
+
+    // L2-norm Q: rsqrt(sum(q^2) + eps) * (1 / sqrt(128))
+    a.fmul(48, 28, 28, Ctrl::alu_stall().wait_bar(3));
+    a.ffma(48, 29, 29, 48, Ctrl::alu_stall());
+    a.ffma(48, 30, 30, 48, Ctrl::alu_stall());
+    a.ffma(48, 31, 31, 48, Ctrl::alu_stall());
+    emit_warp_sum_f32(&mut a, 48, 49);
+    a.fadd(48, 48, 16, false, Ctrl::alu_stall()); // sum(q^2) + eps
+    a.mufu(MufuOp::Rsq, 48, 48, Ctrl::stall(4).wr(3));
+    a.fmul_imm(48, 48, 1.0f32 / 128.0f32.sqrt(), Ctrl::alu_stall().wait_bar(3));
+    for r in 28..32u8 {
+        a.fmul(r, r, 48, Ctrl::stall(1));
+    }
+
+    // L2-norm K: rsqrt(sum(k^2) + eps)
+    a.fmul(48, 32, 32, Ctrl::alu_stall());
+    a.ffma(48, 33, 33, 48, Ctrl::alu_stall());
+    a.ffma(48, 34, 34, 48, Ctrl::alu_stall());
+    a.ffma(48, 35, 35, 48, Ctrl::alu_stall());
+    emit_warp_sum_f32(&mut a, 48, 49);
+    a.fadd(48, 48, 16, false, Ctrl::alu_stall()); // sum(k^2) + eps
+    a.mufu(MufuOp::Rsq, 48, 48, Ctrl::stall(4).wr(3));
+    a.nop(Ctrl::stall(1).wait_bar(3));
+    for r in 32..36u8 {
+        a.fmul(r, r, 48, Ctrl::stall(1));
+    }
+
+    // beta_sig = sigmoid(beta[h])
+    a.fmul_imm(49, 40, -std::f32::consts::LOG2_E, Ctrl::alu_stall().wait_bar(4));
+    a.mufu(MufuOp::Ex2, 49, 49, Ctrl::stall(4).wr(3));
+    a.fadd_imm(49, 49, 1.0, Ctrl::alu_stall().wait_bar(3));
+    a.mufu(MufuOp::Rcp, 40, 49, Ctrl::stall(4).wr(3));
+
+    // decay = exp2(softplus(alpha_h + dt_h) * a_h * LOG2_E)
+    a.fadd(50, 39, 41, false, Ctrl::alu_stall());
+    a.mov_imm(51, 20.0f32.to_bits(), Ctrl::alu_stall());
+    a.fmnmx(52, 50, 51, false, Ctrl::alu_stall());
+    a.fmul_imm(52, 52, std::f32::consts::LOG2_E, Ctrl::alu_stall());
+    a.mufu(MufuOp::Ex2, 52, 52, Ctrl::stall(4).wr(4));
+    a.fadd_imm(52, 52, 1.0, Ctrl::alu_stall().wait_bar(4));
+    a.mufu(MufuOp::Lg2, 52, 52, Ctrl::stall(4).wr(4));
+    a.fmul_imm(52, 52, std::f32::consts::LN_2, Ctrl::alu_stall().wait_bar(4));
+    a.fsetp_imm(CmpOp::Gt, 0, 50, 20.0, Ctrl::pred_stall());
+    a.mov_reg_p(Pred::P(0), 52, 50, Ctrl::alu_stall());
+    a.fmul(52, 52, 42, Ctrl::alu_stall());
+    a.fmul_imm(52, 52, std::f32::consts::LOG2_E, Ctrl::alu_stall());
+    a.mufu(MufuOp::Ex2, 49, 52, Ctrl::stall(4).wr(4));
+
+    // 1. Decay state M[0..4] *= decay
+    a.fmul(44, 44, 49, Ctrl::stall(1).wait_bar(4).wait_bar(2));
+    a.fmul(45, 45, 49, Ctrl::stall(1));
+    a.fmul(46, 46, 49, Ctrl::stall(1));
+    a.fmul(47, 47, 49, Ctrl::alu_stall());
+
+    // 2. sk = warp_sum(M * k)
+    a.fmul(50, 44, 32, Ctrl::alu_stall());
+    a.ffma(50, 45, 33, 50, Ctrl::alu_stall());
+    a.ffma(50, 46, 34, 50, Ctrl::alu_stall());
+    a.ffma(50, 47, 35, 50, Ctrl::alu_stall());
+    emit_warp_sum_f32(&mut a, 50, 51);
+
+    // 3. d = (v_j - sk) * beta_sig
+    a.fadd(50, 50, 38, true, Ctrl::alu_stall().wait_bar(3));
+    a.fmul(50, 50, 40, Ctrl::alu_stall());
+
+    // 4. M[0..4] += k[0..4] * d and store updated state
+    a.ffma(44, 32, 50, 44, Ctrl::stall(1));
+    a.ffma(45, 33, 50, 45, Ctrl::stall(1));
+    a.ffma(46, 34, 50, 46, Ctrl::stall(1));
+    a.ffma(47, 35, 50, 47, Ctrl::alu_stall());
+    a.stg(MemWidth::B128, 12, 44, desc_ur, 0, Ctrl::stall(2));
+
+    // 5. o = warp_sum(M * q)
+    a.fmul(50, 44, 28, Ctrl::alu_stall());
+    a.ffma(50, 45, 29, 50, Ctrl::alu_stall());
+    a.ffma(50, 46, 30, 50, Ctrl::alu_stall());
+    a.ffma(50, 47, 31, 50, Ctrl::alu_stall());
+    emit_warp_sum_f32(&mut a, 50, 51);
+
+    // Lane 0 stores out[row]
+    a.isetp_imm(CmpOp::Ne, false, 0, 20, 0, Ctrl::pred_stall());
+    a.bra_p(Pred::P(0), l_exit, Ctrl::stall(5));
+    a.shf_l_imm(58, 21, 2, Ctrl::alu_stall());
+    a.mov_imm(59, 0, Ctrl::alu_stall());
+    a.iadd64(14, 14, 58, Ctrl::addr_stall());
+    a.stg(MemWidth::B32, 14, 50, desc_ur, 0, Ctrl::stall(5));
+
+    a.bind_label(l_exit);
+    a.exit(Ctrl::stall(5));
+    a.bra_self();
+
+    GeneratedKernelSm120 {
+        name: "deltanet_step_d128_param_f32_sm120".into(),
+        code: a.finish(),
+        regs: 64,
+        barriers: 0,
+        smem_bytes: 0,
+        block_x: 256,
+    }
+}
+
+/// GPU Argmax Stage 2 (vocab-parallel variant): writes `[best_idx: u32, best_val: f32]` (`8 B`) at `p_out_id_val`.
+///
+/// Launch with `grid = (1, 1, 1)`, `block = (256, 1, 1)`, `smem = 256 B`.
+/// Params at `c[0x0][0x380]` (24 bytes): `[p_pval: u64, p_pidx: u64, p_out_id_val: u64]`.
+pub fn emit_argmax_f32_stage2_val_sm120() -> GeneratedKernelSm120 {
+    let mut a = Sm120Asm::new();
+    let desc_ur = 4u8;
+    a.emit_prologue(desc_ur);
+
+    a.ldc64(2, SM120_CBUF0_PARAM_BASE, Ctrl::stall(1).wr(1));
+    a.ldc64(4, SM120_CBUF0_PARAM_BASE + 8, Ctrl::stall(1).wr(1));
+    a.ldc64(6, SM120_CBUF0_PARAM_BASE + 16, Ctrl::stall(1).wr(1));
+    a.s2r(9, SReg::TidX, Ctrl::stall(2).wr(2));
+
+    a.shf_l_imm(14, 9, 2, Ctrl::alu_stall().wait_bar(2));
+    a.mov_imm(15, 0, Ctrl::alu_stall());
+    a.iadd64(2, 2, 14, Ctrl::stall(1).wait_bar(1));
+    a.iadd64(4, 4, 14, Ctrl::addr_stall());
+    a.ldg(MemWidth::B32, 12, 2, desc_ur, 0, Ctrl::stall(1).wait_bar(0).wr(3)); // val
+    a.ldg(MemWidth::B32, 13, 4, desc_ur, 0, Ctrl::stall(2).wr(3)); // idx
+    a.nop(Ctrl::stall(1).wait_bar(3));
+
+    emit_warp_argmax_f32(&mut a, 12, 13, 18, 19);
+    a.lop3_imm(20, 9, 31, RZ, 0xC0, Ctrl::stall(1));
+    a.shf_r_u32_imm(21, 9, 5, Ctrl::alu_stall());
+    a.shf_l_imm(21, 21, 2, Ctrl::alu_stall());
+    a.isetp_imm(CmpOp::Eq, false, 0, 20, 0, Ctrl::pred_stall());
+    a.sts_p(Pred::P(0), MemWidth::B32, 21, 12, 0, Ctrl::stall(1));
+    a.sts_p(Pred::P(0), MemWidth::B32, 21, 13, 32, Ctrl::stall(2));
+    a.bar_sync(Ctrl::stall(5));
+
+    let l_exit = a.new_label();
+    a.isetp_imm(CmpOp::Ne, false, 0, 9, 0, Ctrl::pred_stall());
+    a.bra_p(Pred::P(0), l_exit, Ctrl::stall(5));
+    a.mov_imm(22, 0, Ctrl::alu_stall());
+    a.lds(MemWidth::B128, 24, 22, 0, Ctrl::stall(1).wr(3));
+    a.lds(MemWidth::B128, 28, 22, 16, Ctrl::stall(1).wr(3));
+    a.lds(MemWidth::B128, 32, 22, 32, Ctrl::stall(1).wr(4));
+    a.lds(MemWidth::B128, 36, 22, 48, Ctrl::stall(2).wr(4));
+    a.mov_reg(12, 24, Ctrl::stall(1).wait_bar(3));
+    a.mov_reg(13, 32, Ctrl::alu_stall().wait_bar(4));
+    for w in 1..8u8 {
+        a.fsetp(CmpOp::Gt, 0, 24 + w, 12, Ctrl::pred_stall());
+        a.mov_reg_p(Pred::P(0), 12, 24 + w, Ctrl::stall(1));
+        a.mov_reg_p(Pred::P(0), 13, 32 + w, Ctrl::alu_stall());
+    }
+    a.stg(MemWidth::B32, 6, 13, desc_ur, 0, Ctrl::stall(2)); // +0: best_idx
+    a.stg(MemWidth::B32, 6, 12, desc_ur, 4, Ctrl::stall(5)); // +4: best_val
+
+    a.bind_label(l_exit);
+    a.exit(Ctrl::stall(5));
+    a.bra_self();
+
+    GeneratedKernelSm120 {
+        name: "argmax_f32_stage2_val_sm120".into(),
+        code: a.finish(),
+        regs: 44,
+        barriers: 1,
+        smem_bytes: 256,
+        block_x: 256,
+    }
+}
+
 /// List every Blackwell `sm_120a` Qwen3.5 hybrid DeltaNet/GQA kernel for static auditing.
 pub fn all_sm120_qwen35_kernels() -> Vec<GeneratedKernelSm120> {
     let mut ks = vec![
@@ -1597,11 +1852,13 @@ pub fn all_sm120_qwen35_kernels() -> Vec<GeneratedKernelSm120> {
         emit_gemv_q8g32_f32_sm120(),
         emit_conv1d_silu_k4_f32_sm120(),
         emit_deltanet_step_d128_f32_sm120(),
+        emit_deltanet_step_d128_param_f32_sm120(),
         emit_rmsnorm_gated_d128_f32_sm120(),
         emit_qwen35_head_norm_rope_d256_sm120(),
         emit_attention_decode_d256_gated_f32_sm120(),
         emit_argmax_f32_stage1_sm120(),
         emit_argmax_f32_stage2_sm120(),
+        emit_argmax_f32_stage2_val_sm120(),
     ];
     ks.extend(crate::qwen35_batched_sm120::all_sm120_qwen35_batched_kernels());
     ks

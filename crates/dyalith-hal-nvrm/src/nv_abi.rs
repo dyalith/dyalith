@@ -96,13 +96,45 @@ pub const FERMI_VASPACE_A: u32 = 0x0000_90F1;
 pub const FERMI_CONTEXT_SHARE_A: u32 = 0x0000_9067;
 pub const KEPLER_CHANNEL_GROUP_A: u32 = 0x0000_A06C;
 
+// Maxwell GM10x/GM20x (sm_50 / sm_52) classes verified from NVIDIA open-gpu-doc:
+// clb06f.h, clb0b5.h, clb0c0.h, clb1c0.h.
+pub const MAXWELL_CHANNEL_GPFIFO_A: u32 = 0x0000_B06F;
+pub const MAXWELL_DMA_COPY_A: u32 = 0x0000_B0B5;
+pub const MAXWELL_COMPUTE_A: u32 = 0x0000_B0C0;
+pub const MAXWELL_COMPUTE_B: u32 = 0x0000_B1C0;
+
+pub const PASCAL_CHANNEL_GPFIFO_A: u32 = 0x0000_C06F;
+pub const PASCAL_DMA_COPY_A: u32 = 0x0000_C0B5;
+pub const PASCAL_DMA_COPY_B: u32 = 0x0000_C1B5;
+pub const PASCAL_COMPUTE_A: u32 = 0x0000_C0C0;
+pub const PASCAL_COMPUTE_B: u32 = 0x0000_C1C0;
+
 pub const VOLTA_USERMODE_A: u32 = 0x0000_C361;
 pub const VOLTA_CHANNEL_GPFIFO_A: u32 = 0x0000_C36F;
 pub const VOLTA_DMA_COPY_A: u32 = 0x0000_C3B5;
 pub const VOLTA_COMPUTE_A: u32 = 0x0000_C3C0;
 
-// NVIDIA RM Classes (Turing/Hopper/Blackwell sm_100 / sm_120)
+// Ampere GA100/GA102/GA103/GA104/GA106/GA107 (sm_80 / sm_86) classes verified against
+// NVIDIA/open-gpu-doc: clc56f.h, clc6b5.h, clc7b5.h, clc6c0.h, clc7c0.h, and g_allclasses.h.
+pub const AMPERE_USERMODE_A: u32 = 0x0000_C561;
+pub const AMPERE_CHANNEL_GPFIFO_A: u32 = 0x0000_C56F;
+pub const AMPERE_DMA_COPY_A: u32 = 0x0000_C6B5;
+pub const AMPERE_DMA_COPY_B: u32 = 0x0000_C7B5;
+pub const AMPERE_COMPUTE_A: u32 = 0x0000_C6C0;
+pub const AMPERE_COMPUTE_B: u32 = 0x0000_C7C0;
+
+// Ada Lovelace (sm_89) & Hopper RM classes (NVIDIA open-gpu-kernel-modules all-classes.h)
+pub const HOPPER_CHANNEL_GPFIFO_A: u32 = 0x0000_C86F;
+pub const HOPPER_DMA_COPY_A: u32 = 0x0000_C8B5;
+pub const ADA_COMPUTE_A: u32 = 0x0000_C9C0;
+
+// NVIDIA RM Classes (Turing TU10x/TU11x / sm_75, verified from NVIDIA/open-gpu-doc:
+// clc46f.h, clc5b5.h, clc5c0.h)
 pub const TURING_USERMODE_A: u32 = 0x0000_C461;
+pub const TURING_CHANNEL_GPFIFO_A: u32 = 0x0000_C46F;
+pub const TURING_DMA_COPY_A: u32 = 0x0000_C5B5;
+pub const TURING_COMPUTE_A: u32 = 0x0000_C5C0;
+// Hopper / Blackwell (sm_90 / sm_100 / sm_120)
 pub const HOPPER_USERMODE_A: u32 = 0x0000_C661;
 pub const BLACKWELL_USERMODE_A: u32 = 0x0000_C761;
 pub const BLACKWELL_CHANNEL_GPFIFO_A: u32 = 0x0000_C96F;
@@ -196,6 +228,22 @@ pub const NVC361_NOTIFY_CHANNEL_PENDING: usize = 0x0090;
 pub const NVC36F_USERD_GP_GET: usize = 0x0088;
 pub const NVC36F_USERD_GP_PUT: usize = 0x008C;
 
+// Subchannel 0: MAXWELL_CHANNEL_GPFIFO_A (0xB06F) / PASCAL_CHANNEL_GPFIFO_A (0xC06F) host semaphores
+// Verified identical offsets/bits in clb06f.h & clc06f.h.
+pub const NVC06F_SEMAPHOREA: u32 = 0x0010;
+pub const NVC06F_SEMAPHOREB: u32 = 0x0014;
+pub const NVC06F_SEMAPHOREC: u32 = 0x0018;
+pub const NVC06F_SEMAPHORED: u32 = 0x001C;
+// clb06f.h: MEM_OP_A/B removed on GM20x; MEM_OP_C (0x30) + MEM_OP_D (0x34) perform MEMBAR (5<<27).
+pub const NVB06F_MEM_OP_C: u32 = 0x0030;
+pub const NVB06F_MEM_OP_D: u32 = 0x0034;
+
+// Subchannel 1: Maxwell 32-bit memory windows (clb0c0.h / clb1c0.h; Mesa nve4_compute.c uses 0xFE/0xFF<<24)
+pub const NVB0C0_SET_SHADER_SHARED_MEMORY_WINDOW: u32 = 0x0214;
+pub const NVB0C0_SET_SHADER_LOCAL_MEMORY_WINDOW: u32 = 0x077C;
+pub const MAXWELL_SHARED_MEM_WINDOW_32: u32 = 0xFE00_0000;
+pub const MAXWELL_LOCAL_MEM_WINDOW_32: u32 = 0xFF00_0000;
+
 // Subchannel 0: VOLTA_CHANNEL_GPFIFO_A (0xC36F)
 pub const NVC36F_NON_STALL_INTERRUPT: u32 = 0x0020;
 pub const NVC36F_MEM_OP_A: u32 = 0x0028;
@@ -227,6 +275,8 @@ pub const NVC3C0_SET_SHADER_LOCAL_MEMORY_A: u32 = 0x0790;
 pub const NVC3C0_SET_SHADER_LOCAL_MEMORY_B: u32 = 0x0794;
 pub const NVC3C0_SET_SHADER_LOCAL_MEMORY_WINDOW_A: u32 = 0x07B0;
 pub const NVC3C0_SET_SHADER_LOCAL_MEMORY_WINDOW_B: u32 = 0x07B4;
+pub const NVC0C0_SET_PROGRAM_REGION_A: u32 = 0x1608;
+pub const NVC0C0_SET_PROGRAM_REGION_B: u32 = 0x160C;
 pub const NVC3C0_INVALIDATE_SHADER_CACHES_NO_WFI: u32 = 0x1698;
 
 // Subchannel 4: VOLTA_DMA_COPY_A (0xC3B5)

@@ -29,6 +29,7 @@ mod types;
 mod cont_batch;
 mod engine;
 mod cli_compat;
+pub mod turbo_spec;
 #[cfg(test)]
 mod tests;
 
@@ -71,6 +72,15 @@ pub use cont_batch::{
 };
 pub use engine::Ds4Engine;
 pub use cli_compat::{Ds4RunConfig, preload_engram_shards_to_ram, run_ds4_generate};
+pub use turbo_spec::{
+    DEFAULT_DS4_NVME_PREFIX_MAX_BYTES, DS4_NVME_BLOCK_ID, DS4_PINNED_SPECIAL_IDS,
+    Ds4TurboFlags, Ds4TurboKvSummary, build_ds4_margin_protection,
+    build_ds4_margin_protection_from_pieces, build_ds4_pruned_draft_vocab,
+    compute_ds4_turbo_kv_summary, default_ds4_pruned_draft_vocab, ds4_brain_to_nvme_snapshot,
+    ds4_nvme_snapshot_to_brain, ds4_zero_entropy_draft_sample, ds4_zero_entropy_verify_step,
+    gather_pruned_logits, open_ds4_nvme_prefix_tier, verify_ds4_draft_block_b8,
+    verify_ds4_tree_siblings_scalar_protected,
+};
 pub use dyalith_runtime::multi_volta::pin_thread_for_io;
 
 /// Expert-parallel `(e_start, e_loc)` partition summing to `total_experts`:

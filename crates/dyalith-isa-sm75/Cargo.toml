@@ -1,0 +1,11 @@
+[package]
+name = "dyalith-isa-sm75"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Pure-Rust NVIDIA Turing (sm_75: Tesla T4, RTX 2060/2070/2080/2080 Ti, Quadro RTX, CMP 30HX/40HX/50HX) 128-bit SASS assembler, ELF64 .cubin emitter, static auditor, and Qwen3.5/Dense-GQA/EXL3 kernels (0 external crates)"
+
+[dependencies]
+dyalith-core.workspace = true

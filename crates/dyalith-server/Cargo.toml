@@ -10,9 +10,11 @@ description = "Dyalith OpenAI-compatible HTTP/SSE server, DSML tool streaming, a
 [dependencies]
 dyalith-core.workspace = true
 dyalith-hal-nvrm.workspace = true
+dyalith-formats.workspace = true
 dyalith-config.workspace = true
 dyalith-shield.workspace = true
 dyalith-brain.workspace = true
+dyalith-kv.workspace = true
 dyalith-engine.workspace = true
 
 [dev-dependencies]

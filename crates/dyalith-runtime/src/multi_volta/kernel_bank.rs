@@ -1,5 +1,12 @@
 use dyalith_exact_moe::exact_moe::silu_bf16_lut;
 use dyalith_hal_nvrm::volta_dev::{BatchOp, VoltaDevice};
+use dyalith_isa_sm70::dflash_verify_sm70::{
+    emit_allreduce_b8_bar1_sm70, emit_gemm_b8_bf16_sm70,
+};
+use dyalith_isa_sm70::ds4_turbo_sm70::{
+    emit_ds4_fused_add_rmsnorm_sm70, emit_ds4_fused_ar4_add_rmsnorm_sm70,
+    emit_ds4_fused_hc_post_pre_rms_f16_sm70, emit_ds4_fused_rmsnorm_f32_sm70,
+};
 use dyalith_isa_sm70::exact_moe_sm70::{
     emit_act_split_planes12_sm70, emit_act_split_planes4_i8_sm70, emit_act_split_planes4_sm70,
     emit_bfp64_encode_from_binned16_sm70, emit_exact_moe_epilogue_sm70,
@@ -281,6 +288,21 @@ pub struct Ds4KernelBank {
     pub ik_mxfp4_build_block_env: UploadedKernel,
     pub indexer_stage1_block_bound: UploadedKernel,
     pub indexer_mxfp4_hmma_pruned: UploadedKernel,
+    /// Track 9 (`ds4_turbo_sm70`): Single-pass register-fused RMSNorm, Add/AR4, HC-Post-Pre-RMSNorm kernels.
+    pub ds4_fused_rmsnorm_f32: UploadedKernel,
+    pub ds4_fused_add_rmsnorm: UploadedKernel,
+    pub ds4_fused_add_rmsnorm_q8: UploadedKernel,
+    pub ds4_fused_ar4_add_rmsnorm: UploadedKernel,
+    pub ds4_fused_ar4_add_rmsnorm_q8: UploadedKernel,
+    pub ds4_fused_hc_post_f32_pre_rms_f16: UploadedKernel,
+    pub ds4_fused_hc_post_bf16_pre_rms_f16: UploadedKernel,
+    pub ds4_fused_ar4_f32_hc_post_pre_rms_f16: UploadedKernel,
+    pub ds4_fused_ar4_bf16_hc_post_pre_rms_f16: UploadedKernel,
+    /// Track 6/9 (`dflash_verify_sm70`): `B=8` single-read BF16 verify GEMM + batched BAR1 AllReduce (`tp=2..=4`).
+    pub gemm_b8_bf16: UploadedKernel,
+    pub allreduce_b8_bar1_tp2: UploadedKernel,
+    pub allreduce_b8_bar1_tp3: UploadedKernel,
+    pub allreduce_b8_bar1_tp4: UploadedKernel,
 }
 
 impl Ds4KernelBank {
@@ -487,6 +509,19 @@ impl Ds4KernelBank {
             emit_ik_mxfp4_build_block_env_sm70(),
             emit_indexer_stage1_block_bound_sm70(),
             emit_indexer_score_mxfp4_hmma_pruned_sm70(),
+            emit_ds4_fused_rmsnorm_f32_sm70(),
+            emit_ds4_fused_add_rmsnorm_sm70(false),
+            emit_ds4_fused_add_rmsnorm_sm70(true),
+            emit_ds4_fused_ar4_add_rmsnorm_sm70(false),
+            emit_ds4_fused_ar4_add_rmsnorm_sm70(true),
+            emit_ds4_fused_hc_post_pre_rms_f16_sm70(0, false),
+            emit_ds4_fused_hc_post_pre_rms_f16_sm70(0, true),
+            emit_ds4_fused_hc_post_pre_rms_f16_sm70(4, false),
+            emit_ds4_fused_hc_post_pre_rms_f16_sm70(4, true),
+            emit_gemm_b8_bf16_sm70(),
+            emit_allreduce_b8_bar1_sm70(2),
+            emit_allreduce_b8_bar1_sm70(3),
+            emit_allreduce_b8_bar1_sm70(4),
         ];
 
         // Pack all kernels on 4 KiB boundaries inside one contiguous VRAM slab (+ 6,144 B IQ2 LUT + 256 KiB BF16 SiLU LUT + 4 KiB tail guard)
@@ -704,6 +739,19 @@ impl Ds4KernelBank {
             ik_mxfp4_build_block_env: next(),
             indexer_stage1_block_bound: next(),
             indexer_mxfp4_hmma_pruned: next(),
+            ds4_fused_rmsnorm_f32: next(),
+            ds4_fused_add_rmsnorm: next(),
+            ds4_fused_add_rmsnorm_q8: next(),
+            ds4_fused_ar4_add_rmsnorm: next(),
+            ds4_fused_ar4_add_rmsnorm_q8: next(),
+            ds4_fused_hc_post_f32_pre_rms_f16: next(),
+            ds4_fused_hc_post_bf16_pre_rms_f16: next(),
+            ds4_fused_ar4_f32_hc_post_pre_rms_f16: next(),
+            ds4_fused_ar4_bf16_hc_post_pre_rms_f16: next(),
+            gemm_b8_bf16: next(),
+            allreduce_b8_bar1_tp2: next(),
+            allreduce_b8_bar1_tp3: next(),
+            allreduce_b8_bar1_tp4: next(),
         })
     }
 

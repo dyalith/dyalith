@@ -24,7 +24,11 @@ dependencies = [
  "dyalith-formats",
  "dyalith-hal-nvrm",
  "dyalith-isa-sm120",
+ "dyalith-isa-sm6x",
  "dyalith-isa-sm70",
+ "dyalith-isa-sm75",
+ "dyalith-isa-sm89",
+ "dyalith-isa-sm8x",
  "dyalith-kv",
  "dyalith-runtime",
  "dyalith-sampling",
@@ -68,7 +72,11 @@ dependencies = [
  "dyalith-formats",
  "dyalith-hal-nvrm",
  "dyalith-isa-sm120",
+ "dyalith-isa-sm6x",
  "dyalith-isa-sm70",
+ "dyalith-isa-sm75",
+ "dyalith-isa-sm89",
+ "dyalith-isa-sm8x",
  "dyalith-kv",
  "dyalith-runtime",
  "dyalith-sampling",
@@ -106,7 +114,35 @@ dependencies = [
 ]
 
 [[package]]
+name = "dyalith-isa-sm6x"
+version = "0.2.0"
+dependencies = [
+ "dyalith-core",
+]
+
+[[package]]
 name = "dyalith-isa-sm70"
+version = "0.2.0"
+dependencies = [
+ "dyalith-core",
+]
+
+[[package]]
+name = "dyalith-isa-sm75"
+version = "0.2.0"
+dependencies = [
+ "dyalith-core",
+]
+
+[[package]]
+name = "dyalith-isa-sm89"
+version = "0.2.0"
+dependencies = [
+ "dyalith-core",
+]
+
+[[package]]
+name = "dyalith-isa-sm8x"
 version = "0.2.0"
 dependencies = [
  "dyalith-core",
@@ -132,7 +168,11 @@ dependencies = [
  "dyalith-formats",
  "dyalith-hal-nvrm",
  "dyalith-isa-sm120",
+ "dyalith-isa-sm6x",
  "dyalith-isa-sm70",
+ "dyalith-isa-sm75",
+ "dyalith-isa-sm89",
+ "dyalith-isa-sm8x",
  "dyalith-spec",
 ]
 
@@ -154,7 +194,9 @@ dependencies = [
  "dyalith-config",
  "dyalith-core",
  "dyalith-engine",
+ "dyalith-formats",
  "dyalith-hal-nvrm",
+ "dyalith-kv",
  "dyalith-shield",
  "dyalith-tokenizer",
 ]
@@ -198,7 +240,11 @@ dependencies = [
  "dyalith-formats",
  "dyalith-hal-nvrm",
  "dyalith-isa-sm120",
+ "dyalith-isa-sm6x",
  "dyalith-isa-sm70",
+ "dyalith-isa-sm75",
+ "dyalith-isa-sm89",
+ "dyalith-isa-sm8x",
  "dyalith-kv",
  "dyalith-runtime",
  "dyalith-sampling",

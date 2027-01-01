@@ -90,6 +90,7 @@ pub fn run_audit_sass_sm120_cli() -> Result<(), String> {
     let mut kernels = all_sm120_gemm_kernels();
     kernels.extend(all_sm120_ops_kernels());
     kernels.extend(all_sm120_qwen35_kernels());
+    kernels.extend(dyalith_isa_sm120::exl3_sm120::all_sm120_exl3_kernels());
     println!("=== Dyalith Static Blackwell (sm_120a) SASS Verifier ({} kernels) ===", kernels.len());
     let mut total_violations = 0usize;
     for k in &kernels {

@@ -503,6 +503,16 @@ impl Sm120Asm {
         self.emit_raw(lo, hi);
     }
 
+    /// `SHF.R.U32.W Rd, lo, shift_reg, hi` (64-bit right funnel shift: `Rd = ((hi << 32) | lo) >> (shift_reg & 31)`).
+    pub fn shf_r_u32_funnel(&mut self, rd: u8, lo_reg: u8, shift_reg: u8, hi_reg: u8, ctrl: Ctrl) {
+        let lo = Self::pred_op(Pred::Pt, 0x219)
+            | ((rd as u64) << 16)
+            | ((lo_reg as u64) << 24)
+            | ((shift_reg as u64) << 32);
+        let hi = ctrl.encode_hi() | 0x0001_1600 | (hi_reg as u64);
+        self.emit_raw(lo, hi);
+    }
+
     /// `SHF.R.S32.HI Rd, RZ, shift, Rc` (signed arithmetic right shift: `Rd = (Rc as i32) >> shift`).
     pub fn shf_r_s32_imm(&mut self, rd: u8, src: u8, shift: u32, ctrl: Ctrl) {
         assert!(shift < 32);

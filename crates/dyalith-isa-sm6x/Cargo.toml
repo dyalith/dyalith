@@ -1,0 +1,11 @@
+[package]
+name = "dyalith-isa-sm6x"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Pure-Rust NVIDIA Pascal (sm_60 GP100 & sm_61 GP102/GP104/GP106) 32-byte bundle SASS assembler, ELF64 cubin emitter, static verifier, and inference kernels (0 external crates)"
+
+[dependencies]
+dyalith-core.workspace = true

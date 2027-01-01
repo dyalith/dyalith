@@ -203,8 +203,10 @@ impl Qwen35Config {
             .get("token_embd.weight")
             .ok_or("missing token_embd.weight")?;
         let vocab_size = emb_info.dims.get(1).copied().unwrap_or(0) as usize;
+        let total_blocks = gguf.meta_u32("qwen35.block_count").ok_or("missing qwen35.block_count")? as usize;
+        let nextn = gguf.meta_u32("qwen35.nextn_predict_layers").unwrap_or(0) as usize;
         let cfg = Self {
-            num_layers: gguf.meta_u32("qwen35.block_count").ok_or("missing qwen35.block_count")? as usize,
+            num_layers: total_blocks.saturating_sub(nextn),
             hidden_dim: gguf.meta_u32("qwen35.embedding_length").ok_or("missing embedding_length")? as usize,
             inter_dim: gguf.meta_u32("qwen35.feed_forward_length").ok_or("missing feed_forward_length")? as usize,
             vocab_size,
@@ -763,8 +765,9 @@ impl Sm120Qwen35Engine {
         let o_conv = slot(mc * conv_channels * 4);
         let o_z = slot(mc * cfg.ssm_inner_size * 4);
         let o_ab = slot((mc + 8) * (cfg.ssm_time_step_rank * 2) * 4);
-        let o_attn = slot(mc * (cfg.n_heads * cfg.head_dim).max(cfg.ssm_inner_size) * 4);
-        let o_og = slot(mc * cfg.hidden_dim * 4);
+        let attn_buf_elems = (cfg.n_heads * cfg.head_dim).max(cfg.ssm_inner_size).max(cfg.hidden_dim);
+        let o_attn = slot(mc * attn_buf_elems * 4);
+        let o_og = slot(mc * attn_buf_elems * 4);
         let o_fgu = slot(mc * (cfg.inter_dim * 2) * 4);
         let o_fa = slot(mc * cfg.inter_dim * 4);
         let max_k_hmma = cfg.inter_dim.max(cfg.hidden_dim);
@@ -1912,13 +1915,25 @@ impl Sm120Qwen35Engine {
                 wait_before: *wait,
             })
             .collect();
-        if use_fast_batch {
-            let t = Instant::now();
-            dev.launch_batch_fast(&ops)?;
-            Ok(t.elapsed().as_nanos() as u64)
-        } else {
-            dev.launch_batch(&ops)
+        let mut gpu_ns = 0u64;
+        let mut start = 0usize;
+        while start < ops.len() {
+            let mut end = (start + 960).min(ops.len());
+            // Split only at a sequential wave boundary (`wait_before == true`)
+            while end < ops.len() && !ops[end].wait_before {
+                end -= 1;
+            }
+            let slice = &ops[start..end];
+            if use_fast_batch {
+                let t = Instant::now();
+                dev.launch_batch_fast(slice)?;
+                gpu_ns += t.elapsed().as_nanos() as u64;
+            } else {
+                gpu_ns += dev.launch_batch(slice)?;
+            }
+            start = end;
         }
+        Ok(gpu_ns)
     }
 
     #[inline]

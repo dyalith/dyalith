@@ -77,6 +77,93 @@ impl KvMode {
     }
 }
 
+/// Auto-TurboQuant KV cache precision policy (`--kv-mode auto|fp32|k8v4|sealkv4`).
+///
+/// Separate from [`KvMode`] (`resident|streaming` for DeepSeek-V4.1-Flash) so `ds4_engine.rs`
+/// remains untouched while modular engines (Maxwell/Pascal Qwen3.5, Dense GQA, Qwen3.5-MoE)
+/// automatically select compressed KV on `<= 16 GiB` cards or oversized contexts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum KvCacheMode {
+    /// Automatically choose `SealKv4` on `<= 16 GiB` cards, or when FP32 exceeds `60%` of
+    /// remaining VRAM after weights on `> 16 GiB` cards (`K8v4` if it fits in `<= 60%`, else `SealKv4`).
+    #[default]
+    Auto,
+    /// Uncompressed FP32 K/V cache (`1.00x`).
+    Fp32,
+    /// TurboQuant `K8V4` (per-64 `INT8` keys + FWHT-rotated `Q4_0` values, `~5.02x` vs FP32).
+    K8v4,
+    /// `SealKV int4_bms` (per-32 asymmetric block-min-scale INT4 K/V, `6.40x` vs FP32).
+    SealKv4,
+}
+
+impl KvCacheMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Fp32 => "fp32",
+            Self::K8v4 => "k8v4",
+            Self::SealKv4 => "sealkv4",
+        }
+    }
+
+    pub const fn display_label(self) -> &'static str {
+        match self {
+            Self::Auto => "AUTO",
+            Self::Fp32 => "FP32",
+            Self::K8v4 => "K8V4-FWHT",
+            Self::SealKv4 => "SealKV4-int4_bms",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "fp32" | "f32" => Ok(Self::Fp32),
+            "k8v4" | "k8v4-fwht" | "k8v4_fwht" | "turboquant" | "tq" => Ok(Self::K8v4),
+            "sealkv4" | "sealkv" | "int4_bms" | "sealkv4-int4_bms" | "sealkv4_int4_bms" => {
+                Ok(Self::SealKv4)
+            }
+            other => Err(format!(
+                "invalid --kv-mode '{other}' (expected auto|fp32|k8v4|sealkv4)"
+            )),
+        }
+    }
+}
+
+/// Zero-VRAM disk `mmap` embedding table policy (`--embd-mmap auto|on|off`, default `auto`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum EmbdMmapMode {
+    /// Automatically keep `token_embd.weight` on disk via read-only `mmap` on `<= 16 GiB` GPUs
+    /// or whenever resident weights + embeddings + KV budget exceed `85%` of usable VRAM.
+    #[default]
+    Auto,
+    /// Always serve token embeddings from read-only disk `mmap` (with `pread` fallback).
+    On,
+    /// Keep embeddings resident in host/VRAM loading path (disable disk-mmap policy).
+    Off,
+}
+
+impl EmbdMmapMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::On => "on",
+            Self::Off => "off",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "on" | "1" | "true" | "yes" | "mmap" => Ok(Self::On),
+            "off" | "0" | "false" | "no" | "resident" => Ok(Self::Off),
+            other => Err(format!(
+                "invalid --embd-mmap '{other}' (expected auto|on|off)"
+            )),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KvFormat {
     /// Native lossless FP16 (`2.0` bytes/elem).

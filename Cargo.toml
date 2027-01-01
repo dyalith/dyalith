@@ -5,7 +5,11 @@ members = [
     "crates/dyalith-hal-nvrm",
     "crates/dyalith-spec",
     "crates/dyalith-formats",
+    "crates/dyalith-isa-sm6x",
     "crates/dyalith-isa-sm70",
+    "crates/dyalith-isa-sm75",
+    "crates/dyalith-isa-sm8x",
+    "crates/dyalith-isa-sm89",
     "crates/dyalith-isa-sm120",
     "crates/dyalith-config",
     "crates/dyalith-shield",
@@ -35,7 +39,11 @@ dyalith-core = { path = "crates/dyalith-core" }
 dyalith-hal-nvrm = { path = "crates/dyalith-hal-nvrm" }
 dyalith-spec = { path = "crates/dyalith-spec" }
 dyalith-formats = { path = "crates/dyalith-formats" }
+dyalith-isa-sm6x = { path = "crates/dyalith-isa-sm6x" }
 dyalith-isa-sm70 = { path = "crates/dyalith-isa-sm70" }
+dyalith-isa-sm75 = { path = "crates/dyalith-isa-sm75" }
+dyalith-isa-sm8x = { path = "crates/dyalith-isa-sm8x" }
+dyalith-isa-sm89 = { path = "crates/dyalith-isa-sm89" }
 dyalith-isa-sm120 = { path = "crates/dyalith-isa-sm120" }
 dyalith-config = { path = "crates/dyalith-config" }
 dyalith-shield = { path = "crates/dyalith-shield" }
@@ -57,7 +65,7 @@ edition.workspace = true
 license-file.workspace = true
 repository.workspace = true
 homepage.workspace = true
-description = "Dyalith — Bare-Metal, Bit-Exact AI Inference Engine (pure Rust, static sm_70 & sm_120a SASS assemblers and checkers, OpenAI/SSE server, 0 external crates)"
+description = "Dyalith — Bare-Metal, Bit-Exact AI Inference Engine (pure Rust, static sm_60/sm_61, sm_70 & sm_120a SASS assemblers and checkers, OpenAI/SSE server, 0 external crates)"
 
 [lib]
 name = "volta_tc_nocuda"
@@ -72,7 +80,11 @@ dyalith-core.workspace = true
 dyalith-hal-nvrm.workspace = true
 dyalith-spec.workspace = true
 dyalith-formats.workspace = true
+dyalith-isa-sm6x.workspace = true
 dyalith-isa-sm70.workspace = true
+dyalith-isa-sm75.workspace = true
+dyalith-isa-sm8x.workspace = true
+dyalith-isa-sm89.workspace = true
 dyalith-isa-sm120.workspace = true
 dyalith-config.workspace = true
 dyalith-shield.workspace = true

@@ -12,25 +12,134 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use crate::nv_abi::*;
+use crate::qmd_ampere::{QmdV03_00, AMPERE_SM80_SASS_VERSION, AMPERE_SM86_SASS_VERSION};
+use crate::qmd_ada::{QmdV03_00 as QmdV03_00Ada, ADA_SM89_SASS_VERSION};
 use crate::qmd_blackwell::{
     sm_version_to_qmd_sass_version, QmdV05_00, BLACKWELL_SM120_SASS_VERSION,
 };
+use crate::qmd_maxwell::{QmdV01_07, MAXWELL_SM50_SASS_VERSION, MAXWELL_SM52_SASS_VERSION};
+use crate::qmd_pascal::{QmdV02_01, PASCAL_SM60_SASS_VERSION, PASCAL_SM61_SASS_VERSION};
+use crate::qmd_turing::{QmdV02_03, TURING_SM75_SASS_VERSION};
 use crate::qmd_volta::QmdV02_02;
 
-/// Target GPU architecture family driven by `VoltaDevice`.
+/// Target GPU architecture family driven by `VoltaDevice` (legacy 4-arch projection kept
+/// unchanged for `qwen35_engine.rs` compatibility; see [`GpuArchFamily`] for Maxwell `sm_50`/`sm_52`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GpuArchKind {
+    /// Pascal GP100 datacenter (`sm_60`, Tesla P100 / Quadro GP100, `QMDV02_01`, native FP16x2).
+    PascalSm60,
+    /// Pascal GP102/GP104/GP106 (`sm_61`, GTX 1070/1080/Ti, TITAN X/Xp, Tesla P40/P4, P102/P104/P106 mining, `QMDV02_01`, native IDP4A).
+    PascalSm61,
     /// Volta GV100 (`sm_70`, `QMDV02_02`, proprietary RM).
     VoltaSm70,
     /// Consumer / workstation Blackwell GB20x (`sm_120a`, `QMDV05_00`, open GSP RM).
     BlackwellSm120,
 }
 
+impl GpuArchKind {
+    #[inline]
+    pub const fn is_pascal(self) -> bool {
+        matches!(self, Self::PascalSm60 | Self::PascalSm61)
+    }
+}
+
+/// Complete bare-metal GPU architecture family including Maxwell (`sm_50`, `sm_52`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GpuArchFamily {
+    /// Maxwell 1st-gen GM107/GM108 (`sm_50`, GTX 750 Ti / 750, Quadro K1200 / K2200 / M2000M, Tesla M10, `QMDV01_07`).
+    MaxwellSm50,
+    /// Maxwell 2nd-gen GM200/GM204/GM206 (`sm_52`, Tesla M40/M60/M4, GTX TITAN X Maxwell, GTX 980 Ti/980/970/960/950, `QMDV01_07`).
+    MaxwellSm52,
+    /// Pascal GP100 (`sm_60`, Tesla P100 / Quadro GP100, `QMDV02_01`, native FP16x2).
+    PascalSm60,
+    /// Pascal GP102/GP104/GP106 (`sm_61`, GTX 1070/1080 Ti, Tesla P40/P4, P102/P104/P106 mining, `QMDV02_01`, native IDP4A).
+    PascalSm61,
+    /// Volta GV100 (`sm_70`, `QMDV02_02`, proprietary RM).
+    VoltaSm70,
+    /// Turing TU102/TU104/TU106/TU116/TU117 (`sm_75`, Tesla T4, RTX 20x0/2080 Ti 22GB mod,
+    /// Quadro RTX, GTX 16x0, CMP 30HX/40HX/50HX, `QMDV02_03`, open GSP RM).
+    /// *(Note: CMP 90HX `0x220D` is Ampere GA102 `sm_86`, NOT Turing `sm_75`.)*
+    TuringSm75,
+    /// Ampere GA100 (`sm_80`, A100 40/80 GB, A30, A800, CMP 170HX, `QMDV03_00`, 164 KiB SMEM, FP64 DMMA).
+    AmpereSm80,
+    /// Ampere GA102/GA103/GA104/GA106/GA107 (`sm_86`, RTX 3090/3080/3070/3060, RTX A6000/A5000/A4000, A40, A10, `QMDV03_00`, 100 KiB SMEM).
+    AmpereSm86,
+    /// Ada Lovelace AD102/AD103/AD104/AD106/AD107 (`sm_89`, `QMDV03_00`, open GSP RM).
+    AdaSm89,
+    /// Consumer / workstation Blackwell GB20x (`sm_120a`, `QMDV05_00`, open GSP RM).
+    BlackwellSm120,
+}
+
+impl GpuArchFamily {
+    #[inline]
+    pub const fn is_maxwell(self) -> bool {
+        matches!(self, Self::MaxwellSm50 | Self::MaxwellSm52)
+    }
+
+    #[inline]
+    pub const fn is_pascal(self) -> bool {
+        matches!(self, Self::PascalSm60 | Self::PascalSm61)
+    }
+
+    #[inline]
+    pub const fn is_turing(self) -> bool {
+        matches!(self, Self::TuringSm75)
+    }
+
+    #[inline]
+    pub const fn is_maxwell_or_pascal(self) -> bool {
+        self.is_maxwell() || self.is_pascal()
+    }
+
+    #[inline]
+    pub const fn is_ampere(self) -> bool {
+        matches!(self, Self::AmpereSm80 | Self::AmpereSm86)
+    }
+
+    pub const fn is_ada(self) -> bool {
+        matches!(self, Self::AdaSm89)
+    }
+
+    #[inline]
+    pub const fn arch_tag(self) -> &'static str {
+        match self {
+            Self::MaxwellSm50 => "sm_50",
+            Self::MaxwellSm52 => "sm_52",
+            Self::PascalSm60 => "sm_60",
+            Self::PascalSm61 => "sm_61",
+            Self::VoltaSm70 => "sm_70",
+            Self::TuringSm75 => "sm_75",
+            Self::AmpereSm80 => "sm_80",
+            Self::AmpereSm86 => "sm_86",
+            Self::AdaSm89 => "sm_89",
+            Self::BlackwellSm120 => "sm_120a",
+        }
+    }
+
+    #[inline]
+    pub const fn to_legacy_kind(self) -> Option<GpuArchKind> {
+        match self {
+            Self::PascalSm60 => Some(GpuArchKind::PascalSm60),
+            Self::PascalSm61 => Some(GpuArchKind::PascalSm61),
+            Self::VoltaSm70 => Some(GpuArchKind::VoltaSm70),
+            Self::BlackwellSm120 => Some(GpuArchKind::BlackwellSm120),
+            Self::MaxwellSm50 | Self::MaxwellSm52 | Self::TuringSm75 | Self::AmpereSm80 | Self::AmpereSm86 | Self::AdaSm89 => None,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DeviceOpenFilter {
+    MaxwellOnly,
+    MaxwellOrPascal,
+    PascalOnly,
     VoltaOnly,
+    TuringOnly,
+    AmpereOnly,
+    AdaOnly,
     BlackwellOnly,
     AnySupported,
+    AnyWithMaxwell,
 }
 
 /// Process-wide shared NVIDIA RM client + UVM session enabling Zero-CUDA UVA & PCIe BAR1 P2P
@@ -547,9 +656,351 @@ pub struct CardSummary {
 }
 
 impl CardSummary {
+    /// Returns true for Maxwell 1st-gen GM107 / GM108 (`sm_50`: GTX 750 Ti / 750 / 745,
+    /// Quadro K1200 / K2200 / K620 / M2000M / M1000M / M600M, NVS 810, Tesla M10, GRID M30).
+    /// PCI device IDs verified against `pciutils/pciids/master/pci.ids`.
+    pub fn is_maxwell_sm50(&self) -> bool {
+        matches!(
+            self.device_id,
+            // GM107 desktop / workstation / datacenter
+            0x1380 | 0x1381 | 0x1382 | 0x1389
+                | 0x13B9 | 0x13BA | 0x13BB | 0x13BC | 0x13BD
+                // GM107 mobile (GTX 850M/860M/950M/960M, Quadro K2200M/M600M/M620/M1000M/M1200/M2000M)
+                | 0x1390 | 0x1391 | 0x1392 | 0x1393 | 0x1398 | 0x1399 | 0x139A | 0x139B | 0x139C | 0x139D
+                | 0x13B0 | 0x13B1 | 0x13B2 | 0x13B3 | 0x13B4 | 0x13B6
+                // GM108 mobile (GeForce 830M/840M/845M/920MX/930M/930MX/940M/940MX/945M, Quadro K620M/M500M/M520)
+                | 0x1340 | 0x1341 | 0x1344 | 0x1346 | 0x1347 | 0x1348 | 0x1349 | 0x134B | 0x134D | 0x134E | 0x134F
+                | 0x137A | 0x137B | 0x137D
+        )
+    }
+
+    /// Returns true for Maxwell 2nd-gen GM200 / GM204 / GM206 (`sm_52`: Tesla M40 12/24 GB,
+    /// Tesla M60 / M6 / M4, GTX TITAN X Maxwell, GTX 980 Ti / 980 / 970 / 960 / 950,
+    /// Quadro M2000 / M4000 / M5000 / M6000).
+    /// PCI device IDs verified against `pciutils/pciids/master/pci.ids`.
+    pub fn is_maxwell_sm52(&self) -> bool {
+        matches!(
+            self.device_id,
+            // GM200 (GTX TITAN X, GTX 980 Ti, Quadro M6000 12/24GB, Tesla M40 12/24GB)
+            0x17C2 | 0x17C8 | 0x17F0 | 0x17F1 | 0x17FD
+                // GM204 (GTX 980, GTX 970, Quadro M5000/M4000, Tesla M60/M6, GRID M60, mobile)
+                | 0x13C0 | 0x13C2 | 0x13F0 | 0x13F1 | 0x13F2 | 0x13F3 | 0x1613
+                | 0x13D7 | 0x13D8 | 0x13D9 | 0x13DA | 0x13F8 | 0x13F9 | 0x13FA | 0x13FB
+                | 0x1617 | 0x1618 | 0x1619 | 0x161A
+                // GM206 (GTX 960, GTX 950, GTX 960 OEM, GTX 750 v2, Quadro M2000/M2200, Tesla M4)
+                | 0x1401 | 0x1402 | 0x1406 | 0x1407 | 0x1427 | 0x1430 | 0x1431 | 0x1436
+        )
+    }
+
+    pub fn is_maxwell(&self) -> bool {
+        self.is_maxwell_sm50() || self.is_maxwell_sm52()
+    }
+
+    pub fn is_maxwell_or_pascal(&self) -> bool {
+        self.is_maxwell() || self.is_pascal()
+    }
+
+    /// Returns true for Pascal GP100 (`sm_60`: Tesla P100 12/16 GB PCIe/SXM2/DGXS, Quadro GP100).
+    pub fn is_pascal_sm60(&self) -> bool {
+        matches!(
+            self.device_id,
+            0x15F0 // Quadro GP100
+                | 0x15F1 // GP100GL
+                | 0x15F7 // Tesla P100 PCIe 12GB
+                | 0x15F8 // Tesla P100 PCIe 16GB
+                | 0x15F9 // Tesla P100 SXM2 16GB
+                | 0x15FA // Tesla P100 DGX Station
+                | 0x15FB // GP100GL
+                | 0x15FC // Tesla P100-DGXS-16GB
+                | 0x15FF // GP100GL
+                | 0x15C2 // CMP 100-100 (GP100 mining)
+        )
+    }
+
+    /// Returns true for Pascal GP102/GP104/GP106 (`sm_61`: GTX 1060/1070/1070 Ti/1080/1080 Ti,
+    /// TITAN X/Xp, Tesla P40/P4/P6/P10, Quadro P2000..P6000, and headless mining P102-100/P104-100/P106-100/P106-090).
+    pub fn is_pascal_sm61(&self) -> bool {
+        matches!(
+            self.device_id,
+            // GP102 (TITAN X/Xp, GTX 1080 Ti, P102-100, Quadro P6000, Tesla P40/P10)
+            0x1B00 | 0x1B01 | 0x1B02 | 0x1B06 | 0x1B07 | 0x1B30 | 0x1B38 | 0x1B39
+                // GP104 (GTX 1080, GTX 1070, GTX 1070 Ti, GP104 GTX 1060, P104-100/101, Mobile, Quadro P4000/P5000, Tesla P4/P6)
+                | 0x1B80 | 0x1B81 | 0x1B82 | 0x1B83 | 0x1B84 | 0x1B87 | 0x1BC7
+                | 0x1BA0 | 0x1BA1 | 0x1BA2 | 0x1BE0 | 0x1BE1
+                | 0x1BB0 | 0x1BB1 | 0x1BB3 | 0x1BB4
+                // GP106 (GTX 1060 3/5/6GB, P106-100, P106-090, Mobile, Quadro P2000/P2200)
+                | 0x1C02 | 0x1C03 | 0x1C04 | 0x1C06 | 0x1C07 | 0x1C09
+                | 0x1C20 | 0x1C60 | 0x1C30 | 0x1C31
+        )
+    }
+
+    pub fn is_pascal(&self) -> bool {
+        self.is_pascal_sm60() || self.is_pascal_sm61()
+    }
+
+    /// Returns true for Turing TU102/TU104/TU106/TU116/TU117 (`sm_75`).
+    /// PCI device IDs verified against `pciutils/pciids/master/pci.ids`.
+    /// Note: RTX 2080 Ti 22 GB VRAM mod retains `0x1E04`/`0x1E07`; CMP 90HX (`0x220D`) is
+    /// Ampere GA102 (`sm_86`) and is intentionally excluded from Turing.
+    pub fn is_turing(&self) -> bool {
+        matches!(
+            self.device_id,
+            // TU102 (TITAN RTX, RTX 2080 Ti 11/12/22GB mod, CMP 50HX, Quadro RTX 6000/8000, Tesla T10/T40)
+            0x1E02 | 0x1E03 | 0x1E04 | 0x1E07 | 0x1E09
+                | 0x1E30 | 0x1E35 | 0x1E36 | 0x1E37 | 0x1E38 | 0x1E78
+                // TU104 (RTX 2080S/2080/2070S/TU104-2060, Mobile, Quadro RTX 4000/5000, Tesla T4/T4G)
+                | 0x1E81 | 0x1E82 | 0x1E84 | 0x1E87 | 0x1E89 | 0x1EC2 | 0x1EC7
+                | 0x1E90 | 0x1E91 | 0x1E93 | 0x1ED0 | 0x1ED1 | 0x1ED3
+                | 0x1EB0 | 0x1EB1 | 0x1EB4 | 0x1EB5 | 0x1EB6 | 0x1EB8
+                // TU106 (RTX 2070/2060 12GB/2060S/2060, CMP 40HX, Mobile)
+                | 0x1F02 | 0x1F03 | 0x1F06 | 0x1F07 | 0x1F08 | 0x1F0B | 0x1F42 | 0x1F47
+                | 0x1F10 | 0x1F11 | 0x1F12 | 0x1F14 | 0x1F15 | 0x1F36 | 0x1F50 | 0x1F51
+                | 0x1F54 | 0x1F55 | 0x1F76
+                // TU116 (GTX 1660 Ti/1660S/1660/1650S/1650, CMP 30HX, Mobile)
+                | 0x2182 | 0x2184 | 0x2187 | 0x2188 | 0x2189 | 0x21C4 | 0x2191 | 0x2192 | 0x21D1
+                // TU117 (GTX 1650/1630, T400/T600/T1000)
+                | 0x1F82 | 0x1F83 | 0x1FB1 | 0x1FB2 | 0x1FF0 | 0x1FF2
+        )
+    }
+
+    /// Returns true for headless crypto-mining NVIDIA cards (Pascal, Turing, Ampere; no display outputs, no BAR1 P2P, often PCIe x1/x4 risers).
+    pub fn is_headless_mining_card(&self) -> bool {
+        matches!(
+            self.device_id,
+            // Pascal mining (P102-100, P104-100/101, P106-100/090, CMP 100-100)
+            0x1B07 | 0x1B87 | 0x1BC7 | 0x1C07 | 0x1C09 | 0x15C2
+                // Turing mining (CMP 50HX TU102, CMP 40HX TU106, CMP 30HX TU116)
+                | 0x1E09 | 0x1F0B | 0x2189
+                // Ampere CMP 170HX (GA100), CMP 90HX (GA102), CMP 70HX (GA104)
+                | 0x2082 | 0x20C2 | 0x220D | 0x248A
+        )
+    }
+
+    /// Returns true for Ampere GA100 (`sm_80`: A100 40/80 GB, A30, A800, CMP 170HX).
+    /// PCI device IDs verified against local `/usr/share/hwdata/pci.ids`.
+    pub fn is_ampere_sm80(&self) -> bool {
+        matches!(
+            self.device_id,
+            0x2080 | 0x2081 | 0x2082
+                | 0x20B0 | 0x20B1 | 0x20B2 | 0x20B3 | 0x20B4 | 0x20B5 | 0x20B6 | 0x20B7 | 0x20B8 | 0x20B9
+                | 0x20BB | 0x20BD | 0x20BE | 0x20BF
+                | 0x20C0 | 0x20C2
+                | 0x20F0 | 0x20F1 | 0x20F2 | 0x20F3 | 0x20F5 | 0x20F6 | 0x20FD | 0x20FE | 0x20FF
+        )
+    }
+
+    /// Returns true for Ampere GA102/GA103/GA104/GA106/GA107 (`sm_86`: RTX 3090/3090 Ti/3080/3070/3060,
+    /// RTX A6000/A5500/A5000/A4500/A4000/A2000, A40, A10/A10G/A10M, A16/A2, CMP 90HX/70HX).
+    /// PCI device IDs verified against local `/usr/share/hwdata/pci.ids`.
+    pub fn is_ampere_sm86(&self) -> bool {
+        matches!(
+            self.device_id,
+            // GA102
+            0x2200 | 0x2203 | 0x2204 | 0x2205 | 0x2206 | 0x2207 | 0x2208 | 0x220A | 0x220D | 0x2216 | 0x222B | 0x222F
+                | 0x2230 | 0x2231 | 0x2232 | 0x2233 | 0x2235 | 0x2236 | 0x2237 | 0x2238 | 0x223F
+                // GA103
+                | 0x2414 | 0x2420 | 0x2438 | 0x2460
+                // GA104
+                | 0x2482 | 0x2483 | 0x2484 | 0x2486 | 0x2487 | 0x2488 | 0x2489 | 0x248A | 0x248C | 0x248D | 0x248E
+                | 0x249C | 0x249D | 0x249F | 0x24A0 | 0x24A4 | 0x24B0 | 0x24B1 | 0x24B6 | 0x24B7 | 0x24B8 | 0x24B9
+                | 0x24BA | 0x24BB | 0x24C7 | 0x24C8 | 0x24C9 | 0x24DC | 0x24DD | 0x24DF | 0x24E0 | 0x24FA
+                // GA106
+                | 0x2501 | 0x2503 | 0x2504 | 0x2505 | 0x2507 | 0x2508 | 0x2509
+                | 0x2520 | 0x2521 | 0x2523 | 0x2531 | 0x2544 | 0x2560 | 0x2561 | 0x2563 | 0x2571
+                // GA107
+                | 0x2582 | 0x2583 | 0x2584 | 0x25A0 | 0x25A2 | 0x25A5 | 0x25A6 | 0x25A7 | 0x25A9 | 0x25AB | 0x25AC | 0x25AD
+                | 0x25B0 | 0x25B2 | 0x25B5 | 0x25B6 | 0x25B8 | 0x25B9 | 0x25BA | 0x25BB | 0x25BC | 0x25BD
+                | 0x25E0 | 0x25E2 | 0x25E5 | 0x25EC | 0x25ED | 0x25F9 | 0x25FA | 0x25FB
+        )
+    }
+
+    pub fn is_ampere(&self) -> bool {
+        self.is_ampere_sm80() || self.is_ampere_sm86()
+    }
+
+    /// Returns true when this SKU is a datacenter/workstation card expected to allow PCIe BAR1 P2P.
+    /// Consumer GTX/RTX and headless mining P102/P104/P106/CMP cards return `false` so multi-GPU TP
+    /// automatically selects pinned-memory Host-AR AllReduce without wasting time on failing P2P probes.
+    pub fn supports_bar1_p2p_hint(&self) -> bool {
+        if self.is_headless_mining_card() {
+            return false;
+        }
+        matches!(
+            self.device_id,
+            // Tesla P100 / Quadro GP100
+            0x15F0 | 0x15F1 | 0x15F7 | 0x15F8 | 0x15F9 | 0x15FA | 0x15FB | 0x15FC | 0x15FF
+                // Tesla P40 / P10 / P4 / P6 / Quadro P5000 / P6000
+                | 0x1B30 | 0x1B38 | 0x1B39 | 0x1BB0 | 0x1BB3 | 0x1BB4
+                // Turing datacenter/workstation: Tesla T4/T4G/T10/T40, Quadro RTX 4000/5000/6000/8000, TITAN RTX
+                | 0x1E02 | 0x1E30 | 0x1E35 | 0x1E36 | 0x1E37 | 0x1E38 | 0x1E78
+                | 0x1EB0 | 0x1EB1 | 0x1EB4 | 0x1EB8
+                // Ampere GA100 datacenter (A100 / A30 / A800)
+                | 0x20B0 | 0x20B1 | 0x20B2 | 0x20B3 | 0x20B5 | 0x20B7 | 0x20B8 | 0x20B9
+                | 0x20BD | 0x20F1 | 0x20F3 | 0x20F5 | 0x20F6
+                // Ampere GA102/GA104 workstation/datacenter (RTX A6000/A5500/A5000/A4500/A4000, A40, A10/A10G)
+                | 0x2230 | 0x2231 | 0x2232 | 0x2233 | 0x2235 | 0x2236 | 0x2237 | 0x2238 | 0x24B0
+                // Ada datacenter & desktop workstation (L40S/L40/L40G/L40 CNX/L20/L30/L4/L2/L16,
+                // RTX 6000/5880/5000/4500/4000/4000 SFF/2000 Ada)
+                | 0x26B1 | 0x26B2 | 0x26B3 | 0x26B5 | 0x26B7 | 0x26B8 | 0x26B9 | 0x26BA | 0x26BB
+                | 0x26F5 | 0x27B0 | 0x27B1 | 0x27B2 | 0x27B6 | 0x27B7 | 0x27B8 | 0x28B0
+        ) || self.is_volta()
+    }
+
+    /// NVIDIA CUDA Compute Capability `(major, minor)` for recognized GPUs.
+    pub fn compute_capability(&self) -> Option<(u32, u32)> {
+        match self.arch_family()? {
+            GpuArchFamily::MaxwellSm50 => Some((5, 0)),
+            GpuArchFamily::MaxwellSm52 => Some((5, 2)),
+            GpuArchFamily::PascalSm60 => Some((6, 0)),
+            GpuArchFamily::PascalSm61 => Some((6, 1)),
+            GpuArchFamily::VoltaSm70 => Some((7, 0)),
+            GpuArchFamily::TuringSm75 => Some((7, 5)),
+            GpuArchFamily::AmpereSm80 => Some((8, 0)),
+            GpuArchFamily::AmpereSm86 => Some((8, 6)),
+            GpuArchFamily::AdaSm89 => Some((8, 9)),
+            GpuArchFamily::BlackwellSm120 => Some((12, 0)),
+        }
+    }
+
+    /// Theoretical peak VRAM memory bandwidth (GB/s) for hardware benchmark efficiency reporting.
+    pub fn estimated_mem_bw_gbs(&self) -> f64 {
+        match self.device_id {
+            // Maxwell sm_52 (GM200 / GM204 / GM206)
+            0x17C2 | 0x17C8 => 336.5, // GTX TITAN X Maxwell / GTX 980 Ti (384-bit GDDR5 @ 7 Gbps)
+            0x17FD => 288.0,          // Tesla M40 12/24 GB (384-bit GDDR5 @ 6 Gbps)
+            0x17F0 | 0x17F1 => 317.0, // Quadro M6000 12/24 GB
+            0x13C0 | 0x13C2 | 0x13F2 | 0x13F3 | 0x1613 => 224.4, // GTX 980 / GTX 970 / Tesla M60 (per-GPU) / M6
+            0x13F0 => 211.0,          // Quadro M5000
+            0x13F1 => 192.0,          // Quadro M4000
+            0x1401 | 0x1406 => 112.0, // GTX 960
+            0x1402 | 0x1430 => 105.6, // GTX 950 / Quadro M2000
+            0x1431 => 88.0,           // Tesla M4 4 GB
+            // Maxwell sm_50 (GM107 / GM108)
+            0x1380 => 86.4,           // GTX 750 Ti
+            0x1381 | 0x13BA | 0x13BC => 80.0, // GTX 750 / Quadro K2200 / K1200
+            0x13BD => 56.0,           // Tesla M10 (per-GPU)
+            0x1382 | 0x13BB => 28.8,  // GTX 745 / Quadro K620
+            // Pascal sm_60 / sm_61
+            0x15F0 | 0x15F1 | 0x15F8 | 0x15F9 | 0x15FA | 0x15FB | 0x15FC | 0x15FF | 0x15C2 => 732.0,
+            0x15F7 => 549.0, // Tesla P100 PCIe 12GB (3 stacks HBM2)
+            0x1B02 => 547.7, // TITAN Xp
+            0x1B00 | 0x1B01 | 0x1B06 => 484.0, // TITAN X Pascal / GTX 1080 Ti
+            0x1B07 => 440.0, // P102-100 10GB GDDR5X
+            0x1B30 => 432.0, // Quadro P6000
+            0x1B38 | 0x1B39 => 346.0, // Tesla P40 / P10
+            0x1B80 | 0x1B87 | 0x1BC7 => 320.0, // GTX 1080 / P104-100 / P104-101
+            0x1BB0 => 288.0, // Quadro P5000
+            0x1B81 | 0x1B82 | 0x1BA0 | 0x1BA1 | 0x1BA2 | 0x1BE0 | 0x1BE1 => 256.0, // GTX 1070 / 1070 Ti
+            0x1BB1 => 243.0, // Quadro P4000
+            0x1C31 => 200.0, // Quadro P2200
+            0x1BB3 | 0x1BB4 | 0x1B83 | 0x1B84 | 0x1C02 | 0x1C03 | 0x1C04 | 0x1C06 | 0x1C07
+            | 0x1C09 | 0x1C20 | 0x1C60 => 192.0, // Tesla P4 / P6 / GTX 1060 / P106-100 / P106-090
+            0x1C30 => 140.0, // Quadro P2000
+            // Turing sm_75 (GDDR6)
+            0x1E02 | 0x1E30 | 0x1E36 | 0x1E38 | 0x1E78 => 672.0, // TITAN RTX / Quadro RTX 6000/8000 / Tesla T40
+            0x1E03 | 0x1E04 | 0x1E07 => 616.0,                   // RTX 2080 Ti (11/12/22GB mod)
+            0x1E09 => 448.0,                                     // CMP 50HX 10GB
+            0x1E81 => 496.0,                                     // RTX 2080 SUPER
+            0x1E82 | 0x1E84 | 0x1E87 | 0x1EC2 | 0x1EC7 | 0x1EB0 | 0x1F02 | 0x1F06 | 0x1F07
+            | 0x1F0B | 0x1F42 | 0x1F47 => 448.0,                 // RTX 2080/2070S/2070/2060S/Quadro RTX 5000/CMP 40HX
+            0x1EB1 => 416.0,                                     // Quadro RTX 4000
+            0x1E89 | 0x1F03 | 0x1F08 | 0x21C4 => 336.0,          // RTX 2060 6/12GB / GTX 1660 SUPER
+            0x1EB4 | 0x1EB8 => 320.0,                            // Tesla T4 16GB / T4G
+            0x2182 | 0x2189 => 288.0,                            // GTX 1660 Ti / CMP 30HX
+            0x2184 | 0x2187 => 192.0,                            // GTX 1660 / GTX 1650 SUPER
+            0x1F82 | 0x1FF0 => 128.0,                            // GTX 1650 / T1000
+            // Ada Lovelace sm_89 (AD102 / AD103 / AD104 / AD106 / AD107)
+            0x2681 | 0x2682 | 0x2684 | 0x2685 => 1008.0, // TITAN Ada / RTX 4090 / 4090 D (384-bit GDDR6X)
+            0x26B1 | 0x26B3 => 960.0,  // RTX 6000 / 5880 Ada (384-bit GDDR6 ECC)
+            0x26B5 | 0x26B7 | 0x26B8 | 0x26B9 | 0x26BA | 0x26BB | 0x26F5 => 864.0, // L40 / L40S / L20 / L30
+            0x2687 | 0x2702 | 0x2703 | 0x2704 => 716.8, // RTX 4080 / 4080 SUPER
+            0x2689 | 0x2705 => 672.3,  // RTX 4070 Ti SUPER (256-bit GDDR6X)
+            0x26B2 => 576.0,           // RTX 5000 Ada
+            0x2717 | 0x2730 | 0x2757 | 0x2770 => 576.0, // RTX 4090 / 5000 Ada Laptop
+            0x2782 | 0x2783 | 0x2786 | 0x2709 => 504.2, // RTX 4070 / SUPER / Ti
+            0x27B1 => 432.0,           // RTX 4500 Ada
+            0x27A0 | 0x27E0 => 432.0,  // RTX 4080 Laptop
+            0x27B2 | 0x27BA | 0x27FA => 360.0, // RTX 4000 Ada
+            0x27B8 | 0x27B6 | 0x27B7 => 300.0, // L4 / L2 / L16
+            0x27B0 => 280.0,           // RTX 4000 SFF Ada
+            0x2788 | 0x2803 | 0x2805 => 288.0, // RTX 4060 Ti 8/16GB
+            0x2808 | 0x2882 => 272.0,  // RTX 4060 desktop
+            0x2820 | 0x2860 | 0x28A0 | 0x28E0 => 256.0, // RTX 4070 / 4060 Laptop
+            0x28B0 | 0x28B8 | 0x28F8 => 224.0, // RTX 2000 Ada
+            0x28A1 | 0x28E1 => 192.0,  // RTX 4050 Laptop
+            _ if self.is_ada() => 300.0,
+            0x1DF6 | 0x1DB8 => 1134.0,
+            // Ampere sm_80 (GA100 HBM2/HBM2e)
+            0x20B2 | 0x20F3 => 2039.0, // A100-SXM4-80GB / A800-SXM4-80GB
+            0x20B5 | 0x20F5 => 1935.0, // A100-PCIe-80GB / A800-PCIe-80GB
+            0x20B0 | 0x20B1 | 0x20BD | 0x20F1 | 0x20F6 => 1555.0, // A100 40GB / A800 40GB
+            0x2082 | 0x20C2 => 1493.0, // CMP 170HX (HBM2e 8GB)
+            0x20B7 | 0x20B9 => 933.0,  // A30 PCIe
+            // Ampere sm_86 (GA102/GA104/GA106 GDDR6/GDDR6X)
+            0x2203 => 1008.0, // RTX 3090 Ti
+            0x2204 => 936.0,  // RTX 3090
+            0x2205 | 0x2208 => 912.0, // RTX 3080 Ti
+            0x2206 | 0x220A | 0x2216 => 760.0, // RTX 3080
+            0x2230 | 0x2231 | 0x2233 => 768.0, // RTX A6000 / A5500 / A5000
+            0x2232 | 0x2235 => 696.0, // A40 / RTX A4500
+            0x2236 | 0x2237 => 600.0, // A10 / A10G
+            0x2207 | 0x2482 | 0x248C => 608.0, // RTX 3070 Ti
+            0x2484 | 0x2486 | 0x2488 | 0x2489 | 0x24B0 => 448.0, // RTX 3070 / 3060 Ti / A4000
+            0x2501 | 0x2503 | 0x2504 | 0x2509 | 0x2531 | 0x2544 | 0x2571 => 360.0, // RTX 3060 12GB / A2000
+            _ if self.is_volta() => 900.0,
+            _ if self.is_ampere_sm80() => 1555.0,
+            _ if self.is_ampere_sm86() => 760.0,
+            _ if self.is_blackwell() => 960.0,
+            _ => 256.0,
+        }
+    }
+
+    /// Query active PCIe link width (e.g. `1`, `4`, `8`, `16`) from Linux sysfs.
+    pub fn pcie_link_width(&self) -> Option<u32> {
+        let p = format!(
+            "/sys/bus/pci/devices/0000:{:02x}:{:02x}.0/current_link_width",
+            self.pci_bus, self.pci_slot
+        );
+        std::fs::read_to_string(&p).ok()?.trim().parse::<u32>().ok()
+    }
+
+    /// Query active PCIe link speed (e.g. `"8.0 GT/s PCIe"`) from Linux sysfs.
+    pub fn pcie_link_speed(&self) -> Option<String> {
+        let p = format!(
+            "/sys/bus/pci/devices/0000:{:02x}:{:02x}.0/current_link_speed",
+            self.pci_bus, self.pci_slot
+        );
+        let s = std::fs::read_to_string(&p).ok()?;
+        let t = s.trim();
+        if t.is_empty() { None } else { Some(t.to_string()) }
+    }
+
     pub fn is_volta(&self) -> bool {
         matches!(self.device_id, 0x1DB1 | 0x1DB4 | 0x1DB5 | 0x1DB6 | 0x1DB8 | 0x1DF0 | 0x1DF2 | 0x1DF5 | 0x1DF6 | 0x1D81)
     }
+
+    /// Returns true for Ada Lovelace AD102/AD103/AD104/AD106/AD107 (`sm_89`) GPUs.
+    /// PCI device IDs verified against `pciutils/pciids/master/pci.ids`.
+    pub fn is_ada(&self) -> bool {
+        matches!(
+            self.device_id,
+            // AD102 (TITAN Ada, RTX 4090 / Ti / D, 4080, 4070 Ti SUPER, RTX 6000/5880/5000 Ada, L40/L40S/L40G/L20/L30)
+            0x2681 | 0x2682 | 0x2684 | 0x2685 | 0x2687 | 0x2689
+                | 0x26B1 | 0x26B2 | 0x26B3 | 0x26B5 | 0x26B7 | 0x26B8 | 0x26B9 | 0x26BA | 0x26BB | 0x26F5
+                // AD103 (RTX 4080 SUPER / 4080 / 4070 Ti SUPER / 4070, RTX 4090 Laptop, RTX 5000 Ada Laptop/Embedded)
+                | 0x2702 | 0x2703 | 0x2704 | 0x2705 | 0x2709 | 0x2717 | 0x2730 | 0x2757 | 0x2770
+                // AD104 (RTX 4070 Ti / SUPER / 4070 / 4060 Ti, RTX 4080 Mobile, RTX 4500/4000/4000 SFF/3500 Ada, L4/L2/L16)
+                | 0x2782 | 0x2783 | 0x2785 | 0x2786 | 0x2788 | 0x27A0
+                | 0x27B0 | 0x27B1 | 0x27B2 | 0x27B6 | 0x27B7 | 0x27B8
+                | 0x27BA | 0x27BB | 0x27E0 | 0x27FA | 0x27FB
+                // AD106 (RTX 4060 Ti 8/16GB, RTX 4060, RTX 4070 Mobile, RTX 3000 Ada Laptop/Embedded, RTX 3050 A AD106M)
+                | 0x2803 | 0x2805 | 0x2808 | 0x2820 | 0x2822 | 0x2838 | 0x2860 | 0x2878
+                // AD107 (RTX 4060, RTX 4060/4050 Mobile, RTX 2000/1000/500 Ada, RTX 3050 A AD107M)
+                | 0x2882 | 0x28A0 | 0x28A1 | 0x28A3 | 0x28B0 | 0x28B8 | 0x28B9 | 0x28BA | 0x28BB
+                | 0x28E0 | 0x28E1 | 0x28E3 | 0x28F8
+        )
+    }
+
     /// Returns true for Blackwell GB20x (`sm_120a` warp-MMA) GPUs supported by `dyalith-isa-sm120`.
     /// Datacenter Blackwell (`0x2900..=0x29FF`, B100/B200/GB200) is `sm_100a` (`tcgen05` / TMEM)
     /// and is intentionally excluded until the dedicated `sm_100a` backend lands.
@@ -571,8 +1022,41 @@ impl CardSummary {
                 | 0x2D05 // GeForce RTX 5060 (GB206)
         )
     }
+    /// Complete architecture family including Maxwell (`sm_50`, `sm_52`).
+    pub fn arch_family(&self) -> Option<GpuArchFamily> {
+        if self.is_maxwell_sm50() {
+            Some(GpuArchFamily::MaxwellSm50)
+        } else if self.is_maxwell_sm52() {
+            Some(GpuArchFamily::MaxwellSm52)
+        } else if self.is_pascal_sm60() {
+            Some(GpuArchFamily::PascalSm60)
+        } else if self.is_pascal_sm61() {
+            Some(GpuArchFamily::PascalSm61)
+        } else if self.is_volta() {
+            Some(GpuArchFamily::VoltaSm70)
+        } else if self.is_turing() {
+            Some(GpuArchFamily::TuringSm75)
+        } else if self.is_ampere_sm80() {
+            Some(GpuArchFamily::AmpereSm80)
+        } else if self.is_ampere_sm86() {
+            Some(GpuArchFamily::AmpereSm86)
+        } else if self.is_ada() {
+            Some(GpuArchFamily::AdaSm89)
+        } else if self.is_blackwell() {
+            Some(GpuArchFamily::BlackwellSm120)
+        } else {
+            None
+        }
+    }
+
+    /// Legacy 4-architecture projection (`Pascal`/`Volta`/`Blackwell`; returns `None` for Maxwell
+    /// so `qwen35_engine.rs` never confuses Maxwell with Pascal). Use [`Self::arch_family`].
     pub fn arch_kind(&self) -> Option<GpuArchKind> {
-        if self.is_volta() {
+        if self.is_pascal_sm60() {
+            Some(GpuArchKind::PascalSm60)
+        } else if self.is_pascal_sm61() {
+            Some(GpuArchKind::PascalSm61)
+        } else if self.is_volta() {
             Some(GpuArchKind::VoltaSm70)
         } else if self.is_blackwell() {
             Some(GpuArchKind::BlackwellSm120)
@@ -582,6 +1066,69 @@ impl CardSummary {
     }
     pub fn arch_label(&self) -> &'static str {
         match self.device_id {
+            // Maxwell sm_50 (GM107 / GM108)
+            0x1380 => "Maxwell GM107 (GeForce GTX 750 Ti, sm_50)",
+            0x1381 => "Maxwell GM107 (GeForce GTX 750, sm_50)",
+            0x1382 => "Maxwell GM107 (GeForce GTX 745, sm_50)",
+            0x1389 => "Maxwell GM107GL (GRID M30, sm_50)",
+            0x13B0 => "Maxwell GM107GLM (Quadro M2000M, sm_50)",
+            0x13B1 => "Maxwell GM107GLM (Quadro M1000M, sm_50)",
+            0x13B2 => "Maxwell GM107GLM (Quadro M600M, sm_50)",
+            0x13B3 => "Maxwell GM107GLM (Quadro K2200M, sm_50)",
+            0x13B9 => "Maxwell GM107GL (NVS 810, sm_50)",
+            0x13BA => "Maxwell GM107GL (Quadro K2200, sm_50)",
+            0x13BB => "Maxwell GM107GL (Quadro K620, sm_50)",
+            0x13BC => "Maxwell GM107GL (Quadro K1200, sm_50)",
+            0x13BD => "Maxwell GM107GL (Tesla M10, sm_50)",
+            // Maxwell sm_52 (GM200 / GM204 / GM206)
+            0x17C2 => "Maxwell GM200 (GeForce GTX TITAN X 12GB, sm_52)",
+            0x17C8 => "Maxwell GM200 (GeForce GTX 980 Ti 6GB, sm_52)",
+            0x17F0 => "Maxwell GM200GL (Quadro M6000 12GB, sm_52)",
+            0x17F1 => "Maxwell GM200GL (Quadro M6000 24GB, sm_52)",
+            0x17FD => "Maxwell GM200GL (Tesla M40 12GB/24GB, sm_52)",
+            0x13C0 => "Maxwell GM204 (GeForce GTX 980, sm_52)",
+            0x13C2 => "Maxwell GM204 (GeForce GTX 970, sm_52)",
+            0x13F0 => "Maxwell GM204GL (Quadro M5000, sm_52)",
+            0x13F1 => "Maxwell GM204GL (Quadro M4000, sm_52)",
+            0x13F2 | 0x1613 => "Maxwell GM204GL (Tesla M60 2x8GB, sm_52)",
+            0x13F3 => "Maxwell GM204GL (Tesla M6, sm_52)",
+            0x1401 | 0x1406 => "Maxwell GM206 (GeForce GTX 960, sm_52)",
+            0x1402 => "Maxwell GM206 (GeForce GTX 950, sm_52)",
+            0x1407 => "Maxwell GM206 (GeForce GTX 750 v2, sm_52)",
+            0x1430 => "Maxwell GM206GL (Quadro M2000, sm_52)",
+            0x1431 => "Maxwell GM206GL (Tesla M4 4GB, sm_52)",
+            // Pascal sm_60 (GP100)
+            0x15F0 => "Pascal GP100 (Quadro GP100, sm_60)",
+            0x15F7 => "Pascal GP100 (Tesla P100-PCIE-12GB, sm_60)",
+            0x15F8 => "Pascal GP100 (Tesla P100-PCIE-16GB, sm_60)",
+            0x15F9 => "Pascal GP100 (Tesla P100-SXM2-16GB, sm_60)",
+            0x15FA => "Pascal GP100 (Tesla P100 DGX Station, sm_60)",
+            0x15FC => "Pascal GP100 (Tesla P100-DGXS-16GB, sm_60)",
+            0x15C2 => "Pascal GP100 (CMP 100-100 Headless, sm_60)",
+            // Pascal sm_61 (GP102 / GP104 / GP106)
+            0x1B00 => "Pascal GP102 (TITAN X Pascal, sm_61)",
+            0x1B01 | 0x1B06 => "Pascal GP102 (GeForce GTX 1080 Ti, sm_61)",
+            0x1B02 => "Pascal GP102 (TITAN Xp, sm_61)",
+            0x1B07 => "Pascal GP102 (P102-100 Mining 10GB, sm_61)",
+            0x1B30 => "Pascal GP102 (Quadro P6000, sm_61)",
+            0x1B38 => "Pascal GP102 (Tesla P40 24GB, sm_61)",
+            0x1B39 => "Pascal GP102 (Tesla P10, sm_61)",
+            0x1B80 => "Pascal GP104 (GeForce GTX 1080, sm_61)",
+            0x1B81 => "Pascal GP104 (GeForce GTX 1070 8GB, sm_61)",
+            0x1B82 => "Pascal GP104 (GeForce GTX 1070 Ti 8GB, sm_61)",
+            0x1B83 | 0x1B84 => "Pascal GP104 (GeForce GTX 1060 GP104, sm_61)",
+            0x1B87 => "Pascal GP104 (P104-100 Mining 8GB, sm_61)",
+            0x1BC7 => "Pascal GP104 (P104-101 Mining, sm_61)",
+            0x1BB0 => "Pascal GP104 (Quadro P5000, sm_61)",
+            0x1BB1 => "Pascal GP104 (Quadro P4000, sm_61)",
+            0x1BB3 => "Pascal GP104 (Tesla P4 8GB, sm_61)",
+            0x1BB4 => "Pascal GP104 (Tesla P6 16GB, sm_61)",
+            0x1C02 | 0x1C03 | 0x1C04 | 0x1C06 => "Pascal GP106 (GeForce GTX 1060, sm_61)",
+            0x1C07 => "Pascal GP106 (P106-100 Mining 6GB, sm_61)",
+            0x1C09 => "Pascal GP106 (P106-090 Mining, sm_61)",
+            0x1C30 => "Pascal GP106 (Quadro P2000, sm_61)",
+            0x1C31 => "Pascal GP106 (Quadro P2200, sm_61)",
+            // Volta sm_70
             0x1DF6 => "Volta GV100 (Tesla V100S-PCIE-32GB)",
             0x1DF0 => "Volta GV100 (Tesla PG500-216)",
             0x1DB6 => "Volta GV100 (Tesla V100-PCIE-32GB)",
@@ -589,6 +1136,121 @@ impl CardSummary {
             0x1DB5 => "Volta GV100 (Tesla V100-SXM2-16GB)",
             0x1DB8 => "Volta GV100 (Tesla V100-SXM3-32GB)",
             0x1D81 => "Volta GV100 (TITAN V)",
+            // Turing sm_75 (TU102 / TU104 / TU106 / TU116 / TU117)
+            0x1E02 => "Turing TU102 (TITAN RTX 24GB, sm_75)",
+            0x1E03 => "Turing TU102 (GeForce RTX 2080 Ti 12GB, sm_75)",
+            0x1E04 | 0x1E07 => "Turing TU102 (GeForce RTX 2080 Ti, sm_75)",
+            0x1E09 => "Turing TU102 (CMP 50HX Mining 10GB, sm_75)",
+            0x1E30 | 0x1E78 => "Turing TU102GL (Quadro RTX 6000/8000, sm_75)",
+            0x1E35 | 0x1E37 => "Turing TU102GL (Tesla T10, sm_75)",
+            0x1E36 => "Turing TU102GL (Quadro RTX 6000 24GB, sm_75)",
+            0x1E38 => "Turing TU102GL (Tesla T40 24GB, sm_75)",
+            0x1E81 => "Turing TU104 (GeForce RTX 2080 SUPER, sm_75)",
+            0x1E82 | 0x1E87 => "Turing TU104 (GeForce RTX 2080, sm_75)",
+            0x1E84 | 0x1EC2 | 0x1EC7 => "Turing TU104 (GeForce RTX 2070 SUPER, sm_75)",
+            0x1E89 => "Turing TU104 (GeForce RTX 2060, sm_75)",
+            0x1EB0 => "Turing TU104GL (Quadro RTX 5000 16GB, sm_75)",
+            0x1EB1 => "Turing TU104GL (Quadro RTX 4000 8GB, sm_75)",
+            0x1EB4 => "Turing TU104GL (Tesla T4G, sm_75)",
+            0x1EB8 => "Turing TU104GL (Tesla T4 16GB, sm_75)",
+            0x1F02 | 0x1F07 => "Turing TU106 (GeForce RTX 2070, sm_75)",
+            0x1F03 => "Turing TU106 (GeForce RTX 2060 12GB, sm_75)",
+            0x1F06 | 0x1F42 | 0x1F47 => "Turing TU106 (GeForce RTX 2060 SUPER, sm_75)",
+            0x1F08 => "Turing TU106 (GeForce RTX 2060 6GB, sm_75)",
+            0x1F0B => "Turing TU106 (CMP 40HX Mining 8GB, sm_75)",
+            0x2182 => "Turing TU116 (GeForce GTX 1660 Ti, sm_75)",
+            0x2184 => "Turing TU116 (GeForce GTX 1660, sm_75)",
+            0x2187 => "Turing TU116 (GeForce GTX 1650 SUPER, sm_75)",
+            0x2188 => "Turing TU116 (GeForce GTX 1650, sm_75)",
+            0x2189 => "Turing TU116 (CMP 30HX Mining 6GB, sm_75)",
+            0x21C4 => "Turing TU116 (GeForce GTX 1660 SUPER, sm_75)",
+            0x1F82 => "Turing TU117 (GeForce GTX 1650, sm_75)",
+            0x1F83 => "Turing TU117 (GeForce GTX 1630, sm_75)",
+            0x1FB1 => "Turing TU117GL (T600, sm_75)",
+            0x1FB2 => "Turing TU117GL (Quadro T400, sm_75)",
+            0x1FF0 => "Turing TU117GL (T1000 8GB, sm_75)",
+            0x1FF2 => "Turing TU117GL (T400 4GB, sm_75)",
+            // Ampere sm_80 (GA100)
+            0x20B0 => "Ampere GA100 (A100-SXM4-40GB, sm_80)",
+            0x20B1 | 0x20F1 => "Ampere GA100 (A100-PCIe-40GB, sm_80)",
+            0x20B2 => "Ampere GA100 (A100-SXM4-80GB, sm_80)",
+            0x20B5 => "Ampere GA100 (A100-PCIe-80GB, sm_80)",
+            0x20B7 => "Ampere GA100 (A30 PCIe 24GB, sm_80)",
+            0x20BD | 0x20F6 => "Ampere GA100 (A800 40GB, sm_80)",
+            0x20F3 | 0x20F5 => "Ampere GA100 (A800 80GB, sm_80)",
+            0x2082 | 0x20C2 => "Ampere GA100 (CMP 170HX Headless, sm_80)",
+            // Ampere sm_86 (GA102/GA103/GA104/GA106/GA107)
+            0x2203 => "Ampere GA102 (GeForce RTX 3090 Ti 24GB, sm_86)",
+            0x2204 => "Ampere GA102 (GeForce RTX 3090 24GB, sm_86)",
+            0x2205 => "Ampere GA102 (GeForce RTX 3080 Ti 20GB, sm_86)",
+            0x2206 | 0x2216 => "Ampere GA102 (GeForce RTX 3080 10GB, sm_86)",
+            0x2208 => "Ampere GA102 (GeForce RTX 3080 Ti 12GB, sm_86)",
+            0x220A => "Ampere GA102 (GeForce RTX 3080 12GB, sm_86)",
+            0x2207 => "Ampere GA102 (GeForce RTX 3070 Ti, sm_86)",
+            0x220D => "Ampere GA102 (CMP 90HX Headless, sm_86)",
+            0x2230 => "Ampere GA102GL (RTX A6000 48GB, sm_86)",
+            0x2231 => "Ampere GA102GL (RTX A5000 24GB, sm_86)",
+            0x2232 => "Ampere GA102GL (RTX A4500 20GB, sm_86)",
+            0x2233 => "Ampere GA102GL (RTX A5500 24GB, sm_86)",
+            0x2235 => "Ampere GA102GL (A40 48GB, sm_86)",
+            0x2236 => "Ampere GA102GL (A10 24GB, sm_86)",
+            0x2237 => "Ampere GA102GL (A10G 24GB, sm_86)",
+            0x2482 | 0x248C => "Ampere GA104 (GeForce RTX 3070 Ti, sm_86)",
+            0x2484 | 0x2488 => "Ampere GA104 (GeForce RTX 3070, sm_86)",
+            0x2486 | 0x2489 | 0x24C9 => "Ampere GA104 (GeForce RTX 3060 Ti, sm_86)",
+            0x248A => "Ampere GA104 (CMP 70HX Headless, sm_86)",
+            0x24B0 => "Ampere GA104GL (RTX A4000 16GB, sm_86)",
+            0x2501 | 0x2503 | 0x2504 | 0x2509 | 0x2544 => "Ampere GA106 (GeForce RTX 3060 12GB, sm_86)",
+            0x2531 => "Ampere GA106 (RTX A2000 6GB, sm_86)",
+            0x2571 => "Ampere GA106 (RTX A2000 12GB, sm_86)",
+            0x25B6 => "Ampere GA107GL (A2 / A16, sm_86)",
+            // Ada Lovelace sm_89 (AD102 / AD103 / AD104 / AD106 / AD107)
+            0x2681 => "Ada AD102 (RTX TITAN Ada, sm_89)",
+            0x2682 => "Ada AD102 (GeForce RTX 4090 Ti, sm_89)",
+            0x2684 => "Ada AD102 (GeForce RTX 4090, sm_89)",
+            0x2685 => "Ada AD102 (GeForce RTX 4090 D, sm_89)",
+            0x2687 => "Ada AD102 (GeForce RTX 4080, sm_89)",
+            0x2689 => "Ada AD102 (GeForce RTX 4070 Ti SUPER, sm_89)",
+            0x26B1 => "Ada AD102GL (RTX 6000 Ada Generation, sm_89)",
+            0x26B2 => "Ada AD102GL (RTX 5000 Ada Generation, sm_89)",
+            0x26B3 => "Ada AD102GL (RTX 5880 Ada Generation, sm_89)",
+            0x26B5 => "Ada AD102GL (L40, sm_89)",
+            0x26B7 | 0x26BA => "Ada AD102GL (L20, sm_89)",
+            0x26B8 => "Ada AD102GL (L40G, sm_89)",
+            0x26B9 => "Ada AD102GL (L40S, sm_89)",
+            0x26BB => "Ada AD102GL (L30, sm_89)",
+            0x26F5 => "Ada AD102GL (L40 CNX, sm_89)",
+            0x2702 | 0x2703 => "Ada AD103 (GeForce RTX 4080 SUPER, sm_89)",
+            0x2704 => "Ada AD103 (GeForce RTX 4080, sm_89)",
+            0x2705 => "Ada AD103 (GeForce RTX 4070 Ti SUPER, sm_89)",
+            0x2709 => "Ada AD103 (GeForce RTX 4070, sm_89)",
+            0x2717 | 0x2757 => "Ada AD103M (GeForce RTX 4090 Laptop GPU, sm_89)",
+            0x2730 => "Ada AD103GLM (RTX 5000 Ada Laptop GPU, sm_89)",
+            0x2770 => "Ada AD103GLM (RTX 5000 Ada Embedded GPU, sm_89)",
+            0x2782 => "Ada AD104 (GeForce RTX 4070 Ti, sm_89)",
+            0x2783 => "Ada AD104 (GeForce RTX 4070 SUPER, sm_89)",
+            0x2786 => "Ada AD104 (GeForce RTX 4070, sm_89)",
+            0x2788 => "Ada AD104 (GeForce RTX 4060 Ti, sm_89)",
+            0x27A0 | 0x27E0 => "Ada AD104M (GeForce RTX 4080 Laptop GPU, sm_89)",
+            0x27B0 => "Ada AD104GL (RTX 4000 SFF Ada Generation, sm_89)",
+            0x27B1 => "Ada AD104GL (RTX 4500 Ada Generation, sm_89)",
+            0x27B2 => "Ada AD104GL (RTX 4000 Ada Generation, sm_89)",
+            0x27B6 => "Ada AD104GL (L2, sm_89)",
+            0x27B7 => "Ada AD104GL (L16, sm_89)",
+            0x27B8 => "Ada AD104GL (L4, sm_89)",
+            0x27BA => "Ada AD104GLM (RTX 4000 Ada Laptop GPU, sm_89)",
+            0x27BB => "Ada AD104GLM (RTX 3500 Ada Laptop GPU, sm_89)",
+            0x2803 => "Ada AD106 (GeForce RTX 4060 Ti, sm_89)",
+            0x2805 => "Ada AD106 (GeForce RTX 4060 Ti 16GB, sm_89)",
+            0x2808 => "Ada AD106 (GeForce RTX 4060, sm_89)",
+            0x2820 | 0x2860 => "Ada AD106M (GeForce RTX 4070 Laptop GPU, sm_89)",
+            0x2838 => "Ada AD106GLM (RTX 3000 Ada Laptop GPU, sm_89)",
+            0x2882 => "Ada AD107 (GeForce RTX 4060, sm_89)",
+            0x28A0 | 0x28E0 => "Ada AD107M (GeForce RTX 4060 Laptop GPU, sm_89)",
+            0x28A1 | 0x28E1 => "Ada AD107M (GeForce RTX 4050 Laptop GPU, sm_89)",
+            0x28B0 => "Ada AD107GL (RTX 2000 Ada Generation, sm_89)",
+            0x28B8 => "Ada AD107GLM (RTX 2000 Ada Laptop GPU, sm_89)",
+            // Blackwell sm_120a
             0x2B85 => "Blackwell GB202 (GeForce RTX 5090)",
             0x2B87 => "Blackwell GB202 (GeForce RTX 5090 D)",
             0x2BB1 => "Blackwell GB202 (RTX PRO 6000 Workstation)",
@@ -601,7 +1263,15 @@ impl CardSummary {
             0x2D05 => "Blackwell GB206 (GeForce RTX 5060)",
             0x2900..=0x29FF => "Blackwell Datacenter GB100/B200 (sm_100a, unsupported by sm_120a)",
             0x1CB3 => "Pascal GP107 (Quadro P400)",
+            _ if self.is_maxwell_sm50() => "Maxwell GM10x (sm_50)",
+            _ if self.is_maxwell_sm52() => "Maxwell GM20x (sm_52)",
+            _ if self.is_pascal_sm60() => "Pascal GP100 (sm_60)",
+            _ if self.is_pascal_sm61() => "Pascal GP10x (sm_61)",
             _ if self.is_volta() => "Volta GV100",
+            _ if self.is_turing() => "Turing TU10x/TU11x (sm_75)",
+            _ if self.is_ampere_sm80() => "Ampere GA100 (sm_80)",
+            _ if self.is_ampere_sm86() => "Ampere GA10x (sm_86)",
+            _ if self.is_ada() => "Ada Lovelace AD10x (sm_89)",
             _ if self.is_blackwell() => "Blackwell GB20x",
             _ => "Unsupported NVIDIA GPU",
         }
@@ -659,6 +1329,8 @@ struct ChannelState {
     ring_va: u64,
     ring_cpu: *mut u64,
     userd_cpu: *mut u8,
+    /// Non-zero on Pascal (`0xC06F`), where RM allocates BAR1 USERD per channel and we `mmap` `h_chan`.
+    userd_map_len: usize,
     pb_va: u64,
     pb_cpu: *mut u32,
     pb_cursor_dwords: usize,
@@ -672,6 +1344,7 @@ pub struct VoltaDevice {
     fd_uvm: i32,
     pub card: CardSummary,
     arch: GpuArchKind,
+    family: GpuArchFamily,
     driver_major: u32,
     r615_abi: bool,
     sm_version: u32,
@@ -714,6 +1387,8 @@ pub struct VoltaDevice {
     replay_hits: u64,
     replay_misses: u64,
     replay_dep_links_exec: u64,
+    /// Cached upper 32 bits programmed into `NVC0C0_SET_PROGRAM_REGION_A/B` on Pascal (`0xC0C0`/`0xC1C0`).
+    pascal_prog_region_hi: Option<u32>,
 }
 
 // SAFETY: Each `VoltaDevice` exclusively owns its hardware channels, MMIO doorbell mapping,
@@ -754,28 +1429,97 @@ pub fn push_mthd(pb: &mut Vec<u32>, subc: u32, mthd: u32, vals: &[u32]) {
     pb.extend_from_slice(vals);
 }
 
-/// Encode Volta host-channel semaphore release (`0xC36F`, subchannel 0) with WFI + optional 64-bit timestamp.
-fn push_host_sem_release(pb: &mut Vec<u32>, addr: u64, val: u32, timestamp: bool) {
-    assert!(addr < (1u64 << 40), "Volta host semaphore addr must be < 40 bits");
-    // NVC36F_SEM_ADDR_LO (0x5c), HI (0x60), PAYLOAD_LO (0x64), PAYLOAD_HI (0x68), EXECUTE (0x6c)
-    let mut exec = 1u32 // OPERATION_RELEASE
-        | (1u32 << 20); // RELEASE_WFI_EN
-    if timestamp {
-        exec |= 1u32 << 25; // RELEASE_TIMESTAMP_EN (writes 16 bytes: val, 0, ts_lo, ts_hi)
-    }
-    push_mthd(
-        pb,
-        0,
-        NVC36F_SEM_ADDR_LO,
-        &[
-            (addr & 0xFFFF_FFFF) as u32,
-            ((addr >> 32) & 0xFF) as u32,
-            val,
+/// Encode host-channel semaphore release (`0xC06F` on Pascal, `0xC36F`+ on Volta/Blackwell).
+fn push_host_sem_release_arch(
+    is_pascal: bool,
+    pb: &mut Vec<u32>,
+    addr: u64,
+    val: u32,
+    timestamp: bool,
+    non_stall_intr: bool,
+) {
+    assert!(addr < (1u64 << 40), "host semaphore addr must be < 40 bits");
+    if is_pascal {
+        // NVC06F_SEMAPHOREA (0x10 = HI), B (0x14 = LO), C (0x18 = PAYLOAD), D (0x1C = OPERATION)
+        // RELEASE = 0x2, RELEASE_WFI_EN = 0 (bit 20 cleared!), SIZE_16BYTE = 0 / SIZE_4BYTE = 1 (bit 24)
+        let mut op = 0x2u32;
+        if !timestamp {
+            op |= 1u32 << 24;
+        }
+        push_mthd(
+            pb,
             0,
-            exec,
-        ],
-    );
-    push_mthd(pb, 0, NVC36F_NON_STALL_INTERRUPT, &[0]);
+            NVC06F_SEMAPHOREA,
+            &[
+                ((addr >> 32) & 0xFF) as u32,
+                (addr & 0xFFFF_FFFC) as u32,
+                val,
+                op,
+            ],
+        );
+    } else {
+        // NVC36F_SEM_ADDR_LO (0x5c), HI (0x60), PAYLOAD_LO (0x64), PAYLOAD_HI (0x68), EXECUTE (0x6c)
+        let mut exec = 1u32 // OPERATION_RELEASE
+            | (1u32 << 20); // RELEASE_WFI_EN
+        if timestamp {
+            exec |= 1u32 << 25; // RELEASE_TIMESTAMP_EN (writes 16 bytes: val, 0, ts_lo, ts_hi)
+        }
+        push_mthd(
+            pb,
+            0,
+            NVC36F_SEM_ADDR_LO,
+            &[
+                (addr & 0xFFFF_FFFF) as u32,
+                ((addr >> 32) & 0xFF) as u32,
+                val,
+                0,
+                exec,
+            ],
+        );
+    }
+    if non_stall_intr {
+        push_mthd(pb, 0, NVC36F_NON_STALL_INTERRUPT, &[0]);
+    }
+}
+
+/// Encode host-channel semaphore acquire (`>= val`, TSG switch enabled) on Pascal (`0xC06F`) or Volta (`0xC36F`).
+fn push_host_sem_acquire_geq_arch(is_pascal: bool, pb: &mut Vec<u32>, addr: u64, val: u32) {
+    assert!(addr < (1u64 << 40), "host semaphore addr must be < 40 bits");
+    if is_pascal {
+        // NVC06F_SEMAPHORED: OPERATION_ACQ_GEQ (0x4) | ACQUIRE_SWITCH_ENABLED (1<<12)
+        push_mthd(
+            pb,
+            0,
+            NVC06F_SEMAPHOREA,
+            &[
+                ((addr >> 32) & 0xFF) as u32,
+                (addr & 0xFFFF_FFFC) as u32,
+                val,
+                0x4u32 | (1u32 << 12),
+            ],
+        );
+    } else {
+        static VOLTA_ACQ_FLAGS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+        let acq_flags = *VOLTA_ACQ_FLAGS.get_or_init(|| {
+            if std::env::var_os("VOLTA_AR_SWITCH_TSG").is_some() {
+                3u32 | (1u32 << 12) // OPERATION_ACQ_CIRC_GEQ | ACQUIRE_SWITCH_TSG_EN
+            } else {
+                3u32 // OPERATION_ACQ_CIRC_GEQ (tight PBDMA poll, zero TSG switch stall)
+            }
+        });
+        push_mthd(
+            pb,
+            0,
+            NVC36F_SEM_ADDR_LO,
+            &[
+                (addr & 0xFFFF_FFFF) as u32,
+                ((addr >> 32) & 0xFF) as u32,
+                val,
+                0,
+                acq_flags,
+            ],
+        );
+    }
 }
 
 pub fn enumerate_cards() -> Result<Vec<CardSummary>, String> {
@@ -808,24 +1552,124 @@ impl VoltaDevice {
         Self::open_with_filter(requested_gpu, DeviceOpenFilter::VoltaOnly)
     }
 
+    /// Open a Maxwell (`sm_50` GM107/GM108 or `sm_52` GM200/GM204/GM206) GPU directly via RM/UVM (`QMDV01_07`).
+    pub fn open_maxwell(requested_gpu: Option<usize>) -> Result<Self, String> {
+        Self::open_with_filter(requested_gpu, DeviceOpenFilter::MaxwellOnly)
+    }
+
+    /// Open a Maxwell (`sm_50`/`sm_52`) or Pascal (`sm_60`/`sm_61`) GPU directly via RM/UVM.
+    pub fn open_maxwell_or_pascal(requested_gpu: Option<usize>) -> Result<Self, String> {
+        Self::open_with_filter(requested_gpu, DeviceOpenFilter::MaxwellOrPascal)
+    }
+
+    /// Open a Pascal (`sm_60` GP100 or `sm_61` GP102/GP104/GP106) GPU directly via RM/UVM (`QMDV02_01`).
+    pub fn open_pascal(requested_gpu: Option<usize>) -> Result<Self, String> {
+        Self::open_with_filter(requested_gpu, DeviceOpenFilter::PascalOnly)
+    }
+
+    /// Open a Turing (`sm_75`: Tesla T4, RTX 20x0/2080 Ti 22GB mod, Quadro RTX, CMP 30HX/40HX/50HX) GPU via RM/UVM (`QMDV02_03`).
+    pub fn open_turing(requested_gpu: Option<usize>) -> Result<Self, String> {
+        Self::open_with_filter(requested_gpu, DeviceOpenFilter::TuringOnly)
+    }
+
+    /// Open an Ampere (`sm_80` GA100 or `sm_86` GA102..GA107) GPU directly via open RM/UVM (`QMDV03_00`).
+    pub fn open_ampere(requested_gpu: Option<usize>) -> Result<Self, String> {
+        Self::open_with_filter(requested_gpu, DeviceOpenFilter::AmpereOnly)
+    }
+
+    /// Open an Ada Lovelace (`sm_89` AD102/AD103/AD104/AD106/AD107) GPU directly via RM/UVM (`QMDV03_00`).
+    pub fn open_ada(requested_gpu: Option<usize>) -> Result<Self, String> {
+        Self::open_with_filter(requested_gpu, DeviceOpenFilter::AdaOnly)
+    }
+
     /// Open a consumer / workstation Blackwell (`sm_120a`) GPU directly via open RM/UVM (`QMDV05_00`).
     pub fn open_blackwell(requested_gpu: Option<usize>) -> Result<Self, String> {
         Self::open_with_filter(requested_gpu, DeviceOpenFilter::BlackwellOnly)
     }
 
-    /// Open any supported bare-metal GPU (Volta `sm_70` or Blackwell `sm_120a`).
+    /// Open any legacy-compatible bare-metal GPU (Pascal `sm_60`/`sm_61`, Volta `sm_70`, or Blackwell `sm_120a`).
     pub fn open_any(requested_gpu: Option<usize>) -> Result<Self, String> {
         Self::open_with_filter(requested_gpu, DeviceOpenFilter::AnySupported)
     }
 
+    /// Open any supported bare-metal GPU including Maxwell (`sm_50`/`sm_52`, `sm_60`/`sm_61`, `sm_70`, `sm_120a`).
+    pub fn open_any_with_maxwell(requested_gpu: Option<usize>) -> Result<Self, String> {
+        Self::open_with_filter(requested_gpu, DeviceOpenFilter::AnyWithMaxwell)
+    }
+
+    /// Authoritative architecture family including Maxwell (`sm_50`, `sm_52`).
+    #[inline]
+    pub fn family(&self) -> GpuArchFamily {
+        self.family
+    }
+
+    /// Legacy 4-architecture projection; use [`Self::family`] when Maxwell `sm_50`/`sm_52` may be open.
     #[inline]
     pub fn arch(&self) -> GpuArchKind {
         self.arch
     }
 
     #[inline]
+    pub fn is_maxwell(&self) -> bool {
+        self.family.is_maxwell()
+    }
+
+    #[inline]
+    pub fn is_maxwell_sm50(&self) -> bool {
+        self.family == GpuArchFamily::MaxwellSm50
+    }
+
+    #[inline]
+    pub fn is_maxwell_sm52(&self) -> bool {
+        self.family == GpuArchFamily::MaxwellSm52
+    }
+
+    #[inline]
+    pub fn is_maxwell_or_pascal(&self) -> bool {
+        self.family.is_maxwell_or_pascal()
+    }
+
+    #[inline]
+    pub fn is_pascal(&self) -> bool {
+        self.family.is_pascal()
+    }
+
+    #[inline]
+    pub fn is_pascal_sm60(&self) -> bool {
+        self.family == GpuArchFamily::PascalSm60
+    }
+
+    #[inline]
+    pub fn is_pascal_sm61(&self) -> bool {
+        self.family == GpuArchFamily::PascalSm61
+    }
+
+    #[inline]
+    pub fn is_turing(&self) -> bool {
+        self.family == GpuArchFamily::TuringSm75
+    }
+
+    pub fn is_ampere(&self) -> bool {
+        self.family.is_ampere()
+    }
+
+    #[inline]
+    pub fn is_ampere_sm80(&self) -> bool {
+        self.family == GpuArchFamily::AmpereSm80
+    }
+
+    #[inline]
+    pub fn is_ampere_sm86(&self) -> bool {
+        self.family == GpuArchFamily::AmpereSm86
+    }
+
+    pub fn is_ada(&self) -> bool {
+        self.family == GpuArchFamily::AdaSm89
+    }
+
+    #[inline]
     pub fn is_blackwell(&self) -> bool {
-        self.arch == GpuArchKind::BlackwellSm120
+        self.family == GpuArchFamily::BlackwellSm120
     }
 
     #[inline]
@@ -866,11 +1710,41 @@ impl VoltaDevice {
                 .cloned()
                 .ok_or_else(|| format!("GPU {i} not found"))?,
             None => match filter {
+                DeviceOpenFilter::MaxwellOnly => cards
+                    .iter()
+                    .find(|c| c.is_maxwell())
+                    .cloned()
+                    .ok_or_else(|| "no Maxwell sm_50/sm_52 GPU found (specify --gpu explicitly)".to_string())?,
+                DeviceOpenFilter::MaxwellOrPascal => cards
+                    .iter()
+                    .find(|c| c.is_maxwell_or_pascal())
+                    .cloned()
+                    .ok_or_else(|| "no Maxwell sm_50/sm_52 or Pascal sm_60/sm_61 GPU found (specify --gpu explicitly)".to_string())?,
+                DeviceOpenFilter::PascalOnly => cards
+                    .iter()
+                    .find(|c| c.is_pascal())
+                    .cloned()
+                    .ok_or_else(|| "no Pascal sm_60/sm_61 GPU found (specify --gpu explicitly)".to_string())?,
                 DeviceOpenFilter::VoltaOnly => cards
                     .iter()
                     .find(|c| c.is_volta())
                     .cloned()
                     .ok_or_else(|| "no Volta GV100 GPU found (specify --gpu explicitly)".to_string())?,
+                DeviceOpenFilter::TuringOnly => cards
+                    .iter()
+                    .find(|c| c.is_turing())
+                    .cloned()
+                    .ok_or_else(|| "no Turing sm_75 GPU found (specify --gpu explicitly)".to_string())?,
+                DeviceOpenFilter::AmpereOnly => cards
+                    .iter()
+                    .find(|c| c.is_ampere())
+                    .cloned()
+                    .ok_or_else(|| "no Ampere sm_80/sm_86 GPU found (specify --gpu explicitly)".to_string())?,
+                DeviceOpenFilter::AdaOnly => cards
+                    .iter()
+                    .find(|c| c.is_ada())
+                    .cloned()
+                    .ok_or_else(|| "no Ada Lovelace sm_89 GPU found (specify --gpu explicitly)".to_string())?,
                 DeviceOpenFilter::BlackwellOnly => cards
                     .iter()
                     .find(|c| c.is_blackwell())
@@ -878,12 +1752,50 @@ impl VoltaDevice {
                     .ok_or_else(|| "no Blackwell GPU found (specify --gpu explicitly)".to_string())?,
                 DeviceOpenFilter::AnySupported => cards
                     .iter()
-                    .find(|c| c.is_volta() || c.is_blackwell())
+                    .find(|c| c.is_volta() || c.is_blackwell() || c.is_pascal())
                     .cloned()
-                    .ok_or_else(|| "no Volta GV100 or Blackwell GPU found".to_string())?,
+                    .ok_or_else(|| "no Pascal, Volta GV100, or Blackwell GPU found".to_string())?,
+                DeviceOpenFilter::AnyWithMaxwell => cards
+                    .iter()
+                    .find(|c| c.is_volta() || c.is_turing() || c.is_ampere() || c.is_ada() || c.is_blackwell() || c.is_pascal() || c.is_maxwell())
+                    .cloned()
+                    .ok_or_else(|| "no Maxwell, Pascal, Volta GV100, Turing sm_75, Ampere, Ada, or Blackwell GPU found".to_string())?,
             },
         };
-        let arch = match filter {
+        let family = match filter {
+            DeviceOpenFilter::MaxwellOnly => match card.arch_family() {
+                Some(f) if f.is_maxwell() => f,
+                _ => {
+                    return Err(format!(
+                        "GPU {} (0x{:04x}, {}) is not Maxwell sm_50/sm_52; refusing to run QMDV01_07 on it",
+                        card.minor,
+                        card.device_id,
+                        card.arch_label()
+                    ));
+                }
+            },
+            DeviceOpenFilter::MaxwellOrPascal => match card.arch_family() {
+                Some(f) if f.is_maxwell_or_pascal() => f,
+                _ => {
+                    return Err(format!(
+                        "GPU {} (0x{:04x}, {}) is not Maxwell sm_50/sm_52 or Pascal sm_60/sm_61",
+                        card.minor,
+                        card.device_id,
+                        card.arch_label()
+                    ));
+                }
+            },
+            DeviceOpenFilter::PascalOnly => match card.arch_family() {
+                Some(f) if f.is_pascal() => f,
+                _ => {
+                    return Err(format!(
+                        "GPU {} (0x{:04x}, {}) is not Pascal sm_60/sm_61; refusing to run QMDV02_01 on it",
+                        card.minor,
+                        card.device_id,
+                        card.arch_label()
+                    ));
+                }
+            },
             DeviceOpenFilter::VoltaOnly => {
                 if !card.is_volta() {
                     return Err(format!(
@@ -891,7 +1803,40 @@ impl VoltaDevice {
                         card.minor, card.device_id
                     ));
                 }
-                GpuArchKind::VoltaSm70
+                GpuArchFamily::VoltaSm70
+            }
+            DeviceOpenFilter::TuringOnly => {
+                if !card.is_turing() {
+                    return Err(format!(
+                        "GPU {} (0x{:04x}, {}) is not Turing sm_75; refusing to run QMDV02_03 on it",
+                        card.minor,
+                        card.device_id,
+                        card.arch_label()
+                    ));
+                }
+                GpuArchFamily::TuringSm75
+            }
+            DeviceOpenFilter::AmpereOnly => match card.arch_family() {
+                Some(f) if f.is_ampere() => f,
+                _ => {
+                    return Err(format!(
+                        "GPU {} (0x{:04x}, {}) is not Ampere sm_80/sm_86; refusing to run QMDV03_00 on it",
+                        card.minor,
+                        card.device_id,
+                        card.arch_label()
+                    ));
+                }
+            },
+            DeviceOpenFilter::AdaOnly => {
+                if !card.is_ada() {
+                    return Err(format!(
+                        "GPU {} (0x{:04x}, {}) is not Ada Lovelace sm_89; refusing to run QMDV03_00 on it",
+                        card.minor,
+                        card.device_id,
+                        card.arch_label()
+                    ));
+                }
+                GpuArchFamily::AdaSm89
             }
             DeviceOpenFilter::BlackwellOnly => {
                 if !card.is_blackwell() {
@@ -900,17 +1845,29 @@ impl VoltaDevice {
                         card.minor, card.device_id
                     ));
                 }
-                GpuArchKind::BlackwellSm120
+                GpuArchFamily::BlackwellSm120
             }
-            DeviceOpenFilter::AnySupported => card.arch_kind().ok_or_else(|| {
+            DeviceOpenFilter::AnySupported => card
+                .arch_kind()
+                .and_then(|_| card.arch_family())
+                .ok_or_else(|| {
+                    format!(
+                        "GPU {} (0x{:04x}, {}) is not a supported Pascal, Volta, or Blackwell GPU",
+                        card.minor,
+                        card.device_id,
+                        card.arch_label()
+                    )
+                })?,
+            DeviceOpenFilter::AnyWithMaxwell => card.arch_family().ok_or_else(|| {
                 format!(
-                    "GPU {} (0x{:04x}, {}) is neither Volta GV100 nor Blackwell",
+                    "GPU {} (0x{:04x}, {}) is not a supported Maxwell, Pascal, Volta, or Blackwell GPU",
                     card.minor,
                     card.device_id,
                     card.arch_label()
                 )
             })?,
         };
+        let arch = family.to_legacy_kind().unwrap_or(GpuArchKind::PascalSm60);
 
         let driver_major = detect_nv_driver_major().unwrap_or(580);
         let r615_abi = driver_major >= 600;
@@ -965,14 +1922,80 @@ impl VoltaDevice {
                     )
                 })
         };
-        let (usermode_class, gpfifo_class, compute_class, dma_class) = match arch {
-            GpuArchKind::VoltaSm70 => (
+        let (usermode_class, gpfifo_class, compute_class, dma_class) = match family {
+            GpuArchFamily::MaxwellSm50 => (
+                0,
+                pick_class(&[MAXWELL_CHANNEL_GPFIFO_A], "MAXWELL_CHANNEL_GPFIFO_A")?,
+                pick_class(&[MAXWELL_COMPUTE_A], "MAXWELL_COMPUTE_A")?,
+                pick_class(&[MAXWELL_DMA_COPY_A], "MAXWELL_DMA_COPY_A")?,
+            ),
+            GpuArchFamily::MaxwellSm52 => (
+                0,
+                pick_class(&[MAXWELL_CHANNEL_GPFIFO_A], "MAXWELL_CHANNEL_GPFIFO_A")?,
+                pick_class(&[MAXWELL_COMPUTE_B, MAXWELL_COMPUTE_A], "MAXWELL_COMPUTE_B")?,
+                pick_class(&[MAXWELL_DMA_COPY_A], "MAXWELL_DMA_COPY_A")?,
+            ),
+            GpuArchFamily::PascalSm60 => (
+                0,
+                pick_class(&[PASCAL_CHANNEL_GPFIFO_A], "PASCAL_CHANNEL_GPFIFO")?,
+                pick_class(&[PASCAL_COMPUTE_A], "PASCAL_COMPUTE_A")?,
+                pick_class(&[PASCAL_DMA_COPY_A, PASCAL_DMA_COPY_B], "PASCAL_DMA_COPY")?,
+            ),
+            GpuArchFamily::PascalSm61 => (
+                0,
+                pick_class(&[PASCAL_CHANNEL_GPFIFO_A], "PASCAL_CHANNEL_GPFIFO")?,
+                pick_class(&[PASCAL_COMPUTE_B, PASCAL_COMPUTE_A], "PASCAL_COMPUTE_B")?,
+                pick_class(&[PASCAL_DMA_COPY_B, PASCAL_DMA_COPY_A], "PASCAL_DMA_COPY")?,
+            ),
+            GpuArchFamily::VoltaSm70 => (
                 pick_class(&[VOLTA_USERMODE_A], "VOLTA_USERMODE")?,
                 pick_class(&[VOLTA_CHANNEL_GPFIFO_A], "VOLTA_CHANNEL_GPFIFO")?,
                 pick_class(&[VOLTA_COMPUTE_A], "VOLTA_COMPUTE")?,
                 pick_class(&[VOLTA_DMA_COPY_A], "VOLTA_DMA_COPY")?,
             ),
-            GpuArchKind::BlackwellSm120 => (
+            GpuArchFamily::TuringSm75 => (
+                pick_class(&[TURING_USERMODE_A], "TURING_USERMODE_A")?,
+                pick_class(&[TURING_CHANNEL_GPFIFO_A], "TURING_CHANNEL_GPFIFO_A")?,
+                pick_class(&[TURING_COMPUTE_A], "TURING_COMPUTE_A")?,
+                pick_class(&[TURING_DMA_COPY_A], "TURING_DMA_COPY_A")?,
+            ),
+            GpuArchFamily::AmpereSm80 => (
+                pick_class(
+                    &[AMPERE_USERMODE_A, TURING_USERMODE_A, HOPPER_USERMODE_A],
+                    "AMPERE_USERMODE",
+                )?,
+                pick_class(&[AMPERE_CHANNEL_GPFIFO_A], "AMPERE_CHANNEL_GPFIFO_A")?,
+                pick_class(&[AMPERE_COMPUTE_A], "AMPERE_COMPUTE_A")?,
+                pick_class(&[AMPERE_DMA_COPY_A, AMPERE_DMA_COPY_B], "AMPERE_DMA_COPY")?,
+            ),
+            GpuArchFamily::AmpereSm86 => (
+                pick_class(
+                    &[AMPERE_USERMODE_A, TURING_USERMODE_A, HOPPER_USERMODE_A],
+                    "AMPERE_USERMODE",
+                )?,
+                pick_class(&[AMPERE_CHANNEL_GPFIFO_A], "AMPERE_CHANNEL_GPFIFO_A")?,
+                pick_class(&[AMPERE_COMPUTE_B, AMPERE_COMPUTE_A], "AMPERE_COMPUTE_B")?,
+                pick_class(&[AMPERE_DMA_COPY_B, AMPERE_DMA_COPY_A], "AMPERE_DMA_COPY")?,
+            ),
+            GpuArchFamily::AdaSm89 => (
+                pick_class(
+                    &[HOPPER_USERMODE_A, TURING_USERMODE_A, BLACKWELL_USERMODE_A],
+                    "ADA_USERMODE",
+                )?,
+                pick_class(
+                    &[HOPPER_CHANNEL_GPFIFO_A, AMPERE_CHANNEL_GPFIFO_A],
+                    "ADA_CHANNEL_GPFIFO",
+                )?,
+                pick_class(
+                    &[ADA_COMPUTE_A, AMPERE_COMPUTE_B, AMPERE_COMPUTE_A],
+                    "ADA_COMPUTE",
+                )?,
+                pick_class(
+                    &[HOPPER_DMA_COPY_A, AMPERE_DMA_COPY_B, AMPERE_DMA_COPY_A],
+                    "ADA_DMA_COPY",
+                )?,
+            ),
+            GpuArchFamily::BlackwellSm120 => (
                 pick_class(
                     &[HOPPER_USERMODE_A, BLACKWELL_USERMODE_A, TURING_USERMODE_A],
                     "BLACKWELL_USERMODE",
@@ -987,10 +2010,36 @@ impl VoltaDevice {
         };
 
         // 6b. Query SM version & SM count via NV2080_CTRL_CMD_GR_GET_INFO (non-fatal fallback)
-        let (sm_version, sm_count) = Self::query_gr_sm_info(fd_ctl, root, h_subdevice, arch);
-        let sass_version = match arch {
-            GpuArchKind::VoltaSm70 => 0x70,
-            GpuArchKind::BlackwellSm120 => {
+        let (sm_version, sm_count) = Self::query_gr_sm_info(fd_ctl, root, h_subdevice, family);
+        let sass_version = match family {
+            GpuArchFamily::MaxwellSm50 => MAXWELL_SM50_SASS_VERSION,
+            GpuArchFamily::MaxwellSm52 => MAXWELL_SM52_SASS_VERSION,
+            GpuArchFamily::PascalSm60 => PASCAL_SM60_SASS_VERSION,
+            GpuArchFamily::PascalSm61 => PASCAL_SM61_SASS_VERSION,
+            GpuArchFamily::VoltaSm70 => 0x70,
+            GpuArchFamily::TuringSm75 => TURING_SM75_SASS_VERSION,
+            GpuArchFamily::AmpereSm80 => {
+                if (0x800..0x900).contains(&sm_version) {
+                    sm_version_to_qmd_sass_version(sm_version)
+                } else {
+                    AMPERE_SM80_SASS_VERSION
+                }
+            }
+            GpuArchFamily::AmpereSm86 => {
+                if (0x800..0x900).contains(&sm_version) {
+                    sm_version_to_qmd_sass_version(sm_version)
+                } else {
+                    AMPERE_SM86_SASS_VERSION
+                }
+            }
+            GpuArchFamily::AdaSm89 => {
+                if (0x800..0x900).contains(&sm_version) {
+                    sm_version_to_qmd_sass_version(sm_version)
+                } else {
+                    ADA_SM89_SASS_VERSION
+                }
+            }
+            GpuArchFamily::BlackwellSm120 => {
                 if sm_version >= 0xA00 {
                     sm_version_to_qmd_sass_version(sm_version)
                 } else {
@@ -999,9 +2048,15 @@ impl VoltaDevice {
             }
         };
 
-        // 7. Allocate USERMODE class and CPU-mmap 64 KiB MMIO doorbell page
-        let h_usermode = Self::rm_alloc_raw(fd_ctl, root, h_subdevice, usermode_class, 0, 0)?;
-        let usermode_mmio = Self::map_to_cpu_raw(fd_ctl, root, h_device, card.minor, h_usermode, 0x10000, 0, false)?;
+        // 7. Allocate USERMODE class and CPU-mmap 64 KiB MMIO doorbell page (Volta+ only;
+        //    Maxwell 0xB06F / Pascal 0xC06F ring their hardware doorbell directly via per-channel BAR1 USERD GPPut!)
+        let (h_usermode, usermode_mmio) = if family.is_maxwell_or_pascal() {
+            (0, ptr::null_mut())
+        } else {
+            let hu = Self::rm_alloc_raw(fd_ctl, root, h_subdevice, usermode_class, 0, 0)?;
+            let mmio = Self::map_to_cpu_raw(fd_ctl, root, h_device, card.minor, hu, 0x10000, 0, false)?;
+            (hu, mmio)
+        };
 
         // 7b. Request CUDA P0 max clock boost (identical to libcuda.so / Tinygrad)
         let mut boost = Nv2080CtrlPerfBoostParams {
@@ -1069,9 +2124,16 @@ impl VoltaDevice {
             Self::rm_alloc_typed(fd_ctl, root, h_device, KEPLER_CHANNEL_GROUP_A, &mut cg_p)?
         };
 
+        // Maxwell/Pascal (pre-Volta) have no async VEID subcontexts; RM requires SUBCONTEXT_SYNC (0)
+        // so PGRAPH properly binds PASCAL_COMPUTE_B (0xC1C0) on subchannel 1 without Xid 13!
+        let cs_flags = if family.is_maxwell_or_pascal() {
+            0
+        } else {
+            NV_CTXSHARE_ALLOCATION_FLAGS_SUBCONTEXT_ASYNC
+        };
         let mut cs_p = NvCtxshareAllocationParameters {
             hVASpace: h_vaspace,
-            flags: NV_CTXSHARE_ALLOCATION_FLAGS_SUBCONTEXT_ASYNC,
+            flags: cs_flags,
             subctxId: 0,
         };
         let h_ctxshare = Self::rm_alloc_typed(fd_ctl, root, h_chan_grp, FERMI_CONTEXT_SHARE_A, &mut cs_p)?;
@@ -1085,6 +2147,7 @@ impl VoltaDevice {
             ring_va: 0,
             ring_cpu: ptr::null_mut(),
             userd_cpu: ptr::null_mut(),
+            userd_map_len: 0,
             pb_va: 0,
             pb_cpu: ptr::null_mut(),
             pb_cursor_dwords: 0,
@@ -1099,6 +2162,7 @@ impl VoltaDevice {
             fd_uvm,
             card,
             arch,
+            family,
             driver_major,
             r615_abi,
             sm_version,
@@ -1138,6 +2202,7 @@ impl VoltaDevice {
             replay_hits: 0,
             replay_misses: 0,
             replay_dep_links_exec: 0,
+            pascal_prog_region_hi: None,
         };
         drop(_reg_guard);
 
@@ -1207,17 +2272,42 @@ impl VoltaDevice {
         // 13. Initialize subchannel 1 (compute class) and subchannel 4 (DMA copy class)
         this.init_engines()?;
 
+        // On non-ReBAR GPUs (e.g. GTX 1070 on Haswell), NvIoctlCardInfo::fb_size reports the
+        // 256 MiB BAR1 aperture instead of actual GDDR5/HBM VRAM. Refresh fb_mib via RM FB_GET_INFO.
+        if let Ok((total_bytes, _free_bytes)) = this.query_vram_bytes() {
+            let real_mib = total_bytes / (1024 * 1024);
+            if real_mib > this.card.fb_mib {
+                this.card.fb_mib = real_mib;
+            }
+        }
+
         Ok(this)
     }
 
-    fn query_gr_sm_info(fd_ctl: i32, root: u32, h_subdevice: u32, arch: GpuArchKind) -> (u32, u32) {
-        let fallback_sm_ver = match arch {
-            GpuArchKind::VoltaSm70 => 0x700,
-            GpuArchKind::BlackwellSm120 => 0xA04,
+    fn query_gr_sm_info(fd_ctl: i32, root: u32, h_subdevice: u32, family: GpuArchFamily) -> (u32, u32) {
+        let fallback_sm_ver = match family {
+            GpuArchFamily::MaxwellSm50 => 0x500,
+            GpuArchFamily::MaxwellSm52 => 0x502,
+            GpuArchFamily::PascalSm60 => 0x600,
+            GpuArchFamily::PascalSm61 => 0x601,
+            GpuArchFamily::VoltaSm70 => 0x700,
+            GpuArchFamily::TuringSm75 => 0x705,
+            GpuArchFamily::AmpereSm80 => 0x800,
+            GpuArchFamily::AmpereSm86 => 0x806,
+            GpuArchFamily::AdaSm89 => 0x809,
+            GpuArchFamily::BlackwellSm120 => 0xA04,
         };
-        let fallback_sms = match arch {
-            GpuArchKind::VoltaSm70 => 80,
-            GpuArchKind::BlackwellSm120 => 84,
+        let fallback_sms = match family {
+            GpuArchFamily::MaxwellSm50 => 5,  // GTX 750 Ti (GM107)
+            GpuArchFamily::MaxwellSm52 => 24, // Tesla M40 / GTX TITAN X (GM200)
+            GpuArchFamily::PascalSm60 => 56,
+            GpuArchFamily::PascalSm61 => 15,
+            GpuArchFamily::VoltaSm70 => 80,
+            GpuArchFamily::TuringSm75 => 40,  // Tesla T4 (TU104)
+            GpuArchFamily::AmpereSm80 => 108, // A100 SXM4/PCIe (GA100)
+            GpuArchFamily::AmpereSm86 => 82,  // RTX 3090 (GA102)
+            GpuArchFamily::AdaSm89 => 128, // AD102 RTX 4090
+            GpuArchFamily::BlackwellSm120 => 84,
         };
         let mut infos = [
             Nv2080CtrlGrInfo { index: NV0080_CTRL_GR_INFO_INDEX_SM_VERSION, data: 0 },
@@ -1236,7 +2326,13 @@ impl VoltaDevice {
         }
         let sm_ver = if infos[0].data != 0 { infos[0].data } else { fallback_sm_ver };
         let tpcs = infos[2].data;
-        let sm_per_tpc = infos[3].data.max(2);
+        let sm_per_tpc = if infos[3].data != 0 {
+            infos[3].data
+        } else if matches!(family, GpuArchFamily::MaxwellSm50 | GpuArchFamily::MaxwellSm52 | GpuArchFamily::PascalSm61) {
+            1
+        } else {
+            2
+        };
         let sms = if tpcs != 0 {
             tpcs.saturating_mul(sm_per_tpc)
         } else if infos[1].data != 0 {
@@ -1866,6 +2962,7 @@ impl VoltaDevice {
         h_vaspace: u32,
         engine_type: u32,
     ) -> Result<u32, String> {
+        let is_pascal = self.is_maxwell_or_pascal();
         if self.r615_abi {
             let mut cp = NvChannelAllocParamsR615 {
                 hObjectError: self.notifier_buf.handle,
@@ -1877,8 +2974,10 @@ impl VoltaDevice {
                 engineType: engine_type,
                 ..Default::default()
             };
-            cp.hUserdMemory[0] = self.gpfifo_buf.handle;
-            cp.userdOffset[0] = userd_off as u64;
+            if !is_pascal {
+                cp.hUserdMemory[0] = self.gpfifo_buf.handle;
+                cp.userdOffset[0] = userd_off as u64;
+            }
             Self::rm_alloc_typed(self.fd_ctl, self.root, parent, self.gpfifo_class, &mut cp)
         } else {
             let mut cp = NvChannelAllocParams {
@@ -1891,10 +2990,73 @@ impl VoltaDevice {
                 engineType: engine_type,
                 ..Default::default()
             };
-            cp.hUserdMemory[0] = self.gpfifo_buf.handle;
-            cp.userdOffset[0] = userd_off as u64;
+            if !is_pascal {
+                cp.hUserdMemory[0] = self.gpfifo_buf.handle;
+                cp.userdOffset[0] = userd_off as u64;
+            }
             Self::rm_alloc_typed(self.fd_ctl, self.root, parent, self.gpfifo_class, &mut cp)
         }
+    }
+
+    /// Map per-channel USERD control block (on Maxwell `0xB06F` / Pascal `0xC06F`, RM allocates BAR1 USERD inside `h_chan`
+    /// and writing `GPPut` at `+0x8C` directly rings the hardware doorbell; on Volta+, USERD lives in `gpfifo_buf`).
+    fn map_channel_userd(&self, h_chan: u32, fallback_off: usize) -> Result<(*mut u8, usize), String> {
+        if self.is_maxwell_or_pascal() {
+            // Query exact BAR1 sub-page offset returned by RM (`m.params.pLinearAddress`),
+            // and map a full 4 KiB page so packed 0x200-byte USERD slots never collide on channel 0!
+            let map_fd = Self::new_gpu_fd(self.fd_ctl, self.card.minor)?;
+            let mut m = NvIoctlNvos33WithFd {
+                params: Nvos33Parameters {
+                    hClient: self.root,
+                    hDevice: self.h_device,
+                    hMemory: h_chan,
+                    _pad0: 0,
+                    offset: 0,
+                    length: 0x200,
+                    pLinearAddress: 0,
+                    status: 0,
+                    flags: 0,
+                },
+                fd: map_fd,
+                _pad: 0,
+            };
+            let ioctl_res = nv_ioctl(self.fd_ctl, NV_ESC_RM_MAP_MEMORY, &mut m);
+            if let Err(e) = ioctl_res {
+                unsafe { close(map_fd) };
+                return Err(e);
+            }
+            if m.params.status != 0 {
+                unsafe { close(map_fd) };
+                return Err(format!("RM_MAP_MEMORY(userd) failed: status=0x{:x}", m.params.status));
+            }
+            let ptr = unsafe { mmap(ptr::null_mut(), 0x1000, PROT_READ | PROT_WRITE, MAP_SHARED, map_fd, 0) };
+            unsafe { close(map_fd) };
+            if ptr == MAP_FAILED {
+                return Err(format!("mmap(userd 0x1000) failed: errno={}", last_errno()));
+            }
+            let sub_off = (m.params.pLinearAddress & 0xFFF) as usize;
+            if sub_off + 0x200 <= 0x1000 {
+                return Ok((unsafe { ptr.add(sub_off) }, 0x1000));
+            }
+            return Ok((ptr, 0x1000));
+        } else {
+            Ok((unsafe { self.gpfifo_buf.cpu_ptr.add(fallback_off) }, 0))
+        }
+    }
+
+    fn query_channel_work_submit_token(&self, h_chan: u32) -> Result<u32, String> {
+        if self.is_maxwell_or_pascal() {
+            return Ok(0);
+        }
+        let mut tok = Nvc36fCtrlGpfifoGetWorkSubmitTokenParams { workSubmitToken: u32::MAX };
+        Self::rm_control_raw(
+            self.fd_ctl,
+            self.root,
+            h_chan,
+            NVC36F_CTRL_CMD_GPFIFO_GET_WORK_SUBMIT_TOKEN,
+            &mut tok,
+        )?;
+        Ok(tok.workSubmitToken)
     }
 
     /// Create an independent hardware Async Copy Engine channel (`NV2080_ENGINE_TYPE_COPY2..COPY5`).
@@ -1915,15 +3077,8 @@ impl VoltaDevice {
         )?;
         let mut ce_p = Nvb0b5AllocationParameters { version: 1, engineType: engine_type };
         let h_obj = Self::rm_alloc_typed(self.fd_ctl, self.root, h_chan, self.dma_class, &mut ce_p)?;
-
-        let mut tok = Nvc36fCtrlGpfifoGetWorkSubmitTokenParams { workSubmitToken: u32::MAX };
-        Self::rm_control_raw(
-            self.fd_ctl,
-            self.root,
-            h_chan,
-            NVC36F_CTRL_CMD_GPFIFO_GET_WORK_SUBMIT_TOKEN,
-            &mut tok,
-        )?;
+        let token = self.query_channel_work_submit_token(h_chan)?;
+        let (userd_cpu, userd_map_len) = self.map_channel_userd(h_chan, userd_off)?;
 
         let ch_va = self.alloc_va(0x400_0000, 0x400_0000);
         let mut reg_ch = UvmRegisterChannelParams {
@@ -1948,10 +3103,11 @@ impl VoltaDevice {
         Ok(ChannelState {
             h_chan,
             h_obj,
-            token: tok.workSubmitToken,
+            token,
             ring_va: self.gpfifo_buf.gpu_va + (offset as u64),
             ring_cpu: unsafe { self.gpfifo_buf.cpu_ptr.add(offset) as *mut u64 },
-            userd_cpu: unsafe { self.gpfifo_buf.cpu_ptr.add(userd_off) },
+            userd_cpu,
+            userd_map_len,
             pb_va: self.gpfifo_buf.gpu_va + (pb_off as u64),
             pb_cpu: unsafe { self.gpfifo_buf.cpu_ptr.add(pb_off) as *mut u32 },
             pb_cursor_dwords: 0,
@@ -1973,15 +3129,8 @@ impl VoltaDevice {
             0,
         )?;
         let h_obj = Self::rm_alloc_raw(self.fd_ctl, self.root, h_chan, engine_class, 0, 0)?;
-
-        let mut tok = Nvc36fCtrlGpfifoGetWorkSubmitTokenParams { workSubmitToken: u32::MAX };
-        Self::rm_control_raw(
-            self.fd_ctl,
-            self.root,
-            h_chan,
-            NVC36F_CTRL_CMD_GPFIFO_GET_WORK_SUBMIT_TOKEN,
-            &mut tok,
-        )?;
+        let token = self.query_channel_work_submit_token(h_chan)?;
+        let (userd_cpu, userd_map_len) = self.map_channel_userd(h_chan, userd_off)?;
 
         let ch_va = self.alloc_va(0x400_0000, 0x400_0000);
         let mut reg_ch = UvmRegisterChannelParams {
@@ -2003,10 +3152,11 @@ impl VoltaDevice {
         Ok(ChannelState {
             h_chan,
             h_obj,
-            token: tok.workSubmitToken,
+            token,
             ring_va: self.gpfifo_buf.gpu_va + (offset as u64),
             ring_cpu: unsafe { self.gpfifo_buf.cpu_ptr.add(offset) as *mut u64 },
-            userd_cpu: unsafe { self.gpfifo_buf.cpu_ptr.add(userd_off) },
+            userd_cpu,
+            userd_map_len,
             pb_va: self.gpfifo_buf.gpu_va + (pb_off as u64),
             pb_cpu: unsafe { self.gpfifo_buf.cpu_ptr.add(pb_off) as *mut u32 },
             pb_cursor_dwords: 0,
@@ -2058,9 +3208,11 @@ impl VoltaDevice {
             ptr::write_volatile(gp_put_ptr, next_put);
         }
         fence(Ordering::SeqCst);
-        unsafe {
-            let doorbell = usermode_mmio.add(NVC361_NOTIFY_CHANNEL_PENDING) as *mut u32;
-            ptr::write_volatile(doorbell, ch.token);
+        if !usermode_mmio.is_null() {
+            unsafe {
+                let doorbell = usermode_mmio.add(NVC361_NOTIFY_CHANNEL_PENDING) as *mut u32;
+                ptr::write_volatile(doorbell, ch.token);
+            }
         }
         ch.gp_put = next_put;
     }
@@ -2088,25 +3240,34 @@ impl VoltaDevice {
     }
 
     fn init_engines(&mut self) -> Result<(), String> {
-        // Compute engine (subchannel 1 = VOLTA_COMPUTE_A / BLACKWELL_COMPUTE_B)
+        let is_maxwell = self.is_maxwell();
+        let is_legacy_rm = self.is_maxwell_or_pascal();
+        // Compute engine (subchannel 1 = MAXWELL_COMPUTE_A/B / PASCAL_COMPUTE_A/B / VOLTA_COMPUTE_A / BLACKWELL_COMPUTE_B)
         let seq = self.next_sem_val();
         let lmem_va = self.local_mem.gpu_va;
         // 128 KiB per TPC fits up to 128 TPCs inside the 16 MiB local_mem backing buffer (256 KiB on Volta 40 TPCs)
-        let lmem_per_tpc: u64 = if self.is_blackwell() { 0x20000 } else { 0x40000 };
+        let lmem_per_tpc: u64 = if self.is_blackwell() || self.is_ada() || is_legacy_rm { 0x20000 } else { 0x40000 };
         let mut pb = Vec::with_capacity(64);
         push_mthd(&mut pb, 1, NVC3C0_SET_OBJECT, &[self.compute_class]);
-        push_mthd(
-            &mut pb,
-            1,
-            NVC3C0_SET_SHADER_SHARED_MEMORY_WINDOW_A,
-            &[(SHARED_MEM_WINDOW >> 32) as u32, SHARED_MEM_WINDOW as u32],
-        );
-        push_mthd(
-            &mut pb,
-            1,
-            NVC3C0_SET_SHADER_LOCAL_MEMORY_WINDOW_A,
-            &[(LOCAL_MEM_WINDOW >> 32) as u32, LOCAL_MEM_WINDOW as u32],
-        );
+        if is_maxwell {
+            // clb0c0.h / clb1c0.h expose 32-bit window methods only (0x0214 / 0x077C);
+            // Mesa Nouveau nve4_compute.c programs 0xFE00_0000 and 0xFF00_0000.
+            push_mthd(&mut pb, 1, NVB0C0_SET_SHADER_SHARED_MEMORY_WINDOW, &[MAXWELL_SHARED_MEM_WINDOW_32]);
+            push_mthd(&mut pb, 1, NVB0C0_SET_SHADER_LOCAL_MEMORY_WINDOW, &[MAXWELL_LOCAL_MEM_WINDOW_32]);
+        } else {
+            push_mthd(
+                &mut pb,
+                1,
+                NVC3C0_SET_SHADER_SHARED_MEMORY_WINDOW_A,
+                &[(SHARED_MEM_WINDOW >> 32) as u32, SHARED_MEM_WINDOW as u32],
+            );
+            push_mthd(
+                &mut pb,
+                1,
+                NVC3C0_SET_SHADER_LOCAL_MEMORY_WINDOW_A,
+                &[(LOCAL_MEM_WINDOW >> 32) as u32, LOCAL_MEM_WINDOW as u32],
+            );
+        }
         push_mthd(
             &mut pb,
             1,
@@ -2119,16 +3280,32 @@ impl VoltaDevice {
             NVC3C0_SET_SHADER_LOCAL_MEMORY_NON_THROTTLED_A,
             &[(lmem_per_tpc >> 32) as u32, lmem_per_tpc as u32, 0xFF],
         );
-        push_mthd(&mut pb, 1, NVC3C0_INVALIDATE_SKED_CACHES, &[0]);
-        push_host_sem_release(&mut pb, self.sem_buf.gpu_va, seq, true);
+        if is_legacy_rm {
+            let hi = (self.gpfifo_buf.gpu_va >> 32) as u32;
+            push_mthd(&mut pb, 1, NVC0C0_SET_PROGRAM_REGION_A, &[hi, 0]);
+            self.pascal_prog_region_hi = Some(hi);
+            // Set THROTTLED local memory limits to satisfy SKEDCHECK25_THROTTLED_IS_RESTRICTED on Pascal!
+            push_mthd(
+                &mut pb,
+                1,
+                0x02F0, // NVC1C0_SET_SHADER_LOCAL_MEMORY_THROTTLED_A/B/C
+                &[(lmem_per_tpc >> 32) as u32, lmem_per_tpc as u32, 0xFF],
+            );
+        }
+        // clb0c0.h (MAXWELL_COMPUTE_A = 0xB0C0, sm_50) does NOT define INVALIDATE_SKED_CACHES (0x0298);
+        // it was added in MAXWELL_COMPUTE_B (0xB1C0, sm_52, clb1c0.h).
+        if self.compute_class != MAXWELL_COMPUTE_A {
+            push_mthd(&mut pb, 1, NVC3C0_INVALIDATE_SKED_CACHES, &[0]);
+        }
+        push_host_sem_release_arch(is_legacy_rm, &mut pb, self.sem_buf.gpu_va, seq, true, true);
         Self::submit_pushbuffer(self.usermode_mmio, &mut self.compute_ch, &pb);
         self.wait_sem(0, seq, &self.compute_ch)?;
 
-        // DMA Copy engine 1 (subchannel 4 = VOLTA_DMA_COPY_A / BLACKWELL_DMA_COPY_B)
+        // DMA Copy engine 1 (subchannel 4 = MAXWELL/PASCAL/VOLTA/BLACKWELL DMA_COPY)
         let seq2 = self.next_sem_val();
         let mut pb2 = Vec::with_capacity(32);
         push_mthd(&mut pb2, 4, NVC3B5_SET_OBJECT, &[self.dma_class]);
-        push_host_sem_release(&mut pb2, self.sem_buf.gpu_va + 32, seq2, true);
+        push_host_sem_release_arch(is_legacy_rm, &mut pb2, self.sem_buf.gpu_va + 32, seq2, true, true);
         Self::submit_pushbuffer(self.usermode_mmio, &mut self.copy_ch, &pb2);
         self.wait_sem(32, seq2, &self.copy_ch)?;
 
@@ -2137,7 +3314,7 @@ impl VoltaDevice {
             let seq3 = self.next_sem_val();
             let mut pb3 = Vec::with_capacity(32);
             push_mthd(&mut pb3, 4, NVC3B5_SET_OBJECT, &[self.dma_class]);
-            push_host_sem_release(&mut pb3, self.sem_buf.gpu_va + 96, seq3, true);
+            push_host_sem_release_arch(is_legacy_rm, &mut pb3, self.sem_buf.gpu_va + 96, seq3, true, true);
             if let Some(ref mut ch2) = self.copy_ch2 {
                 Self::submit_pushbuffer(self.usermode_mmio, ch2, &pb3);
             }
@@ -2397,7 +3574,13 @@ impl VoltaDevice {
 
     #[inline]
     fn cbuf_param_offset(&self) -> usize {
-        if self.is_blackwell() { 0x380 } else { 0x160 }
+        if self.is_blackwell() {
+            0x380
+        } else if self.is_maxwell_or_pascal() {
+            0x140
+        } else {
+            0x160
+        }
     }
 
     /// Write architecture-specific Constant Buffer 0 header + kernel parameters into WC VRAM.
@@ -2435,6 +3618,19 @@ impl VoltaDevice {
             buf[0x370..0x374].copy_from_slice(&(grid.1 as u32).to_le_bytes());
             buf[0x374..0x378].copy_from_slice(&(grid.2 as u32).to_le_bytes());
             buf[0x37C..0x380].copy_from_slice(&0x00FF_FDC0u32.to_le_bytes());
+        } else if self.is_maxwell_or_pascal() {
+            // Maxwell/Pascal sm_50/sm_52/sm_60/sm_61 cbuf0 driver header:
+            //   0x08..0x14: blockDim.{x,y,z}
+            //   0x14..0x20: gridDim.{x,y,z}
+            //   0x20..0x28: stack pointer 0x00FF_FDC0
+            //   0x140+    : kernel parameters (EIATTR_PARAM_CBANK = 0x140!)
+            buf[0x08..0x0C].copy_from_slice(&(block.0 as u32).to_le_bytes());
+            buf[0x0C..0x10].copy_from_slice(&(block.1 as u32).to_le_bytes());
+            buf[0x10..0x14].copy_from_slice(&(block.2 as u32).to_le_bytes());
+            buf[0x14..0x18].copy_from_slice(&grid.0.to_le_bytes());
+            buf[0x18..0x1C].copy_from_slice(&(grid.1 as u32).to_le_bytes());
+            buf[0x1C..0x20].copy_from_slice(&(grid.2 as u32).to_le_bytes());
+            buf[0x20..0x28].copy_from_slice(&0x0000_0000_00FF_FDC0u64.to_le_bytes());
         } else {
             // Volta sm_70 cbuf0 driver header (0x00..0x30), kernel params at 0x160+
             buf[0x00..0x04].copy_from_slice(&(block.0 as u32).to_le_bytes());
@@ -2454,7 +3650,7 @@ impl VoltaDevice {
         cbuf_size as u32
     }
 
-    /// Write architecture-specific QMD (`QmdV02_02` on Volta or `QmdV05_00` on Blackwell) into WC VRAM.
+    /// Write architecture-specific QMD (`QmdV02_01` on Pascal, `QmdV02_02` on Volta, or `QmdV05_00` on Blackwell) into WC VRAM.
     #[allow(clippy::too_many_arguments)]
     fn write_qmd_slot(
         &self,
@@ -2496,6 +3692,84 @@ impl VoltaDevice {
             unsafe {
                 ptr::copy_nonoverlapping(qmd.as_bytes().as_ptr(), dst_ptr, 384);
             }
+        } else if self.is_maxwell() {
+            let mut qmd = QmdV01_07::new(self.sass_version);
+            qmd.set_grid(grid.0, grid.1, grid.2);
+            qmd.set_block(block.0, block.1, block.2);
+            qmd.set_program_offset((prog_va & 0xFFFF_FFFF) as u32);
+            qmd.set_resources(regs, barriers, smem_bytes, slm_bytes);
+            qmd.set_cbuf(0, cbuf0_va, cbuf0_size);
+            if let Some((c2_va, c2_sz)) = const2_va {
+                qmd.set_cbuf(2, c2_va, c2_sz);
+            }
+            if clear_cache_inv {
+                qmd.clear_cache_invalidates();
+            }
+            if inv_data_only {
+                qmd.set_invalidate_shader_data_cache(true);
+            }
+            if let Some(next_va) = dep_qmd_va {
+                qmd.set_dependent_qmd(next_va);
+            }
+            unsafe {
+                ptr::copy_nonoverlapping(qmd.as_bytes().as_ptr(), dst_ptr, 256);
+            }
+        } else if self.is_pascal() {
+            let mut qmd = QmdV02_01::new(self.sass_version);
+            qmd.set_grid(grid.0, grid.1, grid.2);
+            qmd.set_block(block.0, block.1, block.2);
+            qmd.set_program_offset((prog_va & 0xFFFF_FFFF) as u32);
+            qmd.set_resources(regs, barriers, smem_bytes, slm_bytes);
+            qmd.set_cbuf(0, cbuf0_va, cbuf0_size);
+            if let Some((c2_va, c2_sz)) = const2_va {
+                qmd.set_cbuf(2, c2_va, c2_sz);
+            }
+            if clear_cache_inv {
+                qmd.clear_cache_invalidates();
+            }
+            if inv_data_only {
+                qmd.set_invalidate_shader_data_cache(true);
+            }
+            if let Some(next_va) = dep_qmd_va {
+                qmd.set_dependent_qmd(next_va);
+            }
+            unsafe {
+                ptr::copy_nonoverlapping(qmd.as_bytes().as_ptr(), dst_ptr, 256);
+            }
+        } else if self.is_turing() {
+            let mut qmd = QmdV02_03::new();
+            qmd.set_grid(grid.0, grid.1, grid.2);
+            qmd.set_block(block.0, block.1, block.2);
+            qmd.set_program_addr(prog_va, 4096);
+            qmd.set_resources(regs, barriers, smem_bytes, slm_bytes, threads);
+        } else if self.is_ampere() {
+            let mut qmd = QmdV03_00::new(self.sass_version);
+            qmd.set_grid(grid.0, grid.1, grid.2);
+            qmd.set_block(block.0, block.1, block.2);
+            qmd.set_program_addr(prog_va, 4096);
+            qmd.set_resources(regs, barriers, smem_bytes, slm_bytes, threads, self.is_ampere_sm80());
+        } else if self.is_ada() {
+            let mut qmd = QmdV03_00Ada::new(self.sass_version);
+            qmd.set_grid(grid.0, grid.1, grid.2);
+            qmd.set_block(block.0, block.1, block.2);
+            qmd.set_program_addr(prog_va, 4096);
+            qmd.set_resources(regs, barriers, smem_bytes, slm_bytes, threads);
+            qmd.set_cbuf(0, cbuf0_va, cbuf0_size);
+            if let Some((c2_va, c2_sz)) = const2_va {
+                qmd.set_cbuf(2, c2_va, c2_sz);
+            }
+            if clear_cache_inv {
+                qmd.clear_cache_invalidates();
+            }
+            if inv_data_only {
+                qmd.set_invalidate_shader_data_cache(true);
+            }
+            if let Some(next_va) = dep_qmd_va {
+                qmd.set_dependent_qmd(next_va);
+            }
+            unsafe {
+                ptr::copy_nonoverlapping(qmd.as_bytes().as_ptr(), dst_ptr, 256);
+            }
         } else {
             let mut qmd = QmdV02_02::new();
             qmd.set_grid(grid.0, grid.1, grid.2);
@@ -2521,12 +3795,23 @@ impl VoltaDevice {
         }
     }
 
+    /// On Pascal (`0xC0C0`/`0xC1C0`), `QMDV02_01::PROGRAM_OFFSET` is a 32-bit offset added to
+    /// `NVC0C0_SET_PROGRAM_REGION_A/B`. Update the 4 GiB base whenever `prog_va >> 32` changes.
+    #[inline]
+    fn emit_pascal_program_region(pb: &mut Vec<u32>, cur_hi: &mut Option<u32>, prog_va: u64) {
+        let hi = (prog_va >> 32) as u32;
+        if *cur_hi != Some(hi) {
+            push_mthd(pb, 1, NVC0C0_SET_PROGRAM_REGION_A, &[hi, 0]);
+            *cur_hi = Some(hi);
+        }
+    }
+
     /// Emit `SEND_PCAS_A` + architecture-appropriate `SEND_SIGNALING_PCAS[2]_B`.
     #[inline]
     fn emit_pcas(&self, pb: &mut Vec<u32>, qmd_va: u64, _invalidate: bool) {
         assert!(qmd_va < (1u64 << 40), "QMD VA must fit in 40 bits (SEND_PCAS_A is 32-bit >>8)");
         push_mthd(pb, 1, NVC3C0_SEND_PCAS_A, &[(qmd_va >> 8) as u32]);
-        if self.is_blackwell() {
+        if self.is_blackwell() || self.is_ampere() || self.is_ada() {
             push_mthd(
                 pb,
                 1,
@@ -2538,12 +3823,15 @@ impl VoltaDevice {
         }
     }
 
-    /// Emit host-channel `SYS_MEMBAR` (`MEM_OP_D = 5<<27` on Volta `0xC36F`; on Blackwell `0xCA6F`
-    /// `OPERATION_MEMBAR=5` was removed and `QmdV05_00::CWD_MEMBAR_TYPE=L1_SYSMEMBAR` + `SEM_EXECUTE(RELEASE_WFI)`
-    /// already orders global/sysmem visibility).
+    /// Emit host-channel `SYS_MEMBAR`:
+    /// - Maxwell/Pascal (`0xB06F`/`0xC06F`, `clb06f.h`/`clc06f.h`): `MEM_OP_C (0x30) = 0`, `MEM_OP_D (0x34) = 5 << 27` (`MEM_OP_A/B` replaced on GP100+).
+    /// - Volta (`0xC36F`): `MEM_OP_A (0x28) = [0, 0, 0, 5 << 27]`.
+    /// - Blackwell (`0xCA6F`): `OPERATION_MEMBAR=5` removed; `QmdV05_00::CWD_MEMBAR_TYPE=L1_SYSMEMBAR` handles visibility.
     #[inline]
     fn emit_sys_membar(&self, pb: &mut Vec<u32>) {
-        if !self.is_blackwell() {
+        if self.is_maxwell_or_pascal() {
+            push_mthd(pb, 0, NVB06F_MEM_OP_C, &[0, 5u32 << 27]);
+        } else if !self.is_blackwell() {
             push_mthd(pb, 0, NVC36F_MEM_OP_A, &[0, 0, 0, 5u32 << 27]);
         }
     }
@@ -2596,7 +3884,9 @@ impl VoltaDevice {
 
         let seq_end = self.next_sem_val();
         let sem_end_off = 160usize;
-        let mut pb = Vec::with_capacity(32 + ops.len() * 8);
+        let is_pascal = self.is_maxwell_or_pascal();
+        let mut cur_hi = self.pascal_prog_region_hi;
+        let mut pb = Vec::with_capacity(32 + ops.len() * 10);
         let inv_mask = if wrapped || self.is_blackwell() {
             (1u32 << 4) | (1u32 << 12)
         } else {
@@ -2608,24 +3898,17 @@ impl VoltaDevice {
                 push_mthd(&mut pb, 1, NVC3C0_WAIT_FOR_IDLE, &[0]);
                 push_mthd(&mut pb, 1, NVC3C0_INVALIDATE_SHADER_CACHES_NO_WFI, &[1u32 << 4]);
             }
+            if is_pascal {
+                Self::emit_pascal_program_region(&mut pb, &mut cur_hi, op.prog_va);
+            }
             let qmd_va = self.gpfifo_buf.gpu_va + (qmd_base + (base_slot + i) * qmd_stride) as u64;
             self.emit_pcas(&mut pb, qmd_va, true);
         }
+        self.pascal_prog_region_hi = cur_hi;
         push_mthd(&mut pb, 1, NVC3C0_WAIT_FOR_IDLE, &[0]);
         self.emit_sys_membar(&mut pb);
         let sem_va = self.sem_buf.gpu_va + sem_end_off as u64;
-        push_mthd(
-            &mut pb,
-            0,
-            NVC36F_SEM_ADDR_LO,
-            &[
-                (sem_va & 0xFFFF_FFFF) as u32,
-                ((sem_va >> 32) & 0xFF) as u32,
-                seq_end,
-                0,
-                1u32 | (1u32 << 20),
-            ],
-        );
+        push_host_sem_release_arch(is_pascal, &mut pb, sem_va, seq_end, false, false);
         Self::submit_pushbuffer(self.usermode_mmio, &mut self.compute_ch, &pb);
         seq_end
     }
@@ -2666,7 +3949,9 @@ impl VoltaDevice {
         let cbuf_base = self.batch_cbuf_base();
         let cbuf_stride = self.batch_cbuf_stride();
 
-        let mut pb = Vec::with_capacity(48 + steps.len() * 10);
+        let is_pascal = self.is_maxwell_or_pascal();
+        let mut cur_hi = self.pascal_prog_region_hi;
+        let mut pb = Vec::with_capacity(48 + steps.len() * 12);
         let inv_mask = if wrapped || self.is_blackwell() {
             (1u32 << 4) | (1u32 << 12)
         } else {
@@ -2708,6 +3993,9 @@ impl VoltaDevice {
                         push_mthd(&mut pb, 1, NVC3C0_WAIT_FOR_IDLE, &[0]);
                         push_mthd(&mut pb, 1, NVC3C0_INVALIDATE_SHADER_CACHES_NO_WFI, &[1u32 << 4]);
                     }
+                    if is_pascal {
+                        Self::emit_pascal_program_region(&mut pb, &mut cur_hi, op.prog_va);
+                    }
                     let qmd_va = self.gpfifo_buf.gpu_va + qmd_off as u64;
                     self.emit_pcas(&mut pb, qmd_va, true);
                     op_idx += 1;
@@ -2717,57 +4005,23 @@ impl VoltaDevice {
                     self.emit_sys_membar(&mut pb);
                 }
                 BatchStep::SemRelease { va, val } => {
-                    assert!(*va < (1u64 << 40), "Volta PBDMA SemRelease VA must be < 40 bits");
-                    push_mthd(
-                        &mut pb,
-                        0,
-                        NVC36F_SEM_ADDR_LO,
-                        &[
-                            (*va & 0xFFFF_FFFF) as u32,
-                            ((*va >> 32) & 0xFF) as u32,
-                            *val,
-                            0,
-                            1u32 | (1u32 << 20), // OPERATION_RELEASE | RELEASE_WFI_EN
-                        ],
-                    );
+                    push_host_sem_release_arch(is_pascal, &mut pb, *va, *val, false, false);
                 }
                 BatchStep::SemAcquireGeq { va, val } => {
-                    assert!(*va < (1u64 << 40), "Volta PBDMA SemAcquireGeq VA must be < 40 bits");
-                    push_mthd(
-                        &mut pb,
-                        0,
-                        NVC36F_SEM_ADDR_LO,
-                        &[
-                            (*va & 0xFFFF_FFFF) as u32,
-                            ((*va >> 32) & 0xFF) as u32,
-                            *val,
-                            0,
-                            3u32 | (1u32 << 12), // OPERATION_ACQ_CIRC_GEQ | ACQUIRE_SWITCH_TSG_EN
-                        ],
-                    );
+                    push_host_sem_acquire_geq_arch(is_pascal, &mut pb, *va, *val);
                 }
                 BatchStep::InvalidateL1 => {
                     push_mthd(&mut pb, 1, NVC3C0_INVALIDATE_SHADER_CACHES_NO_WFI, &[1u32 << 4]);
                 }
             }
         }
+        self.pascal_prog_region_hi = cur_hi;
         let seq_end = self.next_sem_val();
         let sem_end_off = 160usize;
         push_mthd(&mut pb, 1, NVC3C0_WAIT_FOR_IDLE, &[0]);
         self.emit_sys_membar(&mut pb);
         let sem_va = self.sem_buf.gpu_va + sem_end_off as u64;
-        push_mthd(
-            &mut pb,
-            0,
-            NVC36F_SEM_ADDR_LO,
-            &[
-                (sem_va & 0xFFFF_FFFF) as u32,
-                ((sem_va >> 32) & 0xFF) as u32,
-                seq_end,
-                0,
-                1u32 | (1u32 << 20),
-            ],
-        );
+        push_host_sem_release_arch(is_pascal, &mut pb, sem_va, seq_end, false, false);
         Self::submit_pushbuffer(self.usermode_mmio, &mut self.compute_ch, &pb);
         seq_end
     }
@@ -2959,6 +4213,7 @@ impl VoltaDevice {
             let mut end_seq_dword = 0usize;
             let mut pb_dwords = 0usize;
 
+            let is_pascal = self.is_maxwell_or_pascal();
             for bank in 0..2usize {
                 let bank_off = base_off + bank * per_bank_bytes;
                 let qmd_off0 = bank_off;
@@ -2968,6 +4223,7 @@ impl VoltaDevice {
                 pb_base_off[bank] = pb_off0;
 
                 let mut pb = Vec::with_capacity(max_pb_dwords);
+                let mut replay_hi: Option<u32> = None;
                 // Invalidate global L1 data + L1 constant cache (NO_WFI) so patched cbuf0 is 100% fresh!
                 push_mthd(
                     &mut pb,
@@ -3018,6 +4274,9 @@ impl VoltaDevice {
                                     push_mthd(&mut pb, 1, NVC3C0_WAIT_FOR_IDLE, &[0]);
                                     push_mthd(&mut pb, 1, NVC3C0_INVALIDATE_SHADER_CACHES_NO_WFI, &[1u32 << 4]);
                                 }
+                                if is_pascal {
+                                    Self::emit_pascal_program_region(&mut pb, &mut replay_hi, op.prog_va);
+                                }
                                 let qmd_va = rb_gpu_va + qmd_off as u64;
                                 self.emit_pcas(&mut pb, qmd_va, false);
                             }
@@ -3031,42 +4290,18 @@ impl VoltaDevice {
                             self.emit_sys_membar(&mut pb);
                         }
                         BatchStep::SemRelease { va, val } => {
-                            assert!(*va < (1u64 << 40), "Volta PBDMA SemRelease VA must be < 40 bits");
                             let word_off = pb.len() + 1;
                             if bank == 0 {
                                 sem_patch_dwords.push(word_off);
                             }
-                            push_mthd(
-                                &mut pb,
-                                0,
-                                NVC36F_SEM_ADDR_LO,
-                                &[
-                                    (*va & 0xFFFF_FFFF) as u32,
-                                    ((*va >> 32) & 0xFF) as u32,
-                                    *val,
-                                    0,
-                                    1u32 | (1u32 << 20),
-                                ],
-                            );
+                            push_host_sem_release_arch(is_pascal, &mut pb, *va, *val, false, false);
                         }
                         BatchStep::SemAcquireGeq { va, val } => {
-                            assert!(*va < (1u64 << 40), "Volta PBDMA SemAcquireGeq VA must be < 40 bits");
                             let word_off = pb.len() + 1;
                             if bank == 0 {
                                 sem_patch_dwords.push(word_off);
                             }
-                            push_mthd(
-                                &mut pb,
-                                0,
-                                NVC36F_SEM_ADDR_LO,
-                                &[
-                                    (*va & 0xFFFF_FFFF) as u32,
-                                    ((*va >> 32) & 0xFF) as u32,
-                                    *val,
-                                    0,
-                                    3u32 | (1u32 << 12),
-                                ],
-                            );
+                            push_host_sem_acquire_geq_arch(is_pascal, &mut pb, *va, *val);
                         }
                         BatchStep::InvalidateL1 => {
                             push_mthd(&mut pb, 1, NVC3C0_INVALIDATE_SHADER_CACHES_NO_WFI, &[1u32 << 4]);
@@ -3079,19 +4314,8 @@ impl VoltaDevice {
                 push_mthd(&mut pb, 1, NVC3C0_WAIT_FOR_IDLE, &[0]);
                 self.emit_sys_membar(&mut pb);
                 let sem_end_va = self.sem_buf.gpu_va + 160u64;
-                let end_word = pb.len() + 3; // payload_lo offset inside push_mthd
-                push_mthd(
-                    &mut pb,
-                    0,
-                    NVC36F_SEM_ADDR_LO,
-                    &[
-                        (sem_end_va & 0xFFFF_FFFF) as u32,
-                        ((sem_end_va >> 32) & 0xFF) as u32,
-                        0,
-                        0,
-                        1u32 | (1u32 << 20),
-                    ],
-                );
+                let end_word = pb.len() + 3; // payload offset inside push_mthd (both 0xC06F and 0xC36F!)
+                push_host_sem_release_arch(is_pascal, &mut pb, sem_end_va, 0, false, false);
                 assert!(pb.len() <= max_pb_dwords);
                 if bank == 0 {
                     end_seq_dword = end_word;
@@ -3131,6 +4355,7 @@ impl VoltaDevice {
         // Patch ONLY dynamic param slices + dynamic semaphore `(va, val)` + final seq into `bank`!
         let replay_cbuf_stride = if self.is_blackwell() { BW_REPLAY_CBUF_STRIDE } else { 512 };
         let param_off = self.cbuf_param_offset();
+        let is_pascal = self.is_maxwell_or_pascal();
         let (bank_pb_va, pb_dwords, dep_links) = {
             let rb = self.replay_buf.as_ref().unwrap();
             let tpl = &mut self.replay_templates[tpl_idx];
@@ -3152,10 +4377,18 @@ impl VoltaDevice {
                     }
                     BatchStep::SemRelease { va, val } | BatchStep::SemAcquireGeq { va, val } => {
                         let woff = tpl.sem_patch_dwords[sem_i];
-                        unsafe {
-                            ptr::write_volatile(pb_ptr.add(woff), (*va & 0xFFFF_FFFF) as u32);
-                            ptr::write_volatile(pb_ptr.add(woff + 1), ((*va >> 32) & 0xFF) as u32);
-                            ptr::write_volatile(pb_ptr.add(woff + 2), *val);
+                        if is_pascal {
+                            unsafe {
+                                ptr::write_volatile(pb_ptr.add(woff), ((*va >> 32) & 0xFF) as u32);
+                                ptr::write_volatile(pb_ptr.add(woff + 1), (*va & 0xFFFF_FFFC) as u32);
+                                ptr::write_volatile(pb_ptr.add(woff + 2), *val);
+                            }
+                        } else {
+                            unsafe {
+                                ptr::write_volatile(pb_ptr.add(woff), (*va & 0xFFFF_FFFF) as u32);
+                                ptr::write_volatile(pb_ptr.add(woff + 1), ((*va >> 32) & 0xFF) as u32);
+                                ptr::write_volatile(pb_ptr.add(woff + 2), *val);
+                            }
                         }
                         sem_i += 1;
                     }
@@ -3317,7 +4550,9 @@ impl VoltaDevice {
         let sem_start_off = 128usize;
         let sem_end_off = 160usize;
 
-        let mut pb = Vec::with_capacity(48 + ops.len() * 8);
+        let is_pascal = self.is_maxwell_or_pascal();
+        let mut cur_hi = self.pascal_prog_region_hi;
+        let mut pb = Vec::with_capacity(48 + ops.len() * 10);
         push_mthd(
             &mut pb,
             1,
@@ -3325,18 +4560,22 @@ impl VoltaDevice {
             &[(1u32 << 0) | (1u32 << 4) | (1u32 << 12)],
         );
         push_mthd(&mut pb, 1, NVC3C0_WAIT_FOR_IDLE, &[0]);
-        push_host_sem_release(&mut pb, self.sem_buf.gpu_va + sem_start_off as u64, seq_start, true);
+        push_host_sem_release_arch(is_pascal, &mut pb, self.sem_buf.gpu_va + sem_start_off as u64, seq_start, true, true);
         for (i, op) in ops.iter().enumerate() {
             if i > 0 && op.wait_before {
                 push_mthd(&mut pb, 1, NVC3C0_WAIT_FOR_IDLE, &[0]);
                 push_mthd(&mut pb, 1, NVC3C0_INVALIDATE_SHADER_CACHES_NO_WFI, &[1u32 << 4]);
             }
+            if is_pascal {
+                Self::emit_pascal_program_region(&mut pb, &mut cur_hi, op.prog_va);
+            }
             let qmd_va = self.gpfifo_buf.gpu_va + (qmd_base + i * qmd_stride) as u64;
             self.emit_pcas(&mut pb, qmd_va, true);
         }
+        self.pascal_prog_region_hi = cur_hi;
         push_mthd(&mut pb, 1, NVC3C0_WAIT_FOR_IDLE, &[0]);
         self.emit_sys_membar(&mut pb);
-        push_host_sem_release(&mut pb, self.sem_buf.gpu_va + sem_end_off as u64, seq_end, true);
+        push_host_sem_release_arch(is_pascal, &mut pb, self.sem_buf.gpu_va + sem_end_off as u64, seq_end, true, true);
 
         Self::submit_pushbuffer(self.usermode_mmio, &mut self.compute_ch, &pb);
         let ts_start = self.wait_sem(sem_start_off, seq_start, &self.compute_ch)?;
@@ -3400,26 +4639,32 @@ impl VoltaDevice {
             (off, seq)
         };
 
-        let mut pb = Vec::with_capacity(64 + ops.len() * 16);
+        let is_pascal = self.is_maxwell_or_pascal();
+        let mut cur_hi = self.pascal_prog_region_hi;
+        let mut pb = Vec::with_capacity(64 + ops.len() * 18);
         push_mthd(&mut pb, 1, NVC3C0_INVALIDATE_SHADER_CACHES_NO_WFI, &[1u32 << 4]);
         push_mthd(&mut pb, 1, NVC3C0_WAIT_FOR_IDLE, &[0]);
         let (off0, seq0) = next_slot(self);
-        push_host_sem_release(&mut pb, self.sem_buf.gpu_va + off0 as u64, seq0, true);
+        push_host_sem_release_arch(is_pascal, &mut pb, self.sem_buf.gpu_va + off0 as u64, seq0, true, true);
 
         for (i, op) in ops.iter().enumerate() {
             if i > 0 && (per_op_wfi || op.wait_before) {
                 push_mthd(&mut pb, 1, NVC3C0_WAIT_FOR_IDLE, &[0]);
                 let (off, seq) = next_slot(self);
-                push_host_sem_release(&mut pb, self.sem_buf.gpu_va + off as u64, seq, true);
+                push_host_sem_release_arch(is_pascal, &mut pb, self.sem_buf.gpu_va + off as u64, seq, true, true);
                 push_mthd(&mut pb, 1, NVC3C0_INVALIDATE_SHADER_CACHES_NO_WFI, &[1u32 << 4]);
+            }
+            if is_pascal {
+                Self::emit_pascal_program_region(&mut pb, &mut cur_hi, op.prog_va);
             }
             let qmd_va = self.gpfifo_buf.gpu_va + (qmd_base + i * qmd_stride) as u64;
             self.emit_pcas(&mut pb, qmd_va, true);
         }
+        self.pascal_prog_region_hi = cur_hi;
         push_mthd(&mut pb, 1, NVC3C0_WAIT_FOR_IDLE, &[0]);
         self.emit_sys_membar(&mut pb);
         let (off_end, seq_end) = next_slot(self);
-        push_host_sem_release(&mut pb, self.sem_buf.gpu_va + off_end as u64, seq_end, true);
+        push_host_sem_release_arch(is_pascal, &mut pb, self.sem_buf.gpu_va + off_end as u64, seq_end, true, true);
 
         Self::submit_pushbuffer(self.usermode_mmio, &mut self.compute_ch, &pb);
         let _ = self.wait_sem(off_end, seq_end, &self.compute_ch)?;
@@ -3491,6 +4736,8 @@ impl VoltaDevice {
         let sem_start_off = 128usize;
         let sem_end_off = 160usize;
 
+        let is_pascal = self.is_maxwell_or_pascal();
+        let mut cur_hi = self.pascal_prog_region_hi;
         let mut pb = Vec::with_capacity(48 + iters * 8);
         // INVALIDATE_SHADER_CACHES_NO_WFI: INSTRUCTION (1<<0) | GLOBAL_DATA (1<<4) | CONSTANT (1<<12)
         push_mthd(
@@ -3499,17 +4746,21 @@ impl VoltaDevice {
             NVC3C0_INVALIDATE_SHADER_CACHES_NO_WFI,
             &[(1u32 << 0) | (1u32 << 4) | (1u32 << 12)],
         );
+        if is_pascal {
+            Self::emit_pascal_program_region(&mut pb, &mut cur_hi, prog_va);
+        }
+        self.pascal_prog_region_hi = cur_hi;
         push_mthd(&mut pb, 1, NVC3C0_WAIT_FOR_IDLE, &[0]);
-        push_host_sem_release(&mut pb, self.sem_buf.gpu_va + sem_start_off as u64, seq_start, true);
+        push_host_sem_release_arch(is_pascal, &mut pb, self.sem_buf.gpu_va + sem_start_off as u64, seq_start, true, true);
         for i in 0..iters {
             let qmd_va = self.gpfifo_buf.gpu_va + (qmd_area + i * qmd_stride) as u64;
             self.emit_pcas(&mut pb, qmd_va, i == 0);
             // Compute-engine WFI (0x0110 on subchannel 1)
             push_mthd(&mut pb, 1, NVC3C0_WAIT_FOR_IDLE, &[0]);
         }
-        // Full SYS_MEMBAR (Volta 0xC36F) + WFI semaphore release so all SM L1/L2 stores are globally visible
+        // Full SYS_MEMBAR (Pascal/Volta) + WFI semaphore release so all SM L1/L2 stores are globally visible
         self.emit_sys_membar(&mut pb);
-        push_host_sem_release(&mut pb, self.sem_buf.gpu_va + sem_end_off as u64, seq_end, true);
+        push_host_sem_release_arch(is_pascal, &mut pb, self.sem_buf.gpu_va + sem_end_off as u64, seq_end, true, true);
 
         Self::submit_pushbuffer(self.usermode_mmio, &mut self.compute_ch, &pb);
         let ts_start = self.wait_sem(sem_start_off, seq_start, &self.compute_ch)?;
@@ -3557,9 +4808,21 @@ impl Drop for VoltaDevice {
         };
         if let Some(ref ch2) = self.copy_ch2 {
             unreg_ch(ch2.h_chan);
+            if ch2.userd_map_len > 0 && !ch2.userd_cpu.is_null() {
+                let base = ((ch2.userd_cpu as usize) & !0xFFF) as *mut u8;
+                unsafe { munmap(base, ch2.userd_map_len) };
+            }
         }
         unreg_ch(self.copy_ch.h_chan);
+        if self.copy_ch.userd_map_len > 0 && !self.copy_ch.userd_cpu.is_null() {
+            let base = ((self.copy_ch.userd_cpu as usize) & !0xFFF) as *mut u8;
+            unsafe { munmap(base, self.copy_ch.userd_map_len) };
+        }
         unreg_ch(self.compute_ch.h_chan);
+        if self.compute_ch.userd_map_len > 0 && !self.compute_ch.userd_cpu.is_null() {
+            let base = ((self.compute_ch.userd_cpu as usize) & !0xFFF) as *mut u8;
+            unsafe { munmap(base, self.compute_ch.userd_map_len) };
+        }
 
         // 2. Free all user & infrastructure VRAM/sysmem allocations
         if let Some(ref b) = self.replay_buf {
@@ -3803,5 +5066,242 @@ mod tests {
             parse_nv_driver_major("NVRM version: NVIDIA UNIX x86_64 Kernel Module  580.95.05  Tue Sep 23"),
             Some(580)
         );
+    }
+
+    #[test]
+    fn test_maxwell_sm50_sm52_classification_and_host_ar_default() {
+        let mk = |device_id: u16, fb_mib: u64| CardSummary {
+            index: 0,
+            minor: 0,
+            gpu_id: 0x300,
+            vendor_id: 0x10DE,
+            device_id,
+            pci_bus: 1,
+            pci_slot: 0,
+            fb_mib,
+        };
+
+        // sm_52: Tesla M40 24GB, Tesla M60, Tesla M4, GTX TITAN X Maxwell, GTX 980 Ti/980/970/960/950
+        let m40 = mk(0x17FD, 24576);
+        assert!(m40.is_maxwell_sm52());
+        assert!(m40.is_maxwell());
+        assert!(m40.is_maxwell_or_pascal());
+        assert!(!m40.is_pascal());
+        assert_eq!(m40.arch_family(), Some(GpuArchFamily::MaxwellSm52));
+        assert_eq!(m40.arch_kind(), None); // must NOT lie as Pascal!
+        assert_eq!(m40.compute_capability(), Some((5, 2)));
+        assert!(!m40.supports_bar1_p2p_hint()); // automatic pinned Host-AR for multi-GPU Maxwell!
+        assert_eq!(m40.estimated_mem_bw_gbs(), 288.0);
+        assert!(m40.arch_label().contains("M40"));
+
+        for &(id, tag) in &[
+            (0x13F2, "M60"),
+            (0x1431, "M4"),
+            (0x17C2, "TITAN X"),
+            (0x17C8, "980 Ti"),
+            (0x13C0, "980"),
+            (0x13C2, "970"),
+            (0x1401, "960"),
+            (0x1402, "950"),
+        ] {
+            let c = mk(id, 6144);
+            assert!(c.is_maxwell_sm52(), "{tag} must be sm_52");
+            assert_eq!(c.compute_capability(), Some((5, 2)));
+            assert!(!c.supports_bar1_p2p_hint(), "{tag} must default to Host-AR");
+            assert!(c.arch_label().contains(tag), "label {} missing {tag}", c.arch_label());
+        }
+
+        // sm_50: GTX 750 Ti / 750, Quadro K1200 / K2200 / M2000M, Tesla M10
+        for &(id, tag) in &[
+            (0x1380, "750 Ti"),
+            (0x1381, "750"),
+            (0x13BC, "K1200"),
+            (0x13BA, "K2200"),
+            (0x13B0, "M2000M"),
+            (0x13BD, "M10"),
+        ] {
+            let c = mk(id, 4096);
+            assert!(c.is_maxwell_sm50(), "{tag} must be sm_50");
+            assert!(c.is_maxwell());
+            assert_eq!(c.arch_family(), Some(GpuArchFamily::MaxwellSm50));
+            assert_eq!(c.compute_capability(), Some((5, 0)));
+            assert!(!c.supports_bar1_p2p_hint(), "{tag} must default to Host-AR");
+            assert!(c.arch_label().contains(tag), "label {} missing {tag}", c.arch_label());
+        }
+
+        // Verify Maxwell 0xB06F / Pascal 0xC06F semaphore encoding order matches clb06f.h
+        let mut pb = Vec::new();
+        push_host_sem_release_arch(true, &mut pb, 0x12_3456_7890, 42, true, false);
+        assert_eq!(pb[1], 0x12);
+        assert_eq!(pb[2], 0x3456_7890);
+        assert_eq!(pb[3], 42);
+        assert_eq!(pb[4], 0x2);
+
+        // Verify NVB06F_MEM_OP_C (0x0030) encoding differs from Volta MEM_OP_A (0x0028)
+        let mut mpb = Vec::new();
+        push_mthd(&mut mpb, 0, NVB06F_MEM_OP_C, &[0, 5u32 << 27]);
+        assert_eq!(mpb.len(), 3);
+        assert_eq!(mpb[0] & 0x1FFF, 0x0030 >> 2);
+        assert_eq!(mpb[2], 5u32 << 27);
+    }
+
+    #[test]
+    fn test_pascal_sm60_sm61_and_mining_card_classification() {
+        let mk = |device_id: u16, fb_mib: u64| CardSummary {
+            index: 0,
+            minor: 0,
+            gpu_id: 0x200,
+            vendor_id: 0x10DE,
+            device_id,
+            pci_bus: 1,
+            pci_slot: 0,
+            fb_mib,
+        };
+
+        // sm_60 GP100 (Tesla P100)
+        let p100 = mk(0x15F8, 16384);
+        assert!(p100.is_pascal_sm60());
+        assert!(!p100.is_pascal_sm61());
+        assert!(p100.is_pascal());
+        assert_eq!(p100.arch_kind(), Some(GpuArchKind::PascalSm60));
+        assert_eq!(p100.compute_capability(), Some((6, 0)));
+        assert!(!p100.is_headless_mining_card());
+        assert!(p100.supports_bar1_p2p_hint());
+        assert!(p100.arch_label().contains("P100"));
+
+        // sm_61 consumer GTX 1070 (Ivan's live test card!)
+        let gtx1070 = mk(0x1B81, 8192);
+        assert!(gtx1070.is_pascal_sm61());
+        assert!(gtx1070.is_pascal());
+        assert_eq!(gtx1070.arch_kind(), Some(GpuArchKind::PascalSm61));
+        assert_eq!(gtx1070.compute_capability(), Some((6, 1)));
+        assert!(!gtx1070.is_headless_mining_card());
+        assert!(!gtx1070.supports_bar1_p2p_hint());
+        assert!(gtx1070.arch_label().contains("GTX 1070"));
+
+        // sm_61 datacenter Tesla P40 & P4
+        let p40 = mk(0x1B38, 24576);
+        assert_eq!(p40.compute_capability(), Some((6, 1)));
+        assert!(p40.supports_bar1_p2p_hint());
+        assert!(p40.arch_label().contains("P40"));
+
+        let p4 = mk(0x1BB3, 8192);
+        assert_eq!(p4.compute_capability(), Some((6, 1)));
+        assert!(p4.supports_bar1_p2p_hint());
+
+        // sm_61 headless mining cards (P102-100, P104-100, P106-100, P106-090)
+        for &(id, tag) in &[
+            (0x1B07, "P102-100"),
+            (0x1B87, "P104-100"),
+            (0x1C07, "P106-100"),
+            (0x1C09, "P106-090"),
+        ] {
+            let m = mk(id, 8192);
+            assert!(m.is_pascal_sm61(), "{tag} must be sm_61");
+            assert_eq!(m.compute_capability(), Some((6, 1)));
+            assert!(m.is_headless_mining_card(), "{tag} must be classified as mining card");
+            assert!(!m.supports_bar1_p2p_hint(), "{tag} must default to non-BAR1 Host-AR");
+            assert!(m.arch_label().contains(tag));
+        }
+
+        // Verify Pascal 0xC06F semaphore encoding order (HI at 0x10, LO at 0x14, VAL at 0x18, OP at 0x1C)
+        let mut pb = Vec::new();
+        push_host_sem_release_arch(true, &mut pb, 0x12_3456_7890, 42, true, false);
+        assert_eq!(pb.len(), 5);
+        assert_eq!(pb[1], 0x12); // SEMAPHOREA = HI
+        assert_eq!(pb[2], 0x3456_7890); // SEMAPHOREB = LO
+        assert_eq!(pb[3], 42); // SEMAPHOREC = PAYLOAD
+        assert_eq!(pb[4], 0x2); // SEMAPHORED = RELEASE | WFI_EN(0) | 16BYTE(0)
+    }
+
+    #[test]
+    fn test_turing_sm75_pci_ids_and_cmp90hx_exclusion() {
+        let mk = |device_id: u16, fb_mib: u64| CardSummary {
+            index: 0,
+            minor: 0,
+            gpu_id: 0x300,
+            vendor_id: 0x10DE,
+            device_id,
+            pci_bus: 1,
+            pci_slot: 0,
+            fb_mib,
+        };
+        for &(id, fb, tag, bar1, mining) in &[
+            (0x1EB8, 16384, "Tesla T4", true, false),
+            (0x1E04, 11264, "RTX 2080 Ti", false, false),
+            (0x1E07, 22528, "RTX 2080 Ti", false, false), // 22 GB mod keeps 0x1E04/0x1E07
+            (0x1F08, 6144, "RTX 2060", false, false),
+            (0x1F03, 12288, "RTX 2060 12GB", false, false),
+            (0x1F02, 8192, "RTX 2070", false, false),
+            (0x1E87, 8192, "RTX 2080", false, false),
+            (0x1EB1, 8192, "Quadro RTX 4000", true, false),
+            (0x1EB0, 16384, "Quadro RTX 5000", true, false),
+            (0x1E30, 49152, "Quadro RTX 6000/8000", true, false),
+            (0x1E02, 24576, "TITAN RTX", true, false),
+            (0x2189, 6144, "CMP 30HX", false, true),
+            (0x1F0B, 8192, "CMP 40HX", false, true),
+            (0x1E09, 10240, "CMP 50HX", false, true),
+        ] {
+            let c = mk(id, fb);
+            assert!(c.is_turing(), "{tag} (0x{id:04x}) must be Turing sm_75");
+            assert_eq!(c.arch_family(), Some(GpuArchFamily::TuringSm75));
+            assert_eq!(c.arch_kind(), None, "legacy 4-arch kind must exclude Turing");
+            assert_eq!(c.compute_capability(), Some((7, 5)));
+            assert_eq!(c.supports_bar1_p2p_hint(), bar1, "{tag} bar1 hint mismatch");
+            assert_eq!(c.is_headless_mining_card(), mining, "{tag} mining flag mismatch");
+            assert!(c.arch_label().contains(tag), "label {} missing {tag}", c.arch_label());
+        }
+        // CMP 90HX (0x220D) is Ampere GA102 (sm_86), MUST NOT be classified as Turing sm_75!
+        let cmp90 = mk(0x220D, 10240);
+        assert!(!cmp90.is_turing());
+        assert_eq!(cmp90.arch_family(), Some(GpuArchFamily::AmpereSm86));
+        assert!(cmp90.arch_label().contains("sm_86"));
+    }
+
+    #[test]
+    fn test_ada_sm89_pci_id_and_p2p_classification() {
+        let mk = |device_id: u16, fb_mib: u64| CardSummary {
+            index: 0,
+            minor: 0,
+            gpu_id: 0x300,
+            vendor_id: 0x10DE,
+            device_id,
+            pci_bus: 2,
+            pci_slot: 0,
+            fb_mib,
+        };
+
+        let rtx4090 = mk(0x2684, 24576);
+        assert!(rtx4090.is_ada());
+        assert!(!rtx4090.is_blackwell());
+        assert!(!rtx4090.is_pascal());
+        assert_eq!(rtx4090.arch_family(), Some(GpuArchFamily::AdaSm89));
+        assert_eq!(rtx4090.arch_kind(), None); // legacy projection untouched for qwen35_engine.rs
+        assert_eq!(rtx4090.compute_capability(), Some((8, 9)));
+        assert!(!rtx4090.supports_bar1_p2p_hint());
+        assert!(rtx4090.arch_label().contains("4090"));
+
+        let rtx4060 = mk(0x2882, 8192);
+        assert!(rtx4060.is_ada());
+        assert_eq!(rtx4060.compute_capability(), Some((8, 9)));
+        assert!(!rtx4060.supports_bar1_p2p_hint());
+        assert!(rtx4060.arch_label().contains("4060"));
+
+        let l40s = mk(0x26B9, 49152);
+        assert!(l40s.is_ada());
+        assert!(l40s.supports_bar1_p2p_hint());
+        assert!(l40s.arch_label().contains("L40S"));
+
+        let l4 = mk(0x27B8, 24576);
+        assert!(l4.is_ada());
+        assert!(l4.supports_bar1_p2p_hint());
+        assert!(l4.arch_label().contains("L4"));
+
+        let rtx6000 = mk(0x26B1, 49152);
+        assert!(rtx6000.is_ada());
+        assert!(rtx6000.supports_bar1_p2p_hint());
+        assert!(rtx6000.arch_label().contains("6000 Ada"));
+
+        assert_eq!(sm_version_to_qmd_sass_version(0x809), 0x89);
     }
 }

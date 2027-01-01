@@ -30,6 +30,8 @@ use dyalith_sampling::univer_caltree::{
     resolve_cont_batch_dspark_enabled, resolve_pctree_enabled, resolve_univer_enabled,
 };
 use dyalith_formats::safetensors::SafeTensorsSet;
+use dyalith_spec::mtp_draft::PrunedDraftVocab;
+use dyalith_spec::zero_entropy_spec::MarginProtection;
 
 use super::constants::{
     DSPARK_BLOCK, DSPARK_EXPERTS, EXACT_MOE_MAX_M, GATE_SEM_SYSMEM_OFF, HIDDEN_DIM, MOE_INTER,
@@ -37,6 +39,7 @@ use super::constants::{
 };
 use super::planners::resolve_effective_pf_max_c;
 use super::scratch::{PrefillBufGpu, ScratchGpu, TqShardedIndexGpu};
+use super::turbo_spec::{Ds4TurboFlags, build_ds4_pruned_draft_vocab};
 use super::weight_loader::{
     CmdList, DSparkMtpGpu, LayerWeightsGpu, alloc_up, load_bf16_rows, load_block_weights, load_dspark_mtp,
 };
@@ -581,6 +584,10 @@ pub(super) struct RankCtx {
     pub(super) async_dspark_tracker: AsyncDsparkPrefireTracker,
     /// PR #46: 2-Stage Certified Block-Max GPU DSA Indexer (`VOLTA_CERT_GPU_INDEXER=1|0`, `0` false negatives!).
     pub(super) cert_gpu_indexer_enabled: bool,
+    /// Track 9 (`ds4_engine` Turbo Pass): runtime feature toggles, `MarginProtection`, and optional `PrunedDraftVocab`.
+    pub(super) turbo_flags: Ds4TurboFlags,
+    pub(super) margin_protection: MarginProtection,
+    pub(super) pruned_draft_vocab: Option<PrunedDraftVocab>,
     /// PR #38: Per-superchunk inline CED dead-prefix tokens skipped & Xeon CPU-split cold expert count.
     pub(super) last_pf_inline_ced_skipped_toks: usize,
     pub(super) last_pf_cpu_split_experts: usize,
@@ -764,6 +771,8 @@ impl RankCtx {
         shield_countersteer: Option<Arc<FocusSteerVectors>>,
         shield_countersteer_scale: f32,
         shield_probe: Option<Arc<dyalith_shield::ShieldProbePack>>,
+        mtp_pruned_vocab: Option<usize>,
+        margin_protection: MarginProtection,
         tq_archives: Vec<Arc<TurboQuant4mArchive>>,
         cpu_pool: Arc<SharedCpuMoePool>,
         weights_arc: Arc<SafeTensorsSet>,
@@ -1189,6 +1198,27 @@ impl RankCtx {
         let pctree_enabled = resolve_pctree_enabled();
         let async_dspark_enabled = resolve_async_dspark_enabled();
         let cert_gpu_indexer_enabled = resolve_cert_gpu_indexer_enabled();
+        let turbo_flags = Ds4TurboFlags::from_env(mtp_pruned_vocab);
+        let pruned_draft_vocab =
+            build_ds4_pruned_draft_vocab(VOCAB_SIZE, turbo_flags.mtp_pruned_vocab, None);
+        if rank == 0 {
+            let pv_desc = match &pruned_draft_vocab {
+                Some(pv) => format!(
+                    "{}/{} ({:.2}x)",
+                    pv.draft_vocab_size(),
+                    pv.full_vocab_size(),
+                    pv.compression_ratio()
+                ),
+                None => format!("full({VOCAB_SIZE})"),
+            };
+            println!(
+                "  [DS4-TURBO] Track 9 active: fused_kernels={}, zero_entropy={}, b8_verify={}, mtp_pruned_vocab={}",
+                turbo_flags.fused_kernels,
+                turbo_flags.zero_entropy,
+                turbo_flags.b8_verify,
+                pv_desc
+            );
+        }
 
         let slots: Vec<KvSlotSnapshot> = (0..parallel.max(1)).map(KvSlotSnapshot::empty).collect();
         let async_pack_on = std::env::var("VOLTA_ASYNC_PACK").map(|v| v != "0").unwrap_or(true);
@@ -1496,6 +1526,9 @@ impl RankCtx {
             async_dspark_enabled,
             async_dspark_tracker: AsyncDsparkPrefireTracker::default(),
             cert_gpu_indexer_enabled,
+            turbo_flags,
+            margin_protection,
+            pruned_draft_vocab,
             last_pf_inline_ced_skipped_toks: 0,
             last_pf_cpu_split_experts: 0,
             cmd: CmdList::new(),

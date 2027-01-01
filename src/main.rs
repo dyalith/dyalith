@@ -48,14 +48,14 @@ fn run_probe(gpu: Option<usize>) -> Result<(), String> {
             c.arch_label()
         );
     }
-    let mut dev = VoltaDevice::open_any(gpu)?;
+    let mut dev = VoltaDevice::open_any_with_maxwell(gpu)?;
     let (u_cls, g_cls, c_cls, d_cls) = dev.rm_classes();
     println!(
-        "[OK] Opened /dev/nvidia{} ({}) | driver=R{} | arch={:?} | sm_version=0x{:x} sass=0x{:02x} SMs={} | dual_ce={} | classes: usermode=0x{:04X} gpfifo=0x{:04X} compute=0x{:04X} dma=0x{:04X}",
+        "[OK] Opened /dev/nvidia{} ({}) | driver=R{} | family={:?} | sm_version=0x{:x} sass=0x{:02x} SMs={} | dual_ce={} | classes: usermode=0x{:04X} gpfifo=0x{:04X} compute=0x{:04X} dma=0x{:04X}",
         dev.card.minor,
         dev.card.arch_label(),
         dev.driver_major(),
-        dev.arch(),
+        dev.family(),
         dev.sm_version(),
         dev.sass_version(),
         dev.sm_count(),
@@ -2133,11 +2133,29 @@ fn main() {
                 "  --ds4-gen                    Run single-prompt or interactive CLI generation\n",
                 "  --budget                     Print JSON VRAM/RAM budget plan for the given config\n",
                 "  --audit-sass                 Run static Volta sm_70 SASS verifier (zero CUDA/nvdisasm)\n",
+                "  --audit-sass-sm50            Run static Maxwell GM107/GM108 sm_50 SASS verifier\n",
+                "  --audit-sass-sm52            Run static Maxwell GM200/204/206 sm_52 SASS verifier\n",
+                "  --audit-sass-sm60            Run static Pascal GP100 sm_60 (Tesla P100) SASS verifier\n",
+                "  --audit-sass-sm61            Run static Pascal GP102/104/106 sm_61 SASS verifier\n",
+                "  --audit-sass-sm80            Run static Ampere GA100 sm_80 (A100/CMP 170HX) SASS verifier\n",
+                "  --audit-sass-sm86            Run static Ampere GA102..107 sm_86 (RTX 3090/A6000/A40) SASS verifier\n",
+                "  --audit-sass-sm89            Run static Ada Lovelace sm_89 SASS verifier (zero CUDA/nvdisasm)\n",
                 "  --audit-sass-sm120           Run static Blackwell sm_120a SASS verifier (zero CUDA/nvdisasm)\n",
+                "  --verify-maxwell             Run live-silicon Maxwell sm_50/sm_52 verification & BW bench\n",
+                "  --verify-pascal              Run live-silicon Pascal sm_60/sm_61 verification & BW bench\n",
+                "  --verify-ampere              Run Ampere sm_80/sm_86 audit + live-silicon verification suite\n",
+                "  --verify-ada                 Run live-silicon Ada Lovelace sm_89 verification (RTX 4090/4060/L40S)\n",
                 "  --sm120-suite                Run live Blackwell sm_120a Tensor Core suite (IMMA/HMMA/OMMA MXFP4)\n",
                 "  --sm120-ops                  Run live Blackwell sm_120a inference primitives & GDDR7 bandwidth suite\n",
                 "  --sm120-infer-bench          Run live Blackwell sm_120a GQA Transformer verify & 32L Llama-3-8B bench\n",
                 "  --sm120-qwen35 <GGUF>        Run real Qwen3.5 GGUF generation & tg128 benchmark on Blackwell (0 CUDA)\n",
+                "  --qwen35 <PATH>              Run multi-GPU TP Qwen3.5 (GGUF or SafeTensors) on Volta sm_70 or Blackwell sm_120a\n",
+                "  --qwen35-verify              Run live Volta sm_70 silicon verification for all 20 Qwen3.5 SASS kernels\n",
+                "  --qwen35moe <PATH>           Run multi-GPU TP Qwen3.5-MoE / Qwen4Exp / Qwen3-MoE on Volta sm_70\n",
+                "  --verify-qwen35moe           Run live Volta sm_70 silicon verification for MoE / Qwen4Exp / Dense GQA kernels\n",
+                "  --verify-ds4-turbo           Run pure-CPU Track 9 DeepSeek-V4.1-Flash Turbo verification gates\n",
+                "  --mtp-pruned-vocab <N>       Optional pruned MTP draft vocab size (0 = full 129280 vocab)\n",
+                "  --dense-gqa <PATH>           Run multi-GPU TP Dense GQA (Qwen3 / Qwen2.5 / Llama-3 / Mistral) on Volta sm_70\n",
                 "  --probe                      Enumerate GPUs directly via /dev/nvidiactl\n",
                 "  --print-systemd-unit         Print a ready-to-install systemd --user unit\n",
                 "  --export-cubin <PATH>        Emit standalone sm_70 ELF64 .cubin (zero ptxas)\n",
@@ -2147,10 +2165,13 @@ fn main() {
                 "Common Options:\n",
                 "  --config <PATH>              Load JSON server/engine config\n",
                 "  --preset <NAME>              sre-1m | code-fast | research-10m | mxfp4-strict\n",
+                "  --model <PATH>               Path to GGUF file or model directory (alias for --model-dir)\n",
                 "  --model-dir <DIR>            Path to SafeTensors or Maya-S GGUF model directory\n",
                 "  --gpus <LIST>                Comma-separated GPU indices (e.g. 0,1,2,3)\n",
                 "  --host <ADDR> --port <PORT>  HTTP bind host and port (default: 127.0.0.1:8091)\n",
                 "  --max-context <N>            Context length in tokens (native 1M; >1M uses YaRN)\n",
+                "  --kv-mode <MODE>             auto | fp32 | k8v4 | sealkv4 (default: auto)\n",
+                "  --embd-mmap <MODE>           auto | on | off disk-mmap embeddings (default: auto)\n",
                 "  --kv-format <FMT>            fp4 | turboquant | int8 | fp16\n",
                 "  --parallel <N>               Concurrent KV slots\n",
                 "  --reasoning-effort <LVL>     none | low | medium | high | max | 1..100\n",
@@ -2192,6 +2213,10 @@ fn main() {
     let mut save_config_path: Option<String> = None;
     let mut stream_out = false;
     let mut interactive_repl = false;
+    let mut raw_prompt = false;
+    let mut bench_tg: usize = 128;
+    let mut bench_pp: Vec<usize> = Vec::new();
+    let mut explicit_gpus = false;
     let mut prompt_text = "Explain how NVIDIA Volta Tensor Cores work in 2 clear sentences.".to_string();
 
     let next_arg = |args: &[String], i: &mut usize, flag: &str| -> String {
@@ -2267,6 +2292,7 @@ fn main() {
             "--pr45-verify" => mode = "pr45-verify".into(),
             "--pr46-verify" => mode = "pr46-verify".into(),
             "--pr52-verify" => mode = "pr52-verify".into(),
+            "--verify-ds4-turbo" => mode = "verify-ds4-turbo".into(),
             "--replay-experts" => {
                 mode = "replay-experts".into();
                 save_config_path = Some(next_arg(&args, &mut i, "--replay-experts"));
@@ -2276,13 +2302,58 @@ fn main() {
                 dump_path = next_arg(&args, &mut i, "--replay-tree");
             }
             "--audit-sass" => mode = "audit-sass".into(),
+            "--audit-sass-sm50" => mode = "audit-sass-sm50".into(),
+            "--audit-sass-sm52" => mode = "audit-sass-sm52".into(),
+            "--audit-sass-sm60" => mode = "audit-sass-sm60".into(),
+            "--audit-sass-sm61" => mode = "audit-sass-sm61".into(),
+            "--audit-sass-sm75" => mode = "audit-sass-sm75".into(),
+            "--audit-sass-sm80" => mode = "audit-sass-sm80".into(),
+            "--audit-sass-sm86" => mode = "audit-sass-sm86".into(),
+            "--audit-sass-sm89" => mode = "audit-sass-sm89".into(),
             "--audit-sass-sm120" => mode = "audit-sass-sm120".into(),
+            "--verify-maxwell" => mode = "verify-maxwell".into(),
+            "--verify-pascal" => mode = "verify-pascal".into(),
+            "--verify-turing" => mode = "verify-turing".into(),
+            "--export-sm75-cubin" => {
+                mode = "export-sm75-cubin".into();
+                dump_path = next_arg(&args, &mut i, "--export-sm75-cubin");
+            }
+            "--verify-ampere" => mode = "verify-ampere".into(),
+            "--verify-ada" => mode = "verify-ada".into(),
             "--sm120-suite" => mode = "sm120-suite".into(),
             "--sm120-ops" => mode = "sm120-ops".into(),
             "--sm120-infer-bench" => mode = "sm120-infer-bench".into(),
             "--sm120-qwen35" => {
                 mode = "sm120-qwen35".into();
                 dump_path = next_arg(&args, &mut i, "--sm120-qwen35");
+            }
+            "--qwen35" => {
+                mode = "qwen35".into();
+                dump_path = next_arg(&args, &mut i, "--qwen35");
+            }
+            "--qwen35-verify" => mode = "qwen35-verify".into(),
+            "--qwen35moe" => {
+                mode = "qwen35moe".into();
+                dump_path = next_arg(&args, &mut i, "--qwen35moe");
+            }
+            "--verify-qwen35moe" | "--qwen35moe-verify" => mode = "verify-qwen35moe".into(),
+            "--dense-gqa" => {
+                mode = "dense-gqa".into();
+                dump_path = next_arg(&args, &mut i, "--dense-gqa");
+            }
+            "--raw" => raw_prompt = true,
+            "--bench-tg" => {
+                let v = next_arg(&args, &mut i, "--bench-tg");
+                bench_tg = v.parse().expect("invalid --bench-tg");
+            }
+            "--bench-pp" => {
+                let v = next_arg(&args, &mut i, "--bench-pp");
+                for part in v.split(',') {
+                    let s = part.trim();
+                    if !s.is_empty() {
+                        bench_pp.push(s.parse().expect("invalid --bench-pp"));
+                    }
+                }
             }
             "--pr6-prof" => mode = "pr6-prof".into(),
             "--pr7-live-bench" => mode = "pr7-live-bench".into(),
@@ -2299,11 +2370,17 @@ fn main() {
             "--save-config" => {
                 save_config_path = Some(next_arg(&args, &mut i, "--save-config"));
             }
+            "--gpus" => {
+                explicit_gpus = true;
+                if !has_inline {
+                    let _ = next_arg(&args, &mut i, flag);
+                }
+            }
             // Value-taking MayaConfig flags already parsed by two-pass `parse_maya_cli_two_pass`
             "--config" | "--preset" | "--host" | "--port" | "--api-key" | "--cors-origins"
-            | "--brain-dir" | "--gpus" | "--layers" | "--parallel" | "--kv-shadow-ram-gib"
-            | "--system-prefix-cache-mib" | "--max-seq"
-            | "--max-context" | "--yarn-factor" | "--kv-format" | "--expert-slots"
+            | "--brain-dir" | "--layers" | "--parallel" | "--kv-shadow-ram-gib"
+            | "--system-prefix-cache-mib" | "--prefix-cache-dir" | "--mtp-pruned-vocab" | "--max-seq"
+            | "--max-context" | "--yarn-factor" | "--kv-mode" | "--embd-mmap" | "--kv-format" | "--expert-slots"
             | "--vram-reserve-mib" | "--prewarm" | "--ram-margin-gb" | "--dspark-conf"
             | "--coupled-draft-temp"
             | "--prefill-chunk" | "--candidate-mult" | "--dsa-recency-eps" | "--recency-eps"
@@ -2314,7 +2391,7 @@ fn main() {
             | "--reasoning-effort" | "--max-new" | "--max-tokens"
             | "--temp" | "--temperature" | "--top-p" | "--top-k" | "--min-p"
             | "--repeat-penalty" | "--repetition-penalty" | "--presence-penalty"
-            | "--frequency-penalty" | "--seed" | "--stop" | "--model-dir" => {
+            | "--frequency-penalty" | "--seed" | "--stop" | "--model-dir" | "--model" => {
                 if !has_inline {
                     let _ = next_arg(&args, &mut i, flag);
                 }
@@ -2455,17 +2532,143 @@ fn main() {
         "pr45-verify" => volta_tc_nocuda::pr45_verify::run_pr45_verify(gpu),
         "pr46-verify" => volta_tc_nocuda::pr46_verify::run_pr46_verify(gpu),
         "pr52-verify" => volta_tc_nocuda::pr52_verify::run_pr52_verify(),
+        "verify-ds4-turbo" => volta_tc_nocuda::ds4_turbo_verify::run_verify_ds4_turbo(),
         "replay-experts" => match save_config_path.as_deref() {
             Some(p) => volta_tc_nocuda::pr40_verify::run_replay_experts(p, 6_332),
             None => Err("missing path for --replay-experts".to_string()),
         },
         "replay-tree" => volta_tc_nocuda::pr42_verify::run_replay_tree(&dump_path),
         "audit-sass" => volta_tc_nocuda::audit_sass::run_audit_sass_cli(),
+        "audit-sass-sm50" => volta_tc_nocuda::pascal_verify::run_audit_sass_sm50_cli(),
+        "audit-sass-sm52" => volta_tc_nocuda::pascal_verify::run_audit_sass_sm52_cli(),
+        "audit-sass-sm60" => volta_tc_nocuda::pascal_verify::run_audit_sass_sm60_cli(),
+        "audit-sass-sm61" => volta_tc_nocuda::pascal_verify::run_audit_sass_sm61_cli(),
+        "audit-sass-sm75" => volta_tc_nocuda::turing_verify::run_audit_sass_sm75_cli(),
+        "audit-sass-sm80" => volta_tc_nocuda::ampere_verify::run_audit_sass_sm80_cli(),
+        "audit-sass-sm86" => volta_tc_nocuda::ampere_verify::run_audit_sass_sm86_cli(),
+        "audit-sass-sm89" => volta_tc_nocuda::ada_verify::run_audit_sass_sm89_cli(),
         "audit-sass-sm120" => volta_tc_nocuda::sm120_bench::run_audit_sass_sm120_cli(),
+        "verify-maxwell" => volta_tc_nocuda::pascal_verify::run_verify_maxwell(gpu),
+        "verify-pascal" => volta_tc_nocuda::pascal_verify::run_verify_pascal(gpu),
+        "verify-turing" => volta_tc_nocuda::turing_verify::run_verify_turing(gpu),
+        "export-sm75-cubin" => volta_tc_nocuda::turing_verify::run_export_sm75_cubin_cli(&dump_path),
+        "verify-ampere" => volta_tc_nocuda::ampere_verify::run_verify_ampere(gpu),
+        "verify-ada" => volta_tc_nocuda::ada_verify::run_verify_ada(gpu),
         "sm120-suite" => volta_tc_nocuda::sm120_bench::run_sm120_suite(gpu, iters),
         "sm120-ops" => volta_tc_nocuda::sm120_bench::run_sm120_ops_suite(gpu, iters),
         "sm120-infer-bench" => volta_tc_nocuda::sm120_bench::run_sm120_infer_bench(gpu, iters),
         "sm120-qwen35" => volta_tc_nocuda::sm120_bench::run_sm120_qwen35(gpu, &dump_path, &prompt_text, maya.default_sampling.max_tokens),
+        "qwen35-verify" => volta_tc_nocuda::qwen35_verify::run_qwen35_sm70_kernel_verify(gpu),
+        "verify-qwen35moe" => volta_tc_nocuda::qwen35moe_verify::run_qwen35moe_sm70_kernel_verify(gpu),
+        "qwen35moe" => {
+            let gpu_slice_owned: Option<Vec<usize>> = if explicit_gpus {
+                Some(maya.gpus.clone())
+            } else if let Some(g) = gpu {
+                Some(vec![g])
+            } else {
+                None
+            };
+            let max_seq = maya.max_context.clamp(1024, 16_384);
+            volta_tc_nocuda::qwen35moe_verify::run_qwen35moe_cli(
+                gpu_slice_owned.as_deref(),
+                &dump_path,
+                &prompt_text,
+                maya.default_sampling.max_tokens,
+                &maya.default_sampling,
+                raw_prompt,
+                bench_tg,
+                &bench_pp,
+                max_seq,
+            )
+        }
+        "dense-gqa" => {
+            let gpu_slice_owned: Option<Vec<usize>> = if explicit_gpus {
+                Some(maya.gpus.clone())
+            } else if let Some(g) = gpu {
+                Some(vec![g])
+            } else {
+                None
+            };
+            let max_seq = maya.max_context.clamp(1024, 16_384);
+            volta_tc_nocuda::qwen35moe_verify::run_dense_gqa_cli(
+                gpu_slice_owned.as_deref(),
+                &dump_path,
+                &prompt_text,
+                maya.default_sampling.max_tokens,
+                &maya.default_sampling,
+                raw_prompt,
+                bench_tg,
+                max_seq,
+            )
+        }
+        "qwen35" => {
+            let gpu_slice_owned: Option<Vec<usize>> = if explicit_gpus {
+                Some(maya.gpus.clone())
+            } else if let Some(g) = gpu {
+                Some(vec![g])
+            } else {
+                None
+            };
+            let target_is_maxwell_or_pascal = enumerate_cards().ok().map(|cards| {
+                if let Some(ref gs) = gpu_slice_owned {
+                    gs.first()
+                        .and_then(|&g| cards.iter().find(|c| c.minor as usize == g || c.index == g))
+                        .map(|c| c.is_maxwell_or_pascal())
+                        .unwrap_or(false)
+                } else {
+                    cards.iter().any(|c| c.is_maxwell_or_pascal())
+                        && !cards.iter().any(|c| c.is_volta() || c.is_blackwell())
+                }
+            }).unwrap_or(false);
+            let target_is_turing = enumerate_cards().ok().map(|cards| {
+                if let Some(ref gs) = gpu_slice_owned {
+                    gs.first()
+                        .and_then(|&g| cards.iter().find(|c| c.minor as usize == g || c.index == g))
+                        .map(|c| c.is_turing())
+                        .unwrap_or(false)
+                } else {
+                    cards.iter().any(|c| c.is_turing())
+                        && !cards.iter().any(|c| c.is_volta() || c.is_blackwell())
+                }
+            }).unwrap_or(false);
+            if target_is_turing {
+                let req_g = gpu_slice_owned.as_deref().and_then(|s| s.first().copied());
+                volta_tc_nocuda::turing_verify::run_turing_qwen35_cli(
+                    req_g,
+                    &dump_path,
+                    &prompt_text,
+                    maya.default_sampling.max_tokens,
+                    bench_tg,
+                    maya.max_context,
+                )
+            } else if target_is_maxwell_or_pascal {
+                let req_g = gpu_slice_owned.as_deref().and_then(|s| s.first().copied());
+                volta_tc_nocuda::pascal_verify::run_pascal_qwen35_cli(
+                    req_g,
+                    &dump_path,
+                    &prompt_text,
+                    maya.default_sampling.max_tokens,
+                    bench_tg,
+                    maya.max_context,
+                    false,
+                    maya.kv_cache_mode,
+                    maya.embd_mmap_mode,
+                )
+            } else {
+                let max_seq = maya.max_context.clamp(1024, 262_144);
+                volta_tc_nocuda::qwen35_verify::run_qwen35_cli(
+                    gpu_slice_owned.as_deref(),
+                    &dump_path,
+                    &prompt_text,
+                    maya.default_sampling.max_tokens,
+                    &maya.default_sampling,
+                    raw_prompt,
+                    bench_tg,
+                    &bench_pp,
+                    max_seq,
+                )
+            }
+        }
         "pr6-prof" => volta_tc_nocuda::ds4_bench::run_pr6_prof(gpu),
         "pr7-live-bench" => volta_tc_nocuda::ds4_bench::run_pr7_live_bench(&maya),
         "pr7-numa-bench" => volta_tc_nocuda::ds4_bench::run_pr7_numa_bench(),
@@ -2490,7 +2693,65 @@ fn main() {
             Ok(())
         })(),
         "serve" => volta_tc_nocuda::server::run_http_server(maya),
-        "bench" => volta_tc_nocuda::ds4_bench::run_ds4_bench_export(&maya, bench_out.as_deref()),
+        "bench" => {
+            let is_qwen35_model = matches!(
+                dyalith_formats::qwen35_loader::detect_model_arch(&maya.model_dir),
+                Ok(dyalith_formats::qwen35_loader::DetectedModelArch::Qwen35)
+            );
+            let target_is_maxwell_or_pascal = enumerate_cards()
+                .ok()
+                .map(|cards| {
+                    let sel = gpu.or_else(|| {
+                        if explicit_gpus {
+                            maya.gpus.first().copied()
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some(g) = sel {
+                        cards
+                            .iter()
+                            .find(|c| c.minor as usize == g || c.index == g)
+                            .map(|c| c.is_maxwell_or_pascal())
+                            .unwrap_or(false)
+                    } else {
+                        cards.iter().any(|c| c.is_maxwell_or_pascal())
+                            && !cards.iter().any(|c| c.is_volta() || c.is_blackwell())
+                    }
+                })
+                .unwrap_or(false);
+            if is_qwen35_model && target_is_maxwell_or_pascal {
+                let req_g = gpu.or_else(|| {
+                    if explicit_gpus {
+                        maya.gpus.first().copied()
+                    } else {
+                        None
+                    }
+                });
+                volta_tc_nocuda::pascal_verify::run_pascal_qwen35_cli(
+                    req_g,
+                    &maya.model_dir,
+                    &prompt_text,
+                    maya.default_sampling.max_tokens,
+                    bench_tg,
+                    maya.max_context,
+                    true,
+                    maya.kv_cache_mode,
+                    maya.embd_mmap_mode,
+                )
+            } else if let Some(res) =
+                volta_tc_nocuda::qwen35moe_verify::run_modular_bench_if_applicable(
+                    &maya,
+                    explicit_gpus,
+                    bench_tg,
+                    bench_out.as_deref(),
+                )
+            {
+                res
+            } else {
+                volta_tc_nocuda::ds4_bench::run_ds4_bench_export(&maya, bench_out.as_deref())
+            }
+        }
         "budget" => {
             let gpu_mib = enumerate_cards()
                 .ok()

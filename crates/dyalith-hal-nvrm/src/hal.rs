@@ -127,8 +127,12 @@ impl GpuHal for VoltaDevice {
 
     #[inline]
     fn control_plane(&self) -> ControlPlaneKind {
-        if self.is_blackwell() {
+        if self.is_blackwell() || self.is_turing() || self.is_ampere() || self.is_ada() {
             ControlPlaneKind::OpenRmGsp
+        } else if self.is_maxwell() {
+            ControlPlaneKind::ProprietaryRmMaxwell
+        } else if self.is_pascal() {
+            ControlPlaneKind::ProprietaryRmPascal
         } else {
             ControlPlaneKind::ProprietaryRmVolta
         }

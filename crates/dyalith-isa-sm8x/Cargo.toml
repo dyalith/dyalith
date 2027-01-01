@@ -1,0 +1,11 @@
+[package]
+name = "dyalith-isa-sm8x"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Pure-Rust NVIDIA Ampere (sm_80 GA100 & sm_86 GA102/GA103/GA104/GA106/GA107) 128-bit SASS assembler, ELF64 cubin emitter, static verifier, and inference kernels (0 external crates)"
+
+[dependencies]
+dyalith-core.workspace = true

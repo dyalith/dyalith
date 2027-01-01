@@ -2575,7 +2575,34 @@ fn handle_connection(mut stream: TcpStream, engine: Arc<Ds4Engine>) {
 
 /// Boot the persistent 4× Volta `Ds4Engine` and run the multi-threaded HTTP/1.1 + SSE server
 /// with graceful `SIGTERM`/`SIGINT` drain and atomic `"VTKV0001"` `/dev/shm` KV auto-persist!
+/// Auto-detects Qwen3.5 GGUF/SafeTensors models and routes them to `qwen35_server` without
+/// touching the DeepSeek-V4.1-Flash hot path.
 pub fn run_http_server(cfg: MayaConfig) -> Result<(), String> {
+    if let Ok(arch) = dyalith_formats::qwen35moe_loader::detect_modular_arch(&cfg.model_dir) {
+        if arch == dyalith_formats::qwen35_loader::DetectedModelArch::Qwen35 {
+            if let Ok(cards) = enumerate_cards() {
+                let target_is_maxwell_or_pascal = cfg
+                    .gpus
+                    .first()
+                    .and_then(|&g| cards.iter().find(|c| c.minor as usize == g || c.index == g))
+                    .map(|c| c.is_maxwell_or_pascal())
+                    .unwrap_or_else(|| {
+                        cards.iter().any(|c| c.is_maxwell_or_pascal())
+                            && !cards.iter().any(|c| c.is_volta() || c.is_blackwell())
+                    });
+                if target_is_maxwell_or_pascal {
+                    return crate::qwen35_pascal_server::run_qwen35_pascal_http_server(cfg);
+                }
+            }
+            return crate::qwen35_server::run_qwen35_http_server(cfg);
+        }
+        if dyalith_formats::qwen35moe_loader::is_qwen35moe_arch(&arch) {
+            return crate::qwen35moe_server::run_qwen35moe_http_server(cfg);
+        }
+        if dyalith_formats::dense_gqa_loader::is_dense_gqa_arch(&arch) {
+            return crate::qwen35moe_server::run_dense_gqa_http_server(cfg);
+        }
+    }
     install_graceful_shutdown_handlers();
     let bind_addr = format!("{}:{}", cfg.host, cfg.port);
     println!(

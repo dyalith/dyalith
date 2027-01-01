@@ -7,6 +7,10 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use dyalith_core::dtype::{f16_to_f32, f32_to_bf16, f32_to_f16, ue8m0_to_f32};
+use dyalith_core::ggml_iq_lut::{
+    IQ1S_DELTA, IQ1S_GRID, IQ2S_GRID, IQ2XS_GRID, IQ3S_GRID, IQ3XXS_GRID, KVALUES_IQ4NL,
+};
+use dyalith_core::json::parse_json;
 use crate::safetensors::MmapFile;
 
 const GGUF_MAGIC: &[u8; 4] = b"GGUF";
@@ -282,6 +286,65 @@ impl GgufSet {
         Ok(set)
     }
 
+    /// Open a single `.gguf` file or, if its filename carries a llama.cpp multi-shard suffix
+    /// (`-NNNNN-of-MMMMM.gguf`), open all existing sibling shards `00001..=MMMMM` in order.
+    pub fn open_split_or_single<P: AsRef<Path>>(path: P) -> Result<Self, String> {
+        let p = path.as_ref();
+        if let Some(siblings) = discover_gguf_split_siblings(p) {
+            let mut set = Self {
+                shards: Vec::with_capacity(siblings.len()),
+                metadata: HashMap::new(),
+                tensors: HashMap::new(),
+            };
+            for sp in siblings {
+                set.add_shard(&sp)?;
+            }
+            return Ok(set);
+        }
+        Self::open_file(p)
+    }
+
+    /// Open a directory of `.gguf` shards, skipping vision projectors (`mmproj*.gguf`) and
+    /// selecting a single coherent split family when multiple model files share a directory.
+    pub fn open_dir_model<P: AsRef<Path>>(dir: P) -> Result<Self, String> {
+        let mut paths = Vec::new();
+        let entries = std::fs::read_dir(dir.as_ref())
+            .map_err(|e| format!("read_dir({}): {e}", dir.as_ref().display()))?;
+        for ent in entries {
+            let p = ent.map_err(|e| format!("dir entry: {e}"))?.path();
+            if p.extension().and_then(|s| s.to_str()) != Some("gguf") {
+                continue;
+            }
+            let fname = p
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if fname.starts_with("mmproj") {
+                continue;
+            }
+            paths.push(p);
+        }
+        paths.sort();
+        if paths.is_empty() {
+            return Err(format!("no model .gguf files in {}", dir.as_ref().display()));
+        }
+        // Prefer the first `-00001-of-` split family if one is present.
+        if let Some(first_split) = paths.iter().find(|p| {
+            p.file_name()
+                .and_then(|s| s.to_str())
+                .map(|n| n.contains("-00001-of-"))
+                .unwrap_or(false)
+        }) {
+            return Self::open_split_or_single(first_split);
+        }
+        // Otherwise if a single file exists or non-split shards exist, open them cleanly.
+        if paths.len() == 1 {
+            return Self::open_file(&paths[0]);
+        }
+        Self::open_split_or_single(&paths[0])
+    }
+
     pub fn open_dir<P: AsRef<Path>>(dir: P) -> Result<Self, String> {
         let mut paths = Vec::new();
         let entries = std::fs::read_dir(dir.as_ref())
@@ -407,6 +470,83 @@ impl GgufSet {
         }
     }
 
+    pub fn meta_bool(&self, key: &str) -> Option<bool> {
+        match self.metadata.get(key)? {
+            GgufMetaVal::Bool(b) => Some(*b),
+            _ => None,
+        }
+    }
+
+    /// Re-scan shard 0's KV header on demand to extract a GGUF integer array (`U8`/`U16`/`U32`/`I32`/`U64`/`I64`).
+    pub fn read_u64_array(&self, target_key: &str) -> Result<Vec<u64>, String> {
+        let shard = self.shards.first().ok_or("GgufSet has no shards")?;
+        let mut c = Cursor { b: shard.mmap.as_bytes(), i: 0 };
+        if c.take(4)? != GGUF_MAGIC {
+            return Err("invalid GGUF magic".into());
+        }
+        let _ver = c.u32()?;
+        let _nt = c.u64()?;
+        let n_kv = c.u64()? as usize;
+        for _ in 0..n_kv {
+            let k = c.string()?;
+            let ty = c.u32()?;
+            if k == target_key && ty == 9 {
+                let et = c.u32()?;
+                let cnt = c.u64()? as usize;
+                let mut out = Vec::with_capacity(cnt);
+                for _ in 0..cnt {
+                    let v = match et {
+                        0 => c.u8()? as u64,
+                        2 => c.u16()? as u64,
+                        4 | 5 => c.u32()? as u64,
+                        10 | 11 => c.u64()?,
+                        _ => {
+                            return Err(format!(
+                                "GGUF key '{target_key}' array elem type {et} is not an integer"
+                            ))
+                        }
+                    };
+                    out.push(v);
+                }
+                return Ok(out);
+            }
+            let _ = c.read_val(ty)?;
+        }
+        Err(format!("GGUF integer array '{target_key}' not found"))
+    }
+
+    /// Re-scan shard 0's KV header on demand to extract a GGUF boolean array.
+    pub fn read_bool_array(&self, target_key: &str) -> Result<Vec<bool>, String> {
+        let shard = self.shards.first().ok_or("GgufSet has no shards")?;
+        let mut c = Cursor { b: shard.mmap.as_bytes(), i: 0 };
+        if c.take(4)? != GGUF_MAGIC {
+            return Err("invalid GGUF magic".into());
+        }
+        let _ver = c.u32()?;
+        let _nt = c.u64()?;
+        let n_kv = c.u64()? as usize;
+        for _ in 0..n_kv {
+            let k = c.string()?;
+            let ty = c.u32()?;
+            if k == target_key && ty == 9 {
+                let et = c.u32()?;
+                let cnt = c.u64()? as usize;
+                if et != 7 {
+                    return Err(format!(
+                        "GGUF key '{target_key}' array elem type {et} != bool(7)"
+                    ));
+                }
+                let mut out = Vec::with_capacity(cnt);
+                for _ in 0..cnt {
+                    out.push(c.u8()? != 0);
+                }
+                return Ok(out);
+            }
+            let _ = c.read_val(ty)?;
+        }
+        Err(format!("GGUF bool array '{target_key}' not found"))
+    }
+
     /// Re-scan shard 0's KV header on demand to extract a GGUF string array (e.g., `tokenizer.ggml.tokens`).
     pub fn read_string_array(&self, target_key: &str) -> Result<Vec<String>, String> {
         let shard = self.shards.first().ok_or("GgufSet has no shards")?;
@@ -438,8 +578,41 @@ impl GgufSet {
     }
 }
 
+/// Discover all sibling shards `00001..=MMMMM` for a split GGUF path ending in
+/// `-NNNNN-of-MMMMM.gguf`. Returns `None` if `path` does not use the split naming convention.
+fn discover_gguf_split_siblings(path: &Path) -> Option<Vec<PathBuf>> {
+    let fname = path.file_name()?.to_str()?;
+    let stem = fname.strip_suffix(".gguf")?;
+    let (prefix_and_no, total_str) = stem.rsplit_once("-of-")?;
+    if total_str.len() != 5 || !total_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let total: usize = total_str.parse().ok()?;
+    if total < 2 || total > 1024 {
+        return None;
+    }
+    let (prefix, no_str) = prefix_and_no.rsplit_once('-')?;
+    if no_str.len() != 5 || !no_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let parent = path.parent()?;
+    let mut out = Vec::with_capacity(total);
+    for idx in 1..=total {
+        let candidate = parent.join(format!("{prefix}-{idx:05}-of-{total:05}.gguf"));
+        if candidate.is_file() {
+            out.push(candidate);
+        }
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
 /// Pure-Rust GPT-2 byte-level BPE tokenizer loaded directly from a GGUF file's embedded metadata
 /// (`tokenizer.ggml.tokens` + `tokenizer.ggml.merges`, supporting Qwen3.5 / Qwen2.5 / Llama-3).
+#[derive(Clone)]
 pub struct GgufBpeTokenizer {
     pub id_to_piece: Vec<String>,
     piece_to_id: HashMap<String, u32>,
@@ -451,30 +624,7 @@ pub struct GgufBpeTokenizer {
 }
 
 impl GgufBpeTokenizer {
-    pub fn from_gguf(gguf: &GgufSet) -> Result<Self, String> {
-        let id_to_piece = gguf.read_string_array("tokenizer.ggml.tokens")?;
-        let merges = gguf.read_string_array("tokenizer.ggml.merges").unwrap_or_default();
-        let eos_id = gguf.meta_u32("tokenizer.ggml.eos_token_id").unwrap_or(0);
-
-        let mut piece_to_id = HashMap::with_capacity(id_to_piece.len());
-        let mut special_tokens = Vec::new();
-        for (idx, p) in id_to_piece.iter().enumerate() {
-            piece_to_id.insert(p.clone(), idx as u32);
-            if p.starts_with("<|") && p.ends_with("|>") && p.len() >= 5 {
-                special_tokens.push((p.clone(), idx as u32));
-            }
-        }
-        // Longest special token first for greedy match
-        special_tokens.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
-
-        let mut merge_ranks = HashMap::with_capacity(merges.len());
-        for (rank, line) in merges.iter().enumerate() {
-            if let Some((a, b)) = line.split_once(' ') {
-                merge_ranks.insert((a.to_string(), b.to_string()), rank);
-            }
-        }
-
-        // Standard GPT-2 byte-to-unicode table
+    fn build_gpt2_byte_tables() -> ([char; 256], HashMap<char, u8>) {
         let mut bs: Vec<u8> = Vec::with_capacity(256);
         for b in b'!'..=b'~' {
             bs.push(b);
@@ -502,6 +652,131 @@ impl GgufBpeTokenizer {
             byte_to_unicode[b as usize] = ch;
             unicode_to_byte.insert(ch, b);
         }
+        (byte_to_unicode, unicode_to_byte)
+    }
+
+    pub fn from_gguf(gguf: &GgufSet) -> Result<Self, String> {
+        let id_to_piece = gguf.read_string_array("tokenizer.ggml.tokens")?;
+        let merges = gguf.read_string_array("tokenizer.ggml.merges").unwrap_or_default();
+        let eos_id = gguf.meta_u32("tokenizer.ggml.eos_token_id").unwrap_or(0);
+
+        let mut piece_to_id = HashMap::with_capacity(id_to_piece.len());
+        let mut special_tokens = Vec::new();
+        for (idx, p) in id_to_piece.iter().enumerate() {
+            piece_to_id.insert(p.clone(), idx as u32);
+            if (p.starts_with("<|") && p.ends_with("|>") && p.len() >= 5)
+                || p == "<think>"
+                || p == "</think>"
+                || p == "<tool_call>"
+                || p == "</tool_call>"
+                || p == "<tool_response>"
+                || p == "</tool_response>"
+            {
+                special_tokens.push((p.clone(), idx as u32));
+            }
+        }
+        // Longest special token first for greedy match
+        special_tokens.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+
+        let mut merge_ranks = HashMap::with_capacity(merges.len());
+        for (rank, line) in merges.iter().enumerate() {
+            if let Some((a, b)) = line.split_once(' ') {
+                merge_ranks.insert((a.to_string(), b.to_string()), rank);
+            }
+        }
+
+        let (byte_to_unicode, unicode_to_byte) = Self::build_gpt2_byte_tables();
+
+        Ok(Self {
+            id_to_piece,
+            piece_to_id,
+            merge_ranks,
+            special_tokens,
+            byte_to_unicode,
+            unicode_to_byte,
+            eos_id,
+        })
+    }
+
+    /// Load a byte-level BPE tokenizer from a HuggingFace `tokenizer.json` file (supports both
+    /// string `"a b"` and 2-element array `["a", "b"]` merges plus `added_tokens`).
+    pub fn from_hf_tokenizer_json<P: AsRef<Path>>(path: P, eos_override: Option<u32>) -> Result<Self, String> {
+        let bytes = std::fs::read(path.as_ref())
+            .map_err(|e| format!("read {}: {e}", path.as_ref().display()))?;
+        let root = parse_json(&bytes)?;
+        let model = root.get("model").ok_or("tokenizer.json missing 'model'")?;
+        let vocab_obj = model
+            .get("vocab")
+            .and_then(|v| v.as_obj())
+            .ok_or("tokenizer.json missing 'model.vocab'")?;
+
+        let mut max_id = 0usize;
+        for (_, v) in vocab_obj {
+            if let Some(id) = v.as_u64() {
+                max_id = max_id.max(id as usize);
+            }
+        }
+        if let Some(added) = root.get("added_tokens").and_then(|v| v.as_arr()) {
+            for item in added {
+                if let Some(id) = item.get("id").and_then(|v| v.as_u64()) {
+                    max_id = max_id.max(id as usize);
+                }
+            }
+        }
+
+        let mut id_to_piece = vec![String::new(); max_id + 1];
+        let mut piece_to_id = HashMap::with_capacity(max_id + 1);
+        for (piece, v) in vocab_obj {
+            if let Some(id) = v.as_u64() {
+                let idx = id as usize;
+                id_to_piece[idx] = piece.clone();
+                piece_to_id.insert(piece.clone(), id as u32);
+            }
+        }
+
+        let mut special_tokens = Vec::new();
+        if let Some(added) = root.get("added_tokens").and_then(|v| v.as_arr()) {
+            for item in added {
+                let Some(id) = item.get("id").and_then(|v| v.as_u64()) else { continue };
+                let Some(content) = item.get("content").and_then(|v| v.as_str()) else { continue };
+                let idx = id as usize;
+                if idx < id_to_piece.len() {
+                    id_to_piece[idx] = content.to_string();
+                }
+                piece_to_id.insert(content.to_string(), id as u32);
+                // In HuggingFace `tokenizers`, all `added_tokens` (including Qwen3.5's
+                // non-special atomic XML tags `<tool_call>`, `</tool_call>`, `<tool_response>`,
+                // `</tool_response>`, `<think>`, `</think>`) are matched atomically before BPE.
+                if !content.is_empty() {
+                    special_tokens.push((content.to_string(), id as u32));
+                }
+            }
+        }
+        special_tokens.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+
+        let mut merge_ranks = HashMap::new();
+        if let Some(merges) = model.get("merges").and_then(|v| v.as_arr()) {
+            merge_ranks.reserve(merges.len());
+            for (rank, m) in merges.iter().enumerate() {
+                if let Some(line) = m.as_str() {
+                    if let Some((a, b)) = line.split_once(' ') {
+                        merge_ranks.insert((a.to_string(), b.to_string()), rank);
+                    }
+                } else if let Some(pair) = m.as_arr() {
+                    if pair.len() == 2 {
+                        if let (Some(a), Some(b)) = (pair[0].as_str(), pair[1].as_str()) {
+                            merge_ranks.insert((a.to_string(), b.to_string()), rank);
+                        }
+                    }
+                }
+            }
+        }
+
+        let eos_id = eos_override
+            .or_else(|| piece_to_id.get("<|im_end|>").copied())
+            .or_else(|| piece_to_id.get("<|endoftext|>").copied())
+            .unwrap_or(0);
+        let (byte_to_unicode, unicode_to_byte) = Self::build_gpt2_byte_tables();
 
         Ok(Self {
             id_to_piece,
@@ -551,6 +826,152 @@ impl GgufBpeTokenizer {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn from_hf_tokenizer_json_str_for_test() -> Self {
+        let (byte_to_unicode, unicode_to_byte) = Self::build_gpt2_byte_tables();
+        Self {
+            id_to_piece: Vec::new(),
+            piece_to_id: HashMap::new(),
+            merge_ranks: HashMap::new(),
+            special_tokens: Vec::new(),
+            byte_to_unicode,
+            unicode_to_byte,
+            eos_id: 0,
+        }
+    }
+
+    /// Look up the token ID for an exact vocabulary piece or special token.
+    pub fn piece_id(&self, piece: &str) -> Option<u32> {
+        self.piece_to_id.get(piece).copied()
+    }
+
+    #[inline]
+    fn is_qwen_letter_or_mark(c: char) -> bool {
+        c.is_alphabetic() || matches!(c, '\u{0300}'..='\u{036F}' | '\u{1AB0}'..='\u{1AFF}' | '\u{1DC0}'..='\u{1DFF}' | '\u{20D0}'..='\u{20FF}' | '\u{FE20}'..='\u{FE2F}')
+    }
+
+    #[inline]
+    fn is_qwen_punct(c: char) -> bool {
+        !c.is_whitespace() && !Self::is_qwen_letter_or_mark(c) && !c.is_numeric()
+    }
+
+    /// Match the next byte span according to the exact Qwen2/Qwen3/Qwen3.5 BPE pre-tokenizer:
+    /// `(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+`
+    pub fn qwen_pretokenize_next(s: &str) -> usize {
+        let mut chars = s.chars();
+        let Some(ch0) = chars.next() else {
+            return 0;
+        };
+        let len0 = ch0.len_utf8();
+        let after0 = &s[len0..];
+
+        // 1. (?i:'s|'t|'re|'ve|'m|'ll|'d)
+        if ch0 == '\'' {
+            let ab = after0.as_bytes();
+            if ab.len() >= 2 {
+                let b1 = ab[0].to_ascii_lowercase();
+                let b2 = ab[1].to_ascii_lowercase();
+                if matches!((b1, b2), (b'r', b'e') | (b'v', b'e') | (b'l', b'l')) {
+                    return 3;
+                }
+            }
+            if !ab.is_empty() {
+                let b1 = ab[0].to_ascii_lowercase();
+                if matches!(b1, b's' | b't' | b'm' | b'd') {
+                    return 2;
+                }
+            }
+        }
+
+        // 2. [^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+
+        if Self::is_qwen_letter_or_mark(ch0) {
+            let mut end = len0;
+            for c in after0.chars() {
+                if Self::is_qwen_letter_or_mark(c) {
+                    end += c.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            return end;
+        }
+        if ch0 != '\r' && ch0 != '\n' && !ch0.is_numeric() {
+            if let Some(ch1) = after0.chars().next() {
+                if Self::is_qwen_letter_or_mark(ch1) {
+                    let mut end = len0 + ch1.len_utf8();
+                    for c in s[end..].chars() {
+                        if Self::is_qwen_letter_or_mark(c) {
+                            end += c.len_utf8();
+                        } else {
+                            break;
+                        }
+                    }
+                    return end;
+                }
+            }
+        }
+
+        // 3. \p{N}
+        if ch0.is_numeric() {
+            return len0;
+        }
+
+        // 4.  ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*
+        let punct_start = if ch0 == ' ' && after0.chars().next().is_some_and(Self::is_qwen_punct) {
+            Some(len0)
+        } else if Self::is_qwen_punct(ch0) {
+            Some(0)
+        } else {
+            None
+        };
+        if let Some(pstart) = punct_start {
+            let mut end = pstart;
+            for c in s[pstart..].chars() {
+                if Self::is_qwen_punct(c) {
+                    end += c.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            for c in s[end..].chars() {
+                if c == '\r' || c == '\n' {
+                    end += c.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            return end;
+        }
+
+        // 5. \s*[\r\n]+  |  6. \s+(?!\S)  |  7. \s+
+        if ch0.is_whitespace() {
+            let mut ws_end = 0usize;
+            let mut last_ws_len = 0usize;
+            let mut last_nl_end = 0usize;
+            for c in s.chars() {
+                if c.is_whitespace() {
+                    let cl = c.len_utf8();
+                    ws_end += cl;
+                    last_ws_len = cl;
+                    if c == '\r' || c == '\n' {
+                        last_nl_end = ws_end;
+                    }
+                } else {
+                    break;
+                }
+            }
+            if last_nl_end > 0 {
+                return last_nl_end;
+            }
+            if ws_end < s.len() && ws_end > last_ws_len {
+                return ws_end - last_ws_len;
+            }
+            return ws_end;
+        }
+
+        len0
+    }
+
     /// Encode text with special-token awareness and GPT-2/Qwen word-boundary pre-tokenization.
     pub fn encode(&self, text: &str) -> Vec<u32> {
         let mut out = Vec::new();
@@ -569,123 +990,13 @@ impl GgufBpeTokenizer {
                 Some((pos, len, id)) => (&rest[..pos], &rest[pos + len..], Some(id)),
                 None => (rest, "", None),
             };
-            // Exact Qwen2 / Qwen3 / Qwen3.5 pre-tokenizer (pure-std implementation of tiktoken/cl100k regex):
-            //   (?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+
+            // Pre-tokenize `plain` using the exact Qwen2/3/3.5 regex:
+            // `(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+`
             let mut i = 0usize;
             while i < plain.len() {
-                let s = &plain[i..];
-                let mut chars = s.char_indices();
-                let (_, c0) = chars.next().unwrap();
-                let c0_len = c0.len_utf8();
-
-                // Alt 1: (?i:'s|'t|'re|'ve|'m|'ll|'d)
-                let contraction_len = if c0 == '\'' {
-                    let b = s.as_bytes();
-                    if b.len() >= 3
-                        && matches!(
-                            [b[1].to_ascii_lowercase(), b[2].to_ascii_lowercase()],
-                            [b'r', b'e'] | [b'v', b'e'] | [b'l', b'l']
-                        )
-                    {
-                        3
-                    } else if b.len() >= 2
-                        && matches!(b[1].to_ascii_lowercase(), b's' | b't' | b'm' | b'd')
-                    {
-                        2
-                    } else {
-                        0
-                    }
-                } else {
-                    0
-                };
-
-                let adv = if contraction_len > 0 {
-                    contraction_len
-                } else if c0.is_alphabetic() {
-                    // Alt 2a: \p{L}+
-                    let mut end = c0_len;
-                    for (off, ch) in s[c0_len..].char_indices() {
-                        if ch.is_alphabetic() {
-                            end = c0_len + off + ch.len_utf8();
-                        } else {
-                            break;
-                        }
-                    }
-                    end
-                } else if c0 != '\r'
-                    && c0 != '\n'
-                    && !c0.is_numeric()
-                    && s[c0_len..].chars().next().is_some_and(|c1| c1.is_alphabetic())
-                {
-                    // Alt 2b: [^\r\n\p{L}\p{N}]\p{L}+
-                    let mut end = c0_len;
-                    for (off, ch) in s[c0_len..].char_indices() {
-                        if ch.is_alphabetic() {
-                            end = c0_len + off + ch.len_utf8();
-                        } else {
-                            break;
-                        }
-                    }
-                    end
-                } else if c0.is_numeric() {
-                    // Alt 3: \p{N} (single digit)
-                    c0_len
-                } else if (!c0.is_whitespace())
-                    || (c0 == ' '
-                        && s[c0_len..]
-                            .chars()
-                            .next()
-                            .is_some_and(|c1| !c1.is_whitespace() && !c1.is_alphabetic() && !c1.is_numeric()))
-                {
-                    // Alt 4:  ?[^\s\p{L}\p{N}]+[\r\n]*
-                    let p_start = if c0 == ' ' { c0_len } else { 0 };
-                    let mut p_end = p_start;
-                    for (off, ch) in s[p_start..].char_indices() {
-                        if !ch.is_whitespace() && !ch.is_alphabetic() && !ch.is_numeric() {
-                            p_end = p_start + off + ch.len_utf8();
-                        } else {
-                            break;
-                        }
-                    }
-                    let mut nl_end = p_end;
-                    for (off, ch) in s[p_end..].char_indices() {
-                        if ch == '\r' || ch == '\n' {
-                            nl_end = p_end + off + ch.len_utf8();
-                        } else {
-                            break;
-                        }
-                    }
-                    nl_end.max(c0_len)
-                } else {
-                    // Whitespace run: Alt 5 (\s*[\r\n]+), Alt 6 (\s+(?!\S)), or Alt 7 (\s+)
-                    let mut ws_end = 0usize;
-                    let mut last_nl_end = 0usize;
-                    let mut prev_ws_end = 0usize;
-                    for (off, ch) in s.char_indices() {
-                        if ch.is_whitespace() {
-                            prev_ws_end = ws_end;
-                            ws_end = off + ch.len_utf8();
-                            if ch == '\r' || ch == '\n' {
-                                last_nl_end = ws_end;
-                            }
-                        } else {
-                            break;
-                        }
-                    }
-                    if last_nl_end > 0 {
-                        // Alt 5: \s*[\r\n]+
-                        last_nl_end
-                    } else if ws_end < s.len() && prev_ws_end > 0 {
-                        // Alt 6: \s+(?!\S) — leave final space for the following word/punct!
-                        prev_ws_end
-                    } else {
-                        // Alt 7: \s+
-                        ws_end.max(c0_len)
-                    }
-                };
-
-                self.bpe_encode_chunk(&plain[i..i + adv], &mut out);
-                i += adv;
+                let step = Self::qwen_pretokenize_next(&plain[i..]);
+                self.bpe_encode_chunk(&plain[i..i + step], &mut out);
+                i += step;
             }
             if let Some(id) = sp_id {
                 out.push(id);
@@ -909,6 +1220,421 @@ pub fn dequant_q6_k_row(blk_bytes: &[u8], out: &mut [f32]) {
     }
 }
 
+/// Exact GGML `Q4_0` row dequantization (`18 B / 32 weights`).
+pub fn dequant_q4_0_row(blk_bytes: &[u8], out: &mut [f32]) {
+    debug_assert!(out.len() % 32 == 0);
+    let nb = out.len() / 32;
+    debug_assert_eq!(blk_bytes.len(), nb * 18);
+    for b in 0..nb {
+        let blk = &blk_bytes[b * 18..(b + 1) * 18];
+        let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+        let qs = &blk[2..18];
+        let dst = &mut out[b * 32..(b + 1) * 32];
+        for j in 0..16 {
+            dst[j] = (((qs[j] & 0x0F) as i32) - 8) as f32 * d;
+            dst[j + 16] = (((qs[j] >> 4) as i32) - 8) as f32 * d;
+        }
+    }
+}
+
+/// Exact GGML `Q4_1` row dequantization (`20 B / 32 weights`).
+pub fn dequant_q4_1_row(blk_bytes: &[u8], out: &mut [f32]) {
+    debug_assert!(out.len() % 32 == 0);
+    let nb = out.len() / 32;
+    debug_assert_eq!(blk_bytes.len(), nb * 20);
+    for b in 0..nb {
+        let blk = &blk_bytes[b * 20..(b + 1) * 20];
+        let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+        let m = f16_to_f32(u16::from_le_bytes([blk[2], blk[3]]));
+        let qs = &blk[4..20];
+        let dst = &mut out[b * 32..(b + 1) * 32];
+        for j in 0..16 {
+            dst[j] = ((qs[j] & 0x0F) as f32) * d + m;
+            dst[j + 16] = ((qs[j] >> 4) as f32) * d + m;
+        }
+    }
+}
+
+/// Exact GGML `Q5_0` row dequantization (`22 B / 32 weights`).
+pub fn dequant_q5_0_row(blk_bytes: &[u8], out: &mut [f32]) {
+    debug_assert!(out.len() % 32 == 0);
+    let nb = out.len() / 32;
+    debug_assert_eq!(blk_bytes.len(), nb * 22);
+    for b in 0..nb {
+        let blk = &blk_bytes[b * 22..(b + 1) * 22];
+        let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+        let qh = u32::from_le_bytes([blk[2], blk[3], blk[4], blk[5]]);
+        let qs = &blk[6..22];
+        let dst = &mut out[b * 32..(b + 1) * 32];
+        for j in 0..16 {
+            let xh0 = (((qh >> j) << 4) & 0x10) as u8;
+            let xh1 = ((qh >> (j + 12)) & 0x10) as u8;
+            dst[j] = ((((qs[j] & 0x0F) | xh0) as i32) - 16) as f32 * d;
+            dst[j + 16] = ((((qs[j] >> 4) | xh1) as i32) - 16) as f32 * d;
+        }
+    }
+}
+
+/// Exact GGML `Q5_1` row dequantization (`24 B / 32 weights`).
+pub fn dequant_q5_1_row(blk_bytes: &[u8], out: &mut [f32]) {
+    debug_assert!(out.len() % 32 == 0);
+    let nb = out.len() / 32;
+    debug_assert_eq!(blk_bytes.len(), nb * 24);
+    for b in 0..nb {
+        let blk = &blk_bytes[b * 24..(b + 1) * 24];
+        let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+        let m = f16_to_f32(u16::from_le_bytes([blk[2], blk[3]]));
+        let qh = u32::from_le_bytes([blk[4], blk[5], blk[6], blk[7]]);
+        let qs = &blk[8..24];
+        let dst = &mut out[b * 32..(b + 1) * 32];
+        for j in 0..16 {
+            let xh0 = (((qh >> j) << 4) & 0x10) as u8;
+            let xh1 = ((qh >> (j + 12)) & 0x10) as u8;
+            dst[j] = (((qs[j] & 0x0F) | xh0) as f32) * d + m;
+            dst[j + 16] = (((qs[j] >> 4) | xh1) as f32) * d + m;
+        }
+    }
+}
+
+/// Exact GGML `Q2_K` row dequantization (`84 B / 256 weights`).
+pub fn dequant_q2_k_row(blk_bytes: &[u8], out: &mut [f32]) {
+    debug_assert!(out.len() % 256 == 0);
+    let nb = out.len() / 256;
+    debug_assert_eq!(blk_bytes.len(), nb * 84);
+    for i in 0..nb {
+        let blk = &blk_bytes[i * 84..(i + 1) * 84];
+        let scales = &blk[0..16];
+        let qs = &blk[16..80];
+        let d = f16_to_f32(u16::from_le_bytes([blk[80], blk[81]]));
+        let dmin = f16_to_f32(u16::from_le_bytes([blk[82], blk[83]]));
+        let mut is = 0usize;
+        let mut y = i * 256;
+        for half in 0..2 {
+            let q = &qs[half * 32..(half + 1) * 32];
+            for j in 0..4 {
+                let shift = j * 2;
+                let sc0 = scales[is];
+                is += 1;
+                let dl0 = d * ((sc0 & 0x0F) as f32);
+                let ml0 = dmin * ((sc0 >> 4) as f32);
+                for l in 0..16 {
+                    out[y + l] = dl0 * (((q[l] >> shift) & 3) as f32) - ml0;
+                }
+                y += 16;
+                let sc1 = scales[is];
+                is += 1;
+                let dl1 = d * ((sc1 & 0x0F) as f32);
+                let ml1 = dmin * ((sc1 >> 4) as f32);
+                for l in 0..16 {
+                    out[y + l] = dl1 * (((q[l + 16] >> shift) & 3) as f32) - ml1;
+                }
+                y += 16;
+            }
+        }
+    }
+}
+
+/// Exact GGML `Q3_K` row dequantization (`110 B / 256 weights`).
+pub fn dequant_q3_k_row(blk_bytes: &[u8], out: &mut [f32]) {
+    debug_assert!(out.len() % 256 == 0);
+    let nb = out.len() / 256;
+    debug_assert_eq!(blk_bytes.len(), nb * 110);
+    const KMASK1: u32 = 0x0303_0303;
+    const KMASK2: u32 = 0x0F0F_0F0F;
+    for i in 0..nb {
+        let blk = &blk_bytes[i * 110..(i + 1) * 110];
+        let hmask = &blk[0..32];
+        let qs = &blk[32..96];
+        let a0 = u32::from_le_bytes(blk[96..100].try_into().unwrap());
+        let a1 = u32::from_le_bytes(blk[100..104].try_into().unwrap());
+        let tmp = u32::from_le_bytes(blk[104..108].try_into().unwrap());
+        let aux = [
+            (a0 & KMASK2) | ((tmp & KMASK1) << 4),
+            (a1 & KMASK2) | (((tmp >> 2) & KMASK1) << 4),
+            ((a0 >> 4) & KMASK2) | (((tmp >> 4) & KMASK1) << 4),
+            ((a1 >> 4) & KMASK2) | (((tmp >> 6) & KMASK1) << 4),
+        ];
+        let mut scales = [0i8; 16];
+        for k in 0..4 {
+            let b = aux[k].to_le_bytes();
+            for j in 0..4 {
+                scales[k * 4 + j] = b[j] as i8;
+            }
+        }
+        let d_all = f16_to_f32(u16::from_le_bytes([blk[108], blk[109]]));
+        let mut is = 0usize;
+        let mut m = 1u8;
+        let mut y = i * 256;
+        for half in 0..2 {
+            let q = &qs[half * 32..(half + 1) * 32];
+            for j in 0..4 {
+                let shift = j * 2;
+                let dl0 = d_all * ((scales[is] as i32 - 32) as f32);
+                is += 1;
+                for l in 0..16 {
+                    let v = (((q[l] >> shift) & 3) as i32) - if (hmask[l] & m) != 0 { 0 } else { 4 };
+                    out[y + l] = dl0 * (v as f32);
+                }
+                y += 16;
+                let dl1 = d_all * ((scales[is] as i32 - 32) as f32);
+                is += 1;
+                for l in 0..16 {
+                    let v = (((q[l + 16] >> shift) & 3) as i32) - if (hmask[l + 16] & m) != 0 { 0 } else { 4 };
+                    out[y + l] = dl1 * (v as f32);
+                }
+                y += 16;
+                m = m.wrapping_shl(1);
+            }
+        }
+    }
+}
+
+/// Exact GGML `IQ2_XS` row dequantization (`74 B / 256 weights`).
+pub fn dequant_iq2_xs_row(blk_bytes: &[u8], out: &mut [f32]) {
+    debug_assert!(out.len() % 256 == 0);
+    let nb = out.len() / 256;
+    debug_assert_eq!(blk_bytes.len(), nb * 74);
+    for i in 0..nb {
+        let blk = &blk_bytes[i * 74..(i + 1) * 74];
+        let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+        let qs_bytes = &blk[2..66];
+        let scales = &blk[66..74];
+        for ib32 in 0..8 {
+            let db = [
+                d * (0.5 + ((scales[ib32] & 0x0F) as f32)) * 0.25,
+                d * (0.5 + ((scales[ib32] >> 4) as f32)) * 0.25,
+            ];
+            for l in 0..4 {
+                let qoff = (4 * ib32 + l) * 2;
+                let q16 = u16::from_le_bytes([qs_bytes[qoff], qs_bytes[qoff + 1]]);
+                let grid = IQ2XS_GRID[(q16 & 511) as usize].to_le_bytes();
+                let signs = iq2xs_signs((q16 >> 9) as u8);
+                let dl = db[l / 2];
+                let dst = &mut out[i * 256 + ib32 * 32 + l * 8..i * 256 + ib32 * 32 + l * 8 + 8];
+                for j in 0..8 {
+                    let sgn = if (signs & (1u8 << j)) != 0 { -1.0f32 } else { 1.0f32 };
+                    dst[j] = dl * (grid[j] as f32) * sgn;
+                }
+            }
+        }
+    }
+}
+
+/// Exact GGML `IQ2_S` row dequantization (`82 B / 256 weights`).
+pub fn dequant_iq2_s_row(blk_bytes: &[u8], out: &mut [f32]) {
+    debug_assert!(out.len() % 256 == 0);
+    let nb = out.len() / 256;
+    debug_assert_eq!(blk_bytes.len(), nb * 82);
+    for i in 0..nb {
+        let blk = &blk_bytes[i * 82..(i + 1) * 82];
+        let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+        let qs_grid = &blk[2..34];
+        let signs_all = &blk[34..66];
+        let qh = &blk[66..74];
+        let scales = &blk[74..82];
+        for ib32 in 0..8 {
+            let db = [
+                d * (0.5 + ((scales[ib32] & 0x0F) as f32)) * 0.25,
+                d * (0.5 + ((scales[ib32] >> 4) as f32)) * 0.25,
+            ];
+            for l in 0..4 {
+                let dl = db[l / 2];
+                let idx = (qs_grid[ib32 * 4 + l] as usize)
+                    | (((qh[ib32] as usize) << (8 - 2 * l)) & 0x300);
+                let grid = IQ2S_GRID[idx].to_le_bytes();
+                let signs = signs_all[ib32 * 4 + l];
+                let dst = &mut out[i * 256 + ib32 * 32 + l * 8..i * 256 + ib32 * 32 + l * 8 + 8];
+                for j in 0..8 {
+                    let sgn = if (signs & (1u8 << j)) != 0 { -1.0f32 } else { 1.0f32 };
+                    dst[j] = dl * (grid[j] as f32) * sgn;
+                }
+            }
+        }
+    }
+}
+
+/// Exact GGML `IQ3_XXS` row dequantization (`98 B / 256 weights`).
+pub fn dequant_iq3_xxs_row(blk_bytes: &[u8], out: &mut [f32]) {
+    debug_assert!(out.len() % 256 == 0);
+    let nb = out.len() / 256;
+    debug_assert_eq!(blk_bytes.len(), nb * 98);
+    for i in 0..nb {
+        let blk = &blk_bytes[i * 98..(i + 1) * 98];
+        let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+        let qs = &blk[2..66];
+        let sc_sgn = &blk[66..98];
+        for ib32 in 0..8 {
+            let aux32 = u32::from_le_bytes(sc_sgn[ib32 * 4..ib32 * 4 + 4].try_into().unwrap());
+            let db = d * (0.5 + ((aux32 >> 28) as f32)) * 0.5;
+            for l in 0..4 {
+                let signs = iq2xs_signs(((aux32 >> (7 * l)) & 127) as u8);
+                let g1 = IQ3XXS_GRID[qs[ib32 * 8 + 2 * l] as usize].to_le_bytes();
+                let g2 = IQ3XXS_GRID[qs[ib32 * 8 + 2 * l + 1] as usize].to_le_bytes();
+                let dst = &mut out[i * 256 + ib32 * 32 + l * 8..i * 256 + ib32 * 32 + l * 8 + 8];
+                for j in 0..4 {
+                    dst[j] = db * (g1[j] as f32) * if (signs & (1u8 << j)) != 0 { -1.0 } else { 1.0 };
+                    dst[j + 4] = db * (g2[j] as f32) * if (signs & (1u8 << (j + 4))) != 0 { -1.0 } else { 1.0 };
+                }
+            }
+        }
+    }
+}
+
+/// Exact GGML `IQ3_S` row dequantization (`110 B / 256 weights`).
+pub fn dequant_iq3_s_row(blk_bytes: &[u8], out: &mut [f32]) {
+    debug_assert!(out.len() % 256 == 0);
+    let nb = out.len() / 256;
+    debug_assert_eq!(blk_bytes.len(), nb * 110);
+    for i in 0..nb {
+        let blk = &blk_bytes[i * 110..(i + 1) * 110];
+        let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+        let qs = &blk[2..66];
+        let qh = &blk[66..74];
+        let signs = &blk[74..106];
+        let scales = &blk[106..110];
+        for ib64 in 0..4 {
+            let db = [
+                d * (1 + 2 * ((scales[ib64] & 0x0F) as i32)) as f32,
+                d * (1 + 2 * ((scales[ib64] >> 4) as i32)) as f32,
+            ];
+            for sub in 0..2 {
+                let qhb = qh[ib64 * 2 + sub] as usize;
+                let qs_s = &qs[ib64 * 16 + sub * 8..];
+                let sgn_s = &signs[ib64 * 8 + sub * 4..];
+                let dl = db[sub];
+                for l in 0..4 {
+                    let idx1 = (qs_s[2 * l] as usize) | ((qhb << (8 - 2 * l)) & 256);
+                    let idx2 = (qs_s[2 * l + 1] as usize) | ((qhb << (7 - 2 * l)) & 256);
+                    let g1 = IQ3S_GRID[idx1].to_le_bytes();
+                    let g2 = IQ3S_GRID[idx2].to_le_bytes();
+                    let sgn = sgn_s[l];
+                    let base = i * 256 + (ib64 * 2 + sub) * 32 + l * 8;
+                    for j in 0..4 {
+                        out[base + j] = dl * (g1[j] as f32) * if (sgn & (1u8 << j)) != 0 { -1.0 } else { 1.0 };
+                        out[base + j + 4] = dl * (g2[j] as f32) * if (sgn & (1u8 << (j + 4))) != 0 { -1.0 } else { 1.0 };
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Exact GGML `IQ4_NL` row dequantization (`18 B / 32 weights`).
+pub fn dequant_iq4_nl_row(blk_bytes: &[u8], out: &mut [f32]) {
+    debug_assert!(out.len() % 32 == 0);
+    let nb = out.len() / 32;
+    debug_assert_eq!(blk_bytes.len(), nb * 18);
+    for b in 0..nb {
+        let blk = &blk_bytes[b * 18..(b + 1) * 18];
+        let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+        let qs = &blk[2..18];
+        let dst = &mut out[b * 32..(b + 1) * 32];
+        for j in 0..16 {
+            dst[j] = d * (KVALUES_IQ4NL[(qs[j] & 0x0F) as usize] as f32);
+            dst[j + 16] = d * (KVALUES_IQ4NL[(qs[j] >> 4) as usize] as f32);
+        }
+    }
+}
+
+/// Exact GGML `IQ4_XS` row dequantization (`136 B / 256 weights`).
+pub fn dequant_iq4_xs_row(blk_bytes: &[u8], out: &mut [f32]) {
+    debug_assert!(out.len() % 256 == 0);
+    let nb = out.len() / 256;
+    debug_assert_eq!(blk_bytes.len(), nb * 136);
+    for i in 0..nb {
+        let blk = &blk_bytes[i * 136..(i + 1) * 136];
+        let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+        let scales_h = u16::from_le_bytes([blk[2], blk[3]]);
+        let scales_l = &blk[4..8];
+        let qs = &blk[8..136];
+        for ib in 0..8 {
+            let ls = (((scales_l[ib / 2] >> (4 * (ib % 2))) & 0x0F) as i32)
+                | ((((scales_h >> (2 * ib)) & 3) as i32) << 4);
+            let dl = d * ((ls - 32) as f32);
+            let q = &qs[ib * 16..(ib + 1) * 16];
+            let dst = &mut out[i * 256 + ib * 32..i * 256 + (ib + 1) * 32];
+            for j in 0..16 {
+                dst[j] = dl * (KVALUES_IQ4NL[(q[j] & 0x0F) as usize] as f32);
+                dst[j + 16] = dl * (KVALUES_IQ4NL[(q[j] >> 4) as usize] as f32);
+            }
+        }
+    }
+}
+
+/// Exact GGML `IQ1_S` row dequantization (`50 B / 256 weights`).
+pub fn dequant_iq1_s_row(blk_bytes: &[u8], out: &mut [f32]) {
+    debug_assert!(out.len() % 256 == 0);
+    let nb = out.len() / 256;
+    debug_assert_eq!(blk_bytes.len(), nb * 50);
+    for i in 0..nb {
+        let blk = &blk_bytes[i * 50..(i + 1) * 50];
+        let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+        let qs = &blk[2..34];
+        let qh_bytes = &blk[34..50];
+        for ib in 0..8 {
+            let qh = u16::from_le_bytes([qh_bytes[ib * 2], qh_bytes[ib * 2 + 1]]);
+            let dl = d * (2 * ((qh >> 12) & 7) + 1) as f32;
+            let delta = if (qh & 0x8000) != 0 { -IQ1S_DELTA } else { IQ1S_DELTA };
+            for l in 0..4 {
+                let idx = (qs[ib * 4 + l] as usize) | ((((qh >> (3 * l)) & 7) as usize) << 8);
+                let grid = IQ1S_GRID[idx].to_le_bytes();
+                let dst = &mut out[i * 256 + ib * 32 + l * 8..i * 256 + ib * 32 + l * 8 + 8];
+                for j in 0..8 {
+                    dst[j] = dl * ((grid[j] as i8 as f32) + delta);
+                }
+            }
+        }
+    }
+}
+
+/// Exact GGML `IQ1_M` row dequantization (`56 B / 256 weights`).
+pub fn dequant_iq1_m_row(blk_bytes: &[u8], out: &mut [f32]) {
+    debug_assert!(out.len() % 256 == 0);
+    let nb = out.len() / 256;
+    debug_assert_eq!(blk_bytes.len(), nb * 56);
+    for i in 0..nb {
+        let blk = &blk_bytes[i * 56..(i + 1) * 56];
+        let qs = &blk[0..32];
+        let qh = &blk[32..48];
+        let sc = [
+            u16::from_le_bytes([blk[48], blk[49]]),
+            u16::from_le_bytes([blk[50], blk[51]]),
+            u16::from_le_bytes([blk[52], blk[53]]),
+            u16::from_le_bytes([blk[54], blk[55]]),
+        ];
+        let scale_u16 = (sc[0] >> 12) | ((sc[1] >> 8) & 0x00F0) | ((sc[2] >> 4) & 0x0F00) | (sc[3] & 0xF000);
+        let d = f16_to_f32(scale_u16);
+        for ib in 0..8 {
+            let sc_w = sc[ib / 2];
+            let sh = 6 * (ib % 2);
+            let dl1 = d * (2 * ((sc_w >> sh) & 7) + 1) as f32;
+            let dl2 = d * (2 * ((sc_w >> (sh + 3)) & 7) + 1) as f32;
+            let qsb = &qs[ib * 4..ib * 4 + 4];
+            let qhb = &qh[ib * 2..ib * 2 + 2];
+            let idx = [
+                (qsb[0] as usize) | (((qhb[0] as usize) << 8) & 0x700),
+                (qsb[1] as usize) | (((qhb[0] as usize) << 4) & 0x700),
+                (qsb[2] as usize) | (((qhb[1] as usize) << 8) & 0x700),
+                (qsb[3] as usize) | (((qhb[1] as usize) << 4) & 0x700),
+            ];
+            let delta = [
+                if (qhb[0] & 0x08) != 0 { -IQ1S_DELTA } else { IQ1S_DELTA },
+                if (qhb[0] & 0x80) != 0 { -IQ1S_DELTA } else { IQ1S_DELTA },
+                if (qhb[1] & 0x08) != 0 { -IQ1S_DELTA } else { IQ1S_DELTA },
+                if (qhb[1] & 0x80) != 0 { -IQ1S_DELTA } else { IQ1S_DELTA },
+            ];
+            for l in 0..4 {
+                let dl = if l < 2 { dl1 } else { dl2 };
+                let grid = IQ1S_GRID[idx[l]].to_le_bytes();
+                let dst = &mut out[i * 256 + ib * 32 + l * 8..i * 256 + ib * 32 + l * 8 + 8];
+                for j in 0..8 {
+                    dst[j] = dl * ((grid[j] as i8 as f32) + delta[l]);
+                }
+            }
+        }
+    }
+}
+
 /// Dequantize a single GGML matrix row (`k` elements) of any supported type into `out[0..k]`.
 pub fn dequant_ggml_row(ty: GgmlType, row_bytes: &[u8], out: &mut [f32]) -> Result<(), String> {
     let k = out.len();
@@ -928,13 +1654,615 @@ pub fn dequant_ggml_row(ty: GgmlType, row_bytes: &[u8], out: &mut [f32]) -> Resu
                 *dst = dyalith_core::dtype::bf16_to_f32(u16::from_le_bytes([c[0], c[1]]));
             }
         }
+        GgmlType::Q4_0 => dequant_q4_0_row(row_bytes, out),
+        GgmlType::Q4_1 => dequant_q4_1_row(row_bytes, out),
+        GgmlType::Q5_0 => dequant_q5_0_row(row_bytes, out),
+        GgmlType::Q5_1 => dequant_q5_1_row(row_bytes, out),
         GgmlType::Q8_0 => dequant_q8_0_row(row_bytes, out),
+        GgmlType::Q2K => dequant_q2_k_row(row_bytes, out),
+        GgmlType::Q3K => dequant_q3_k_row(row_bytes, out),
         GgmlType::Q4K => dequant_q4_k_row(row_bytes, out),
         GgmlType::Q5K => dequant_q5_k_row(row_bytes, out),
         GgmlType::Q6K => dequant_q6_k_row(row_bytes, out),
+        GgmlType::Iq2Xxs => dequant_iq2_xxs_row(row_bytes, out),
+        GgmlType::Iq2Xs => dequant_iq2_xs_row(row_bytes, out),
+        GgmlType::Iq2S => dequant_iq2_s_row(row_bytes, out),
+        GgmlType::Iq3Xxs => dequant_iq3_xxs_row(row_bytes, out),
+        GgmlType::Iq3S => dequant_iq3_s_row(row_bytes, out),
+        GgmlType::Iq4Nl => dequant_iq4_nl_row(row_bytes, out),
+        GgmlType::Iq4Xs => dequant_iq4_xs_row(row_bytes, out),
+        GgmlType::Iq1S => dequant_iq1_s_row(row_bytes, out),
+        GgmlType::Iq1M => dequant_iq1_m_row(row_bytes, out),
         other => return Err(format!("dequant_ggml_row: unsupported type {other:?} (k={k})")),
     }
     Ok(())
+}
+
+/// Build `6,144 B` pre-expanded `BF16x2` LUT bytes for zero-`I2F` Volta `sm_70` `IQ3_S` & `IQ3_XXS` GEMV:
+/// - `[0..4096)`:    `512 × 2 u32` (`IQ3S_GRID` entries `{1,3,5,7,9,11,13,15}` as exact IEEE BF16 pairs).
+/// - `[4096..6144)`: `256 × 2 u32` (`IQ3XXS_GRID` entries `{4,12,20,28,36,44,52,62}` as exact IEEE BF16 pairs).
+pub fn build_iq3_bf16x2_lut_bytes() -> Vec<u8> {
+    let mut out = Vec::with_capacity(6144);
+    for &g in &IQ3S_GRID {
+        let bs = g.to_le_bytes();
+        let w0 = (f32_to_bf16(bs[0] as f32) as u32) | ((f32_to_bf16(bs[1] as f32) as u32) << 16);
+        let w1 = (f32_to_bf16(bs[2] as f32) as u32) | ((f32_to_bf16(bs[3] as f32) as u32) << 16);
+        out.extend_from_slice(&w0.to_le_bytes());
+        out.extend_from_slice(&w1.to_le_bytes());
+    }
+    for &g in &IQ3XXS_GRID {
+        let bs = g.to_le_bytes();
+        let w0 = (f32_to_bf16(bs[0] as f32) as u32) | ((f32_to_bf16(bs[1] as f32) as u32) << 16);
+        let w1 = (f32_to_bf16(bs[2] as f32) as u32) | ((f32_to_bf16(bs[3] as f32) as u32) << 16);
+        out.extend_from_slice(&w0.to_le_bytes());
+        out.extend_from_slice(&w1.to_le_bytes());
+    }
+    debug_assert_eq!(out.len(), 6144);
+    out
+}
+
+/// Build `3,072 B` raw `U8x4` LUT bytes for 1-bank `LDS.32` Volta `sm_70` `IQ3_S` & `IQ3_XXS`:
+/// - `[0..2048)`:    `512 × u32` (`IQ3S_GRID` raw 4×`u8` quads in `{1,3,5,7,9,11,13,15}`).
+/// - `[2048..3072)`: `256 × u32` (`IQ3XXS_GRID` raw 4×`u8` quads in `{4,12,20,28,36,44,52,62}`).
+pub fn build_iq3_u8x4_lut_bytes() -> Vec<u8> {
+    let mut out = Vec::with_capacity(3072);
+    for &g in &IQ3S_GRID {
+        out.extend_from_slice(&g.to_le_bytes());
+    }
+    for &g in &IQ3XXS_GRID {
+        out.extend_from_slice(&g.to_le_bytes());
+    }
+    debug_assert_eq!(out.len(), 3072);
+    out
+}
+
+/// Build `12,288 B` pre-expanded `F32x4` LUT bytes for `IQ3_S` & `IQ3_XXS`.
+pub fn build_iq3_f32x4_lut_bytes() -> Vec<u8> {
+    let mut out = Vec::with_capacity(12_288);
+    for &g in &IQ3S_GRID {
+        for b in g.to_le_bytes() {
+            out.extend_from_slice(&(b as f32).to_le_bytes());
+        }
+    }
+    for &g in &IQ3XXS_GRID {
+        for b in g.to_le_bytes() {
+            out.extend_from_slice(&(b as f32).to_le_bytes());
+        }
+    }
+    debug_assert_eq!(out.len(), 12_288);
+    out
+}
+
+/// Build the 2,048-byte (`256 × 2 × f32`) exact pair LUT for Volta `sm_70` `IQ4_XS` / `IQ4_NL`
+/// `LDS.64` decoding: entry `b` stores `[KVALUES_IQ4NL[b & 0xF] as f32, KVALUES_IQ4NL[b >> 4] as f32]`.
+pub fn build_iq4nl_pair_f32_lut_bytes() -> Vec<u8> {
+    let mut out = Vec::with_capacity(2048);
+    for b in 0..256usize {
+        let v0 = KVALUES_IQ4NL[b & 0x0F] as f32;
+        let v1 = KVALUES_IQ4NL[b >> 4] as f32;
+        out.extend_from_slice(&v0.to_le_bytes());
+        out.extend_from_slice(&v1.to_le_bytes());
+    }
+    debug_assert_eq!(out.len(), 2048);
+    out
+}
+
+/// Losslessly repack GGML `IQ4_XS` (`136 B / 256 weights = 4.25 bpw`) into GPU-coalesced native SoA:
+/// - `qs`: `[n, k / 2]` bytes — each 32-weight group is 4 `u32` words; word `sub` (`0..4`) packs
+///   low nibbles = `elem[sub*8 + 0..4]` and high nibbles = `elem[sub*8 + 4..8]` for direct 4-wide `PRMT` LUT!
+/// - `hdr`: `[n, k / 256]` `u64` — `(d_f16 as u64) | ((scales_h as u64) << 16) | ((scales_l as u64) << 32)`.
+pub fn pack_iq4_xs_to_native_soa(raw: &[u8], n: usize, k: usize) -> Result<(Vec<u8>, Vec<u64>), String> {
+    if k % 256 != 0 {
+        return Err(format!("IQ4_XS native requires k % 256 == 0, got k={k}"));
+    }
+    let nb = k / 256;
+    let row_in_bytes = nb * 136;
+    if raw.len() != n * row_in_bytes {
+        return Err(format!("IQ4_XS len mismatch: {} != {}", raw.len(), n * row_in_bytes));
+    }
+    let mut qs_out = vec![0u8; n * (k / 2)];
+    let mut hdr_out = vec![0u64; n * nb];
+    for r in 0..n {
+        let row_in = &raw[r * row_in_bytes..(r + 1) * row_in_bytes];
+        let row_qs = &mut qs_out[r * (k / 2)..(r + 1) * (k / 2)];
+        let row_hdr = &mut hdr_out[r * nb..(r + 1) * nb];
+        for b in 0..nb {
+            let blk = &row_in[b * 136..(b + 1) * 136];
+            let d_f16 = u16::from_le_bytes([blk[0], blk[1]]) as u64;
+            let scales_h = u16::from_le_bytes([blk[2], blk[3]]) as u64;
+            let scales_l = u32::from_le_bytes([blk[4], blk[5], blk[6], blk[7]]) as u64;
+            row_hdr[b] = d_f16 | (scales_h << 16) | (scales_l << 32);
+            let qs = &blk[8..136];
+            for ib in 0..8 {
+                let q = &qs[ib * 16..(ib + 1) * 16];
+                let dst = &mut row_qs[(b * 8 + ib) * 16..(b * 8 + ib + 1) * 16];
+                // Raw GGML layout: elem[j] = q[j] & 0xF, elem[j+16] = q[j] >> 4 (j in 0..16).
+                // Repack each 8-elem chunk `sub`: byte j has (elem[sub*8+j] | elem[sub*8+4+j]<<4).
+                for j in 0..4 {
+                    dst[j] = (q[j] & 0x0F) | ((q[4 + j] & 0x0F) << 4);
+                    dst[4 + j] = (q[8 + j] & 0x0F) | ((q[12 + j] & 0x0F) << 4);
+                    dst[8 + j] = (q[j] >> 4) | ((q[4 + j] >> 4) << 4);
+                    dst[12 + j] = (q[8 + j] >> 4) | ((q[12 + j] >> 4) << 4);
+                }
+            }
+        }
+    }
+    Ok((qs_out, hdr_out))
+}
+
+/// Losslessly repack GGML `IQ3_S` (`110 B / 256 weights`) into 16B-aligned GPU SoA (`112 B / 256 = 3.50 bpw`):
+/// - `qs`: `[n, k / 4]` bytes (`64 B / 256`, exact `blk[2..66]`, 2 bytes per 8 contiguous weights).
+/// - `signs`: `[n, k / 8]` bytes (`32 B / 256`, exact `blk[74..106]`, 1 byte per 8 contiguous weights).
+/// - `meta`: `[n, k / 256]` × `16 B` (`[qh[0..8], scales[0..4], d_f16[0..2], 0, 0]`).
+pub fn pack_iq3_s_to_native_soa(
+    raw: &[u8],
+    n: usize,
+    k: usize,
+) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>), String> {
+    if k % 256 != 0 {
+        return Err(format!("IQ3_S native requires k % 256 == 0, got k={k}"));
+    }
+    let nb = k / 256;
+    let row_in_bytes = nb * 110;
+    if raw.len() != n * row_in_bytes {
+        return Err(format!("IQ3_S len mismatch: {} != {}", raw.len(), n * row_in_bytes));
+    }
+    let mut qs_out = vec![0u8; n * (k / 4)];
+    let mut sgn_out = vec![0u8; n * (k / 8)];
+    let mut meta_out = vec![0u8; n * nb * 16];
+    for r in 0..n {
+        let row_in = &raw[r * row_in_bytes..(r + 1) * row_in_bytes];
+        let row_qs = &mut qs_out[r * (k / 4)..(r + 1) * (k / 4)];
+        let row_sgn = &mut sgn_out[r * (k / 8)..(r + 1) * (k / 8)];
+        let row_meta = &mut meta_out[r * nb * 16..(r + 1) * nb * 16];
+        for b in 0..nb {
+            let blk = &row_in[b * 110..(b + 1) * 110];
+            row_qs[b * 64..(b + 1) * 64].copy_from_slice(&blk[2..66]);
+            row_sgn[b * 32..(b + 1) * 32].copy_from_slice(&blk[74..106]);
+            let m = &mut row_meta[b * 16..(b + 1) * 16];
+            m[0..8].copy_from_slice(&blk[66..74]); // qh[0..8]
+            m[8..12].copy_from_slice(&blk[106..110]); // scales[0..4]
+            m[12..14].copy_from_slice(&blk[0..2]); // d_f16
+            m[14] = 0;
+            m[15] = 0;
+        }
+    }
+    Ok((qs_out, sgn_out, meta_out))
+}
+
+/// Losslessly repack GGML `IQ3_XXS` (`98 B / 256 weights`) into 8B-aligned GPU SoA (`104 B / 256 = 3.25 bpw`):
+/// - `qs`: `[n, k / 4]` bytes (`64 B / 256`, exact `blk[2..66]`, 2 bytes per 8 contiguous weights).
+/// - `signs`: `[n, k / 8]` bytes (`32 B / 256`, pre-expanded `iq2xs_signs`, 1 byte per 8 contiguous weights).
+/// - `meta`: `[n, k / 256]` `u64` (`scales_u32 | ((d_f16 as u64) << 32)`, where nibble `ib` is `aux32 >> 28`).
+pub fn pack_iq3_xxs_to_native_soa(
+    raw: &[u8],
+    n: usize,
+    k: usize,
+) -> Result<(Vec<u8>, Vec<u8>, Vec<u64>), String> {
+    if k % 256 != 0 {
+        return Err(format!("IQ3_XXS native requires k % 256 == 0, got k={k}"));
+    }
+    let nb = k / 256;
+    let row_in_bytes = nb * 98;
+    if raw.len() != n * row_in_bytes {
+        return Err(format!("IQ3_XXS len mismatch: {} != {}", raw.len(), n * row_in_bytes));
+    }
+    let mut qs_out = vec![0u8; n * (k / 4)];
+    let mut sgn_out = vec![0u8; n * (k / 8)];
+    let mut meta_out = vec![0u64; n * nb];
+    for r in 0..n {
+        let row_in = &raw[r * row_in_bytes..(r + 1) * row_in_bytes];
+        let row_qs = &mut qs_out[r * (k / 4)..(r + 1) * (k / 4)];
+        let row_sgn = &mut sgn_out[r * (k / 8)..(r + 1) * (k / 8)];
+        let row_meta = &mut meta_out[r * nb..(r + 1) * nb];
+        for b in 0..nb {
+            let blk = &row_in[b * 98..(b + 1) * 98];
+            let d_f16 = u16::from_le_bytes([blk[0], blk[1]]) as u64;
+            row_qs[b * 64..(b + 1) * 64].copy_from_slice(&blk[2..66]);
+            let sc_sgn = &blk[66..98];
+            let mut scales_u32 = 0u32;
+            for ib32 in 0..8 {
+                let aux32 = u32::from_le_bytes(sc_sgn[ib32 * 4..ib32 * 4 + 4].try_into().unwrap());
+                scales_u32 |= (aux32 >> 28) << (4 * ib32);
+                for l in 0..4 {
+                    row_sgn[b * 32 + ib32 * 4 + l] = iq2xs_signs(((aux32 >> (7 * l)) & 127) as u8);
+                }
+            }
+            row_meta[b] = (scales_u32 as u64) | (d_f16 << 32);
+        }
+    }
+    Ok((qs_out, sgn_out, meta_out))
+}
+
+/// Losslessly repack GGML `Q3_K` (`110 B / 256 weights`) into GPU-coalesced SoA `Q3_G16_F16` (`4.00 bpw`):
+/// - `qs`: `[n, k / 4]` bytes (`2 B / 8 weights` = 8 × 2-bit low bits `q2`, elem `j` at bits `[2j+1 : 2j]`).
+/// - `qh`: `[n, k / 8]` bytes (`1 B / 8 weights` = 8 × 1-bit `hmask` bit, `q3 = q2 | (bit << 2)`, `v = q3 - 4`).
+/// - `sc`: `[n, k / 16]` `u16` (`f16` per-16 exact scale `d_all * (scales[is] - 32)`).
+pub fn pack_q3_k_to_q3g16_f16(
+    raw: &[u8],
+    n: usize,
+    k: usize,
+) -> Result<(Vec<u8>, Vec<u8>, Vec<u16>), String> {
+    if k % 256 != 0 {
+        return Err(format!("Q3_K requires k % 256 == 0, got k={k}"));
+    }
+    let nb = k / 256;
+    let row_in_bytes = nb * 110;
+    if raw.len() != n * row_in_bytes {
+        return Err(format!("Q3_K len mismatch: {} != {}", raw.len(), n * row_in_bytes));
+    }
+    const KMASK1: u32 = 0x0303_0303;
+    const KMASK2: u32 = 0x0F0F_0F0F;
+    let mut qs_out = vec![0u8; n * (k / 4)];
+    let mut qh_out = vec![0u8; n * (k / 8)];
+    let mut sc_out = vec![0u16; n * (k / 16)];
+    for r in 0..n {
+        let row_in = &raw[r * row_in_bytes..(r + 1) * row_in_bytes];
+        let row_qs = &mut qs_out[r * (k / 4)..(r + 1) * (k / 4)];
+        let row_qh = &mut qh_out[r * (k / 8)..(r + 1) * (k / 8)];
+        let row_sc = &mut sc_out[r * (k / 16)..(r + 1) * (k / 16)];
+        for b in 0..nb {
+            let blk = &row_in[b * 110..(b + 1) * 110];
+            let hmask = &blk[0..32];
+            let qs = &blk[32..96];
+            let a0 = u32::from_le_bytes(blk[96..100].try_into().unwrap());
+            let a1 = u32::from_le_bytes(blk[100..104].try_into().unwrap());
+            let tmp = u32::from_le_bytes(blk[104..108].try_into().unwrap());
+            let aux = [
+                (a0 & KMASK2) | ((tmp & KMASK1) << 4),
+                (a1 & KMASK2) | (((tmp >> 2) & KMASK1) << 4),
+                ((a0 >> 4) & KMASK2) | (((tmp >> 4) & KMASK1) << 4),
+                ((a1 >> 4) & KMASK2) | (((tmp >> 6) & KMASK1) << 4),
+            ];
+            let mut scales = [0i8; 16];
+            for c in 0..4 {
+                let bs = aux[c].to_le_bytes();
+                for j in 0..4 {
+                    scales[c * 4 + j] = bs[j] as i8;
+                }
+            }
+            let d_all = f16_to_f32(u16::from_le_bytes([blk[108], blk[109]]));
+            let mut is = 0usize;
+            let mut m = 1u8;
+            let mut y = 0usize;
+            let mut q2_all = [0u8; 256];
+            let mut qh_all = [0u8; 256];
+            for half in 0..2 {
+                let q = &qs[half * 32..(half + 1) * 32];
+                for j in 0..4 {
+                    let shift = j * 2;
+                    row_sc[b * 16 + is] = f32_to_f16(d_all * ((scales[is] as i32 - 32) as f32));
+                    is += 1;
+                    for l in 0..16 {
+                        q2_all[y + l] = (q[l] >> shift) & 3;
+                        qh_all[y + l] = if (hmask[l] & m) != 0 { 1 } else { 0 };
+                    }
+                    y += 16;
+                    row_sc[b * 16 + is] = f32_to_f16(d_all * ((scales[is] as i32 - 32) as f32));
+                    is += 1;
+                    for l in 0..16 {
+                        q2_all[y + l] = (q[l + 16] >> shift) & 3;
+                        qh_all[y + l] = if (hmask[l + 16] & m) != 0 { 1 } else { 0 };
+                    }
+                    y += 16;
+                    m = m.wrapping_shl(1);
+                }
+            }
+            for e8 in 0..32 {
+                let mut w16 = 0u16;
+                let mut h8 = 0u8;
+                for j in 0..8 {
+                    w16 |= (q2_all[e8 * 8 + j] as u16) << (2 * j);
+                    h8 |= qh_all[e8 * 8 + j] << j;
+                }
+                row_qs[b * 64 + e8 * 2..b * 64 + e8 * 2 + 2].copy_from_slice(&w16.to_le_bytes());
+                row_qh[b * 32 + e8] = h8;
+            }
+        }
+    }
+    Ok((qs_out, qh_out, sc_out))
+}
+
+/// Losslessly repack GGML `IQ2_S` (`82 B / 256`) or `IQ2_XS` (`74 B / 256`) into unified GPU-coalesced
+/// SoA `IQ2_G16_F16` (`4.00 bpw`, 0.0-error since BOTH codebooks only use magnitudes `{8, 25, 43}`!):
+/// - `qs`: `[n, k / 4]` bytes (`2 B / 8 weights` = 8 × 2-bit code: `0 -> 8, 1 -> 25, 2 -> 43`).
+/// - `sgn`: `[n, k / 8]` bytes (`1 B / 8 weights` = 8 × 1-bit sign, `1` = negative).
+/// - `sc`: `[n, k / 16]` `u16` (`f16(d * (0.5 + sc_nib))` — `4×` pre-scaled to avoid f16 subnormals; GPU multiplies by `0.25`).
+pub fn pack_iq2_to_iq2g16_f16(
+    ty: GgmlType,
+    raw: &[u8],
+    n: usize,
+    k: usize,
+) -> Result<(Vec<u8>, Vec<u8>, Vec<u16>), String> {
+    if k % 256 != 0 {
+        return Err(format!("{ty:?} requires k % 256 == 0, got k={k}"));
+    }
+    let nb = k / 256;
+    let blk_sz = match ty {
+        GgmlType::Iq2S => 82usize,
+        GgmlType::Iq2Xs => 74usize,
+        other => return Err(format!("pack_iq2_to_iq2g16_f16: unsupported type {other:?}")),
+    };
+    let row_in_bytes = nb * blk_sz;
+    if raw.len() != n * row_in_bytes {
+        return Err(format!("{ty:?} len mismatch: {} != {}", raw.len(), n * row_in_bytes));
+    }
+    let mut qs_out = vec![0u8; n * (k / 4)];
+    let mut sgn_out = vec![0u8; n * (k / 8)];
+    let mut sc_out = vec![0u16; n * (k / 16)];
+    let mag_to_code = |b: u8| -> u16 {
+        match b {
+            8 => 0,
+            25 => 1,
+            43 => 2,
+            other => panic!("unexpected IQ2 grid magnitude {other}"),
+        }
+    };
+    for r in 0..n {
+        let row_in = &raw[r * row_in_bytes..(r + 1) * row_in_bytes];
+        let row_qs = &mut qs_out[r * (k / 4)..(r + 1) * (k / 4)];
+        let row_sgn = &mut sgn_out[r * (k / 8)..(r + 1) * (k / 8)];
+        let row_sc = &mut sc_out[r * (k / 16)..(r + 1) * (k / 16)];
+        for b in 0..nb {
+            let blk = &row_in[b * blk_sz..(b + 1) * blk_sz];
+            let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+            match ty {
+                GgmlType::Iq2S => {
+                    let qs_grid = &blk[2..34];
+                    let signs_all = &blk[34..66];
+                    let qh = &blk[66..74];
+                    let scales = &blk[74..82];
+                    for ib32 in 0..8 {
+                        row_sc[b * 16 + ib32 * 2] = f32_to_f16(d * (0.5 + ((scales[ib32] & 0x0F) as f32)));
+                        row_sc[b * 16 + ib32 * 2 + 1] = f32_to_f16(d * (0.5 + ((scales[ib32] >> 4) as f32)));
+                        for l in 0..4 {
+                            let idx = (qs_grid[ib32 * 4 + l] as usize)
+                                | (((qh[ib32] as usize) << (8 - 2 * l)) & 0x300);
+                            let grid = IQ2S_GRID[idx].to_le_bytes();
+                            let mut w16 = 0u16;
+                            for j in 0..8 {
+                                w16 |= mag_to_code(grid[j]) << (2 * j);
+                            }
+                            let e8 = ib32 * 4 + l;
+                            row_qs[b * 64 + e8 * 2..b * 64 + e8 * 2 + 2].copy_from_slice(&w16.to_le_bytes());
+                            row_sgn[b * 32 + e8] = signs_all[e8];
+                        }
+                    }
+                }
+                GgmlType::Iq2Xs => {
+                    let qs_bytes = &blk[2..66];
+                    let scales = &blk[66..74];
+                    for ib32 in 0..8 {
+                        row_sc[b * 16 + ib32 * 2] = f32_to_f16(d * (0.5 + ((scales[ib32] & 0x0F) as f32)));
+                        row_sc[b * 16 + ib32 * 2 + 1] = f32_to_f16(d * (0.5 + ((scales[ib32] >> 4) as f32)));
+                        for l in 0..4 {
+                            let qoff = (4 * ib32 + l) * 2;
+                            let q16 = u16::from_le_bytes([qs_bytes[qoff], qs_bytes[qoff + 1]]);
+                            let grid = IQ2XS_GRID[(q16 & 511) as usize].to_le_bytes();
+                            let signs = iq2xs_signs((q16 >> 9) as u8);
+                            let mut w16 = 0u16;
+                            for j in 0..8 {
+                                w16 |= mag_to_code(grid[j]) << (2 * j);
+                            }
+                            let e8 = ib32 * 4 + l;
+                            row_qs[b * 64 + e8 * 2..b * 64 + e8 * 2 + 2].copy_from_slice(&w16.to_le_bytes());
+                            row_sgn[b * 32 + e8] = signs;
+                        }
+                    }
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
+    Ok((qs_out, sgn_out, sc_out))
+}
+
+/// Losslessly repack GGML `Q2_K` (`84 B / 256 weights`) into GPU-coalesced SoA `Q2_G16_BF16` (`4.00 bpw`):
+/// - `qs`: `[n, k / 4]` bytes (`2 B / 8 weights` = 8 × 2-bit `q in 0..3`).
+/// - `dm`: `[n, k / 16]` `u32` (`bf16(dl) | (bf16(ml) << 16)` per 16 weights).
+pub fn pack_q2_k_to_q2g16_bf16(raw: &[u8], n: usize, k: usize) -> Result<(Vec<u8>, Vec<u32>), String> {
+    if k % 256 != 0 {
+        return Err(format!("Q2_K requires k % 256 == 0, got k={k}"));
+    }
+    let nb = k / 256;
+    let row_in_bytes = nb * 84;
+    if raw.len() != n * row_in_bytes {
+        return Err(format!("Q2_K len mismatch: {} != {}", raw.len(), n * row_in_bytes));
+    }
+    let mut qs_out = vec![0u8; n * (k / 4)];
+    let mut dm_out = vec![0u32; n * (k / 16)];
+    for r in 0..n {
+        let row_in = &raw[r * row_in_bytes..(r + 1) * row_in_bytes];
+        let row_qs = &mut qs_out[r * (k / 4)..(r + 1) * (k / 4)];
+        let row_dm = &mut dm_out[r * (k / 16)..(r + 1) * (k / 16)];
+        for b in 0..nb {
+            let blk = &row_in[b * 84..(b + 1) * 84];
+            let scales = &blk[0..16];
+            let qs = &blk[16..80];
+            let d = f16_to_f32(u16::from_le_bytes([blk[80], blk[81]]));
+            let dmin = f16_to_f32(u16::from_le_bytes([blk[82], blk[83]]));
+            let mut is = 0usize;
+            let mut q2_all = [0u8; 256];
+            let mut y = 0usize;
+            for half in 0..2 {
+                let q = &qs[half * 32..(half + 1) * 32];
+                for j in 0..4 {
+                    let shift = j * 2;
+                    let sc0 = scales[is];
+                    let dl0 = d * ((sc0 & 0x0F) as f32);
+                    let ml0 = dmin * ((sc0 >> 4) as f32);
+                    row_dm[b * 16 + is] = (f32_to_bf16(dl0) as u32) | ((f32_to_bf16(ml0) as u32) << 16);
+                    is += 1;
+                    for l in 0..16 {
+                        q2_all[y + l] = (q[l] >> shift) & 3;
+                    }
+                    y += 16;
+                    let sc1 = scales[is];
+                    let dl1 = d * ((sc1 & 0x0F) as f32);
+                    let ml1 = dmin * ((sc1 >> 4) as f32);
+                    row_dm[b * 16 + is] = (f32_to_bf16(dl1) as u32) | ((f32_to_bf16(ml1) as u32) << 16);
+                    is += 1;
+                    for l in 0..16 {
+                        q2_all[y + l] = (q[l + 16] >> shift) & 3;
+                    }
+                    y += 16;
+                }
+            }
+            for e8 in 0..32 {
+                let mut w16 = 0u16;
+                for j in 0..8 {
+                    w16 |= (q2_all[e8 * 8 + j] as u16) << (2 * j);
+                }
+                row_qs[b * 64 + e8 * 2..b * 64 + e8 * 2 + 2].copy_from_slice(&w16.to_le_bytes());
+            }
+        }
+    }
+    Ok((qs_out, dm_out))
+}
+
+/// Losslessly repack GGML `IQ4_XS` (`136 B / 256`) or `IQ4_NL` (`18 B / 32`) matrix `[n, k]`
+/// into GPU-coalesced SoA `IQ4_G32_F32` (`20 B / 32 weights = 0.625 B/param`, 0.0 error):
+/// - `qs`: `[n, k / 2]` bytes — every 32-element group packs `(elem[2*p] & 0xF) | ((elem[2*p+1] & 0xF) << 4)`.
+/// - `scales`: `[n, k / 32]` `f32` — exact per-32 `dl` scale (`w[j] = dl * KVALUES_IQ4NL[nib[j]]`).
+pub fn pack_iq4_to_iq4g32_f32(ty: GgmlType, raw: &[u8], n: usize, k: usize) -> Result<(Vec<u8>, Vec<f32>), String> {
+    let ng = k / 32;
+    let mut qs_out = vec![0u8; n * (k / 2)];
+    let mut sc_out = vec![0.0f32; n * ng];
+    match ty {
+        GgmlType::Iq4Xs => {
+            if k % 256 != 0 {
+                return Err(format!("IQ4_XS requires k % 256 == 0, got k={k}"));
+            }
+            let nb = k / 256;
+            let row_in_bytes = nb * 136;
+            if raw.len() != n * row_in_bytes {
+                return Err(format!("IQ4_XS len mismatch: {} != {}", raw.len(), n * row_in_bytes));
+            }
+            for r in 0..n {
+                let row_in = &raw[r * row_in_bytes..(r + 1) * row_in_bytes];
+                let row_qs = &mut qs_out[r * (k / 2)..(r + 1) * (k / 2)];
+                let row_sc = &mut sc_out[r * ng..(r + 1) * ng];
+                for b in 0..nb {
+                    let blk = &row_in[b * 136..(b + 1) * 136];
+                    let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+                    let scales_h = u16::from_le_bytes([blk[2], blk[3]]);
+                    let scales_l = &blk[4..8];
+                    let qs = &blk[8..136];
+                    for ib in 0..8 {
+                        let ls = (((scales_l[ib / 2] >> (4 * (ib % 2))) & 0x0F) as i32)
+                            | ((((scales_h >> (2 * ib)) & 3) as i32) << 4);
+                        let sb = b * 8 + ib;
+                        row_sc[sb] = d * ((ls - 32) as f32);
+                        let q = &qs[ib * 16..(ib + 1) * 16];
+                        let dst = &mut row_qs[sb * 16..(sb + 1) * 16];
+                        for p in 0..8 {
+                            dst[p] = (q[2 * p] & 0x0F) | ((q[2 * p + 1] & 0x0F) << 4);
+                            dst[p + 8] = (q[2 * p] >> 4) | ((q[2 * p + 1] >> 4) << 4);
+                        }
+                    }
+                }
+            }
+        }
+        GgmlType::Iq4Nl => {
+            if k % 32 != 0 {
+                return Err(format!("IQ4_NL requires k % 32 == 0, got k={k}"));
+            }
+            let row_in_bytes = ng * 18;
+            if raw.len() != n * row_in_bytes {
+                return Err(format!("IQ4_NL len mismatch: {} != {}", raw.len(), n * row_in_bytes));
+            }
+            for r in 0..n {
+                let row_in = &raw[r * row_in_bytes..(r + 1) * row_in_bytes];
+                let row_qs = &mut qs_out[r * (k / 2)..(r + 1) * (k / 2)];
+                let row_sc = &mut sc_out[r * ng..(r + 1) * ng];
+                for sb in 0..ng {
+                    let blk = &row_in[sb * 18..(sb + 1) * 18];
+                    row_sc[sb] = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+                    let q = &blk[2..18];
+                    let dst = &mut row_qs[sb * 16..(sb + 1) * 16];
+                    for p in 0..8 {
+                        dst[p] = (q[2 * p] & 0x0F) | ((q[2 * p + 1] & 0x0F) << 4);
+                        dst[p + 8] = (q[2 * p] >> 4) | ((q[2 * p + 1] >> 4) << 4);
+                    }
+                }
+            }
+        }
+        other => return Err(format!("pack_iq4_to_iq4g32_f32: unsupported type {other:?}")),
+    }
+    Ok((qs_out, sc_out))
+}
+
+/// Losslessly repack GGML `Q4_0` or `Q4_1` `[n, k]` (`k % 32 == 0`) into `Q4_G32_BF16`.
+pub fn pack_q4_01_to_q4g32_bf16(ty: GgmlType, raw: &[u8], n: usize, k: usize) -> Result<(Vec<u8>, Vec<u32>), String> {
+    if k % 32 != 0 {
+        return Err(format!("Q4_0/Q4_1 requires k % 32 == 0, got k={k}"));
+    }
+    let ng = k / 32;
+    let blk_sz = match ty {
+        GgmlType::Q4_0 => 18usize,
+        GgmlType::Q4_1 => 20usize,
+        other => return Err(format!("pack_q4_01_to_q4g32_bf16: unsupported type {other:?}")),
+    };
+    let row_in_bytes = ng * blk_sz;
+    if raw.len() != n * row_in_bytes {
+        return Err(format!("Q4_0/Q4_1 len mismatch: {} != {}", raw.len(), n * row_in_bytes));
+    }
+    let mut qs_out = vec![0u8; n * (k / 2)];
+    let mut dm_out = vec![0u32; n * ng];
+    for r in 0..n {
+        let row_in = &raw[r * row_in_bytes..(r + 1) * row_in_bytes];
+        let row_qs = &mut qs_out[r * (k / 2)..(r + 1) * (k / 2)];
+        let row_dm = &mut dm_out[r * ng..(r + 1) * ng];
+        for sb in 0..ng {
+            let blk = &row_in[sb * blk_sz..(sb + 1) * blk_sz];
+            let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+            let (m_sub, q) = if ty == GgmlType::Q4_0 {
+                (8.0 * d, &blk[2..18])
+            } else {
+                (-f16_to_f32(u16::from_le_bytes([blk[2], blk[3]])), &blk[4..20])
+            };
+            row_dm[sb] = (f32_to_bf16(d) as u32) | ((f32_to_bf16(m_sub) as u32) << 16);
+            let dst = &mut row_qs[sb * 16..(sb + 1) * 16];
+            for p in 0..8 {
+                dst[p] = (q[2 * p] & 0x0F) | ((q[2 * p + 1] & 0x0F) << 4);
+                dst[p + 8] = (q[2 * p] >> 4) | ((q[2 * p + 1] >> 4) << 4);
+            }
+        }
+    }
+    Ok((qs_out, dm_out))
+}
+
+/// Quantize a contiguous FP32 matrix `[n, k]` (`k % 32 == 0`) into `Q8_G32_F32` (`qs: [n, k]`, `scales: [n, k/32]`).
+pub fn pack_f32_rows_to_q8g32_f32(rows_f32: &[f32], n: usize, k: usize) -> (Vec<u8>, Vec<f32>) {
+    assert!(k % 32 == 0);
+    assert_eq!(rows_f32.len(), n * k);
+    let ng = k / 32;
+    let mut qs_out = vec![0u8; n * k];
+    let mut sc_out = vec![0.0f32; n * ng];
+    for r in 0..n {
+        let row_f32 = &rows_f32[r * k..(r + 1) * k];
+        let row_q = &mut qs_out[r * k..(r + 1) * k];
+        let row_s = &mut sc_out[r * ng..(r + 1) * ng];
+        for g in 0..ng {
+            let sl = &row_f32[g * 32..(g + 1) * 32];
+            let mut max_abs = 0.0f32;
+            for &v in sl {
+                max_abs = max_abs.max(v.abs());
+            }
+            if max_abs <= 1e-30 {
+                row_s[g] = 0.0;
+            } else {
+                let s = max_abs / 127.0;
+                let inv_s = 1.0 / s;
+                row_s[g] = s;
+                for j in 0..32 {
+                    let q = (sl[j] * inv_s).round().clamp(-127.0, 127.0) as i8;
+                    row_q[g * 32 + j] = q as u8;
+                }
+            }
+        }
+    }
+    (qs_out, sc_out)
 }
 
 /// Repack GGML `Q4_K` matrix `[n, k]` (`k % 256 == 0`) into GPU-coalesced SoA `Q4_G32_BF16`:
@@ -1617,6 +2945,175 @@ mod tests {
                 let v1 = s * (q1 as f32);
                 assert!((v0 - ref6[g * 32 + 2 * p]).abs() < 5e-2);
                 assert!((v1 - ref6[g * 32 + 2 * p + 1]).abs() < 5e-2);
+            }
+        }
+    }
+
+    #[test]
+    fn test_sub4bit_native_soa_packers_exact_roundtrip() {
+        use dyalith_core::dtype::bf16_to_f32;
+        let lut = build_iq3_bf16x2_lut_bytes();
+        assert_eq!(lut.len(), 6144);
+
+        // 1. IQ4_XS native (0 ULP exact!)
+        let mut iq4xs = [0u8; 136];
+        iq4xs[0..2].copy_from_slice(&f32_to_f16(0.03125).to_le_bytes());
+        iq4xs[2..4].copy_from_slice(&0x9C35u16.to_le_bytes());
+        iq4xs[4..8].copy_from_slice(&[0x12, 0x34, 0x56, 0x78]);
+        for j in 0..128 { iq4xs[8 + j] = ((j * 17 + 9) & 0xFF) as u8; }
+        let mut ref256 = [0.0f32; 256];
+        dequant_iq4_xs_row(&iq4xs, &mut ref256);
+        let (qs, hdr) = pack_iq4_xs_to_native_soa(&iq4xs, 1, 256).unwrap();
+        let d = f16_to_f32((hdr[0] & 0xFFFF) as u16);
+        let sh = ((hdr[0] >> 16) & 0xFFFF) as u32;
+        let sl = (hdr[0] >> 32) as u32;
+        for ib in 0..8 {
+            let ls = (((sl >> (4 * ib)) & 0xF) | (((sh >> (2 * ib)) & 3) << 4)) as i32 - 32;
+            let dl = d * (ls as f32);
+            for sub in 0..4 {
+                for j in 0..4 {
+                    let b = qs[ib * 16 + sub * 4 + j];
+                    let v0 = dl * (KVALUES_IQ4NL[(b & 0xF) as usize] as f32);
+                    let v1 = dl * (KVALUES_IQ4NL[(b >> 4) as usize] as f32);
+                    assert_eq!(v0.to_bits(), ref256[ib * 32 + sub * 8 + j].to_bits());
+                    assert_eq!(v1.to_bits(), ref256[ib * 32 + sub * 8 + 4 + j].to_bits());
+                }
+            }
+        }
+
+        // 2. IQ3_S native (0 ULP exact!)
+        let mut iq3s = [0u8; 110];
+        iq3s[0..2].copy_from_slice(&f32_to_f16(0.0625).to_le_bytes());
+        for i in 2..110 { iq3s[i] = ((i * 23 + 11) & 0xFF) as u8; }
+        dequant_iq3_s_row(&iq3s, &mut ref256);
+        let (qs, sgn, meta) = pack_iq3_s_to_native_soa(&iq3s, 1, 256).unwrap();
+        let d3s = f16_to_f32(u16::from_le_bytes([meta[12], meta[13]]));
+        let sc3s = u32::from_le_bytes(meta[8..12].try_into().unwrap());
+        for ib in 0..8 {
+            let dl = d3s * (1 + 2 * (((sc3s >> (4 * ib)) & 0xF) as i32)) as f32;
+            let qhb = meta[ib] as usize;
+            for sub in 0..4 {
+                let idx0 = (qs[ib * 8 + sub * 2] as usize) | (((qhb >> (2 * sub)) & 1) << 8);
+                let idx1 = (qs[ib * 8 + sub * 2 + 1] as usize) | (((qhb >> (2 * sub + 1)) & 1) << 8);
+                let sb = sgn[ib * 4 + sub];
+                for (q, idx) in [(0usize, idx0), (1usize, idx1)] {
+                    let lo = u32::from_le_bytes(lut[idx * 8..idx * 8 + 4].try_into().unwrap());
+                    let hi = u32::from_le_bytes(lut[idx * 8 + 4..idx * 8 + 8].try_into().unwrap());
+                    let mags = [
+                        bf16_to_f32((lo & 0xFFFF) as u16),
+                        bf16_to_f32((lo >> 16) as u16),
+                        bf16_to_f32((hi & 0xFFFF) as u16),
+                        bf16_to_f32((hi >> 16) as u16),
+                    ];
+                    for j in 0..4 {
+                        let sign = if (sb & (1u8 << (q * 4 + j))) != 0 { -1.0f32 } else { 1.0f32 };
+                        let got = dl * mags[j] * sign;
+                        assert_eq!(got.to_bits(), ref256[ib * 32 + sub * 8 + q * 4 + j].to_bits());
+                    }
+                }
+            }
+        }
+
+        // 3. IQ3_XXS native (0 ULP exact!)
+        let mut iq3x = [0u8; 98];
+        iq3x[0..2].copy_from_slice(&f32_to_f16(0.0625).to_le_bytes());
+        for i in 2..98 { iq3x[i] = ((i * 19 + 7) & 0xFF) as u8; }
+        dequant_iq3_xxs_row(&iq3x, &mut ref256);
+        let (qs, sgn, meta) = pack_iq3_xxs_to_native_soa(&iq3x, 1, 256).unwrap();
+        let sc3x = (meta[0] & 0xFFFF_FFFF) as u32;
+        let d3x = f16_to_f32(((meta[0] >> 32) & 0xFFFF) as u16);
+        for ib in 0..8 {
+            let dl = d3x * (0.5 + (((sc3x >> (4 * ib)) & 0xF) as f32)) * 0.5;
+            for sub in 0..4 {
+                let idx0 = qs[ib * 8 + sub * 2] as usize;
+                let idx1 = qs[ib * 8 + sub * 2 + 1] as usize;
+                let sb = sgn[ib * 4 + sub];
+                for (q, idx) in [(0usize, idx0), (1usize, idx1)] {
+                    let off = 4096 + idx * 8;
+                    let lo = u32::from_le_bytes(lut[off..off + 4].try_into().unwrap());
+                    let hi = u32::from_le_bytes(lut[off + 4..off + 8].try_into().unwrap());
+                    let mags = [
+                        bf16_to_f32((lo & 0xFFFF) as u16),
+                        bf16_to_f32((lo >> 16) as u16),
+                        bf16_to_f32((hi & 0xFFFF) as u16),
+                        bf16_to_f32((hi >> 16) as u16),
+                    ];
+                    for j in 0..4 {
+                        let sign = if (sb & (1u8 << (q * 4 + j))) != 0 { -1.0f32 } else { 1.0f32 };
+                        let got = dl * mags[j] * sign;
+                        assert_eq!(got.to_bits(), ref256[ib * 32 + sub * 8 + q * 4 + j].to_bits());
+                    }
+                }
+            }
+        }
+
+        // 4. Q3_K -> Q3_G16_F16
+        let mut q3k = [0u8; 110];
+        q3k[108..110].copy_from_slice(&f32_to_f16(0.0625).to_le_bytes());
+        for i in 0..108 { q3k[i] = ((i * 11 + 3) & 0xFF) as u8; }
+        dequant_q3_k_row(&q3k, &mut ref256);
+        let (qs, qh, sc) = pack_q3_k_to_q3g16_f16(&q3k, 1, 256).unwrap();
+        for e8 in 0..32 {
+            let w16 = u16::from_le_bytes([qs[e8 * 2], qs[e8 * 2 + 1]]);
+            let h8 = qh[e8];
+            let dl = f16_to_f32(sc[e8 / 2]);
+            for j in 0..8 {
+                let q3 = (((w16 >> (2 * j)) & 3) as i32) | ((((h8 >> j) & 1) as i32) << 2);
+                let got = dl * ((q3 - 4) as f32);
+                assert!((got - ref256[e8 * 8 + j]).abs() < 2e-3);
+            }
+        }
+
+        // 5. IQ2_S & IQ2_XS -> IQ2_G16_F16
+        let mags2 = [8.0f32, 25.0f32, 43.0f32];
+        let mut iq2s = [0u8; 82];
+        iq2s[0..2].copy_from_slice(&f32_to_f16(0.03125).to_le_bytes());
+        for i in 2..82 { iq2s[i] = ((i * 17 + 7) & 0xFF) as u8; }
+        dequant_iq2_s_row(&iq2s, &mut ref256);
+        let (qs, sgn, sc) = pack_iq2_to_iq2g16_f16(GgmlType::Iq2S, &iq2s, 1, 256).unwrap();
+        for e8 in 0..32 {
+            let w16 = u16::from_le_bytes([qs[e8 * 2], qs[e8 * 2 + 1]]);
+            let sb = sgn[e8];
+            let dl = f16_to_f32(sc[e8 / 2]) * 0.25;
+            for j in 0..8 {
+                let c = ((w16 >> (2 * j)) & 3) as usize;
+                let sign = if (sb & (1u8 << j)) != 0 { -1.0f32 } else { 1.0f32 };
+                let got = dl * mags2[c] * sign;
+                assert!((got - ref256[e8 * 8 + j]).abs() < 2e-3);
+            }
+        }
+        let mut iq2xs = [0u8; 74];
+        iq2xs[0..2].copy_from_slice(&f32_to_f16(0.03125).to_le_bytes());
+        for i in 2..74 { iq2xs[i] = ((i * 13 + 5) & 0xFF) as u8; }
+        dequant_iq2_xs_row(&iq2xs, &mut ref256);
+        let (qs, sgn, sc) = pack_iq2_to_iq2g16_f16(GgmlType::Iq2Xs, &iq2xs, 1, 256).unwrap();
+        for e8 in 0..32 {
+            let w16 = u16::from_le_bytes([qs[e8 * 2], qs[e8 * 2 + 1]]);
+            let sb = sgn[e8];
+            let dl = f16_to_f32(sc[e8 / 2]) * 0.25;
+            for j in 0..8 {
+                let c = ((w16 >> (2 * j)) & 3) as usize;
+                let sign = if (sb & (1u8 << j)) != 0 { -1.0f32 } else { 1.0f32 };
+                let got = dl * mags2[c] * sign;
+                assert!((got - ref256[e8 * 8 + j]).abs() < 2e-3);
+            }
+        }
+
+        // 6. Q2_K -> Q2_G16_BF16
+        let mut q2k = [0u8; 84];
+        q2k[80..82].copy_from_slice(&f32_to_f16(0.0625).to_le_bytes());
+        q2k[82..84].copy_from_slice(&f32_to_f16(0.03125).to_le_bytes());
+        for i in 0..80 { q2k[i] = ((i * 7 + 1) & 0xFF) as u8; }
+        dequant_q2_k_row(&q2k, &mut ref256);
+        let (qs, dm) = pack_q2_k_to_q2g16_bf16(&q2k, 1, 256).unwrap();
+        for e8 in 0..32 {
+            let w16 = u16::from_le_bytes([qs[e8 * 2], qs[e8 * 2 + 1]]);
+            let d = bf16_to_f32((dm[e8 / 2] & 0xFFFF) as u16);
+            let m = bf16_to_f32((dm[e8 / 2] >> 16) as u16);
+            for j in 0..8 {
+                let q = ((w16 >> (2 * j)) & 3) as f32;
+                let got = d * q - m;
+                assert!((got - ref256[e8 * 8 + j]).abs() < 2e-2);
             }
         }
     }

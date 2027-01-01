@@ -28,6 +28,10 @@
 //!    50-bit signed byte offset 16-byte aligned and strictly inside `[0, code.len())`.
 //! 6. **SMEM & barrier bounds:** `BAR.SYNC` requires `barriers >= 1`; `LDS`/`STS` requires
 //!    `smem_bytes > 0` and validates constant-base (`Ra == RZ`) offset alignment and bounds.
+//! 7. **Volta `FADD` operand-form legality (`op9 = 0x021`):** GV100 hardware rejects immediate or
+//!    constant-buffer operands in the `Sb` slot (`form = 4/5`, `op12 = 0x821 / 0xA21`). Only
+//!    register-register (`form = 1`, `op12 = 0x221`) and `Sc` immediate/cbuf (`form = 2/3`,
+//!    `op12 = 0x421 / 0x621`) encodings are legal.
 
 use crate::gemm_sm70::GeneratedKernel;
 use crate::sass_sm70::RZ;
@@ -391,6 +395,11 @@ pub fn audit_kernel(k: &GeneratedKernel) -> KernelAuditReport {
                         "pc=0x{pc:04x}: unrecognized Volta sm_70 opcode op12=0x{op12:03x} (op9=0x{op9:03x}, form={form})"
                     ));
                 } else {
+                    if op9 == 0x021 && matches!(form, 4 | 5) {
+                        violations.push(format!(
+                            "pc=0x{pc:04x}: illegal Volta sm_70 FADD form={form} (op12=0x{op12:03x}): GV100 rejects Imm/Cbuf in Sb; use form=1 (reg-reg) or form=2/3 (Sc)"
+                        ));
+                    }
                     if has_dst {
                         let al = if dst_w == 2 { 2 } else { 1 };
                         check_gpr(pc, "ALU.rd", rd, dst_w, al, &mut violations);
@@ -418,10 +427,14 @@ pub fn audit_kernel(k: &GeneratedKernel) -> KernelAuditReport {
                             }
                         }
                         2 | 3 => {
-                            // src1 = rc_raw (GPR), src2 = Imm / Cbuf
-                            check_gpr(pc, "ALU.rb(f2/3)", rc_raw, 1, 1, &mut violations);
-                            if rc_raw != RZ {
-                                reuse_legal_mask |= 0b010;
+                            // On Volta `FADD` (op9 = 0x021), form=2/3 encodes `Ra + Sc` directly
+                            // with no GPR in `Rb` (`hi[7:0]` is unused). Other ops encode `src1` in `rc_raw`.
+                            if op9 != 0x021 {
+                                // src1 = rc_raw (GPR), src2 = Imm / Cbuf
+                                check_gpr(pc, "ALU.rb(f2/3)", rc_raw, 1, 1, &mut violations);
+                                if rc_raw != RZ {
+                                    reuse_legal_mask |= 0b010;
+                                }
                             }
                         }
                         4 | 5 => {
@@ -479,11 +492,13 @@ pub fn audit_kernel(k: &GeneratedKernel) -> KernelAuditReport {
     }
 }
 
-/// Instantiate EVERY emitted Volta `sm_70` kernel across all 13 kernel emitter modules in this crate!
+/// Instantiate EVERY emitted Volta `sm_70` kernel across all kernel emitter modules in this crate!
 pub fn collect_all_sm70_kernels() -> Vec<GeneratedKernel> {
     use crate::{
-        exact_moe_sm70, fp8_sm70, gemm_ns_sm70, gemm_sm70, gemm_v3_sm70, gemv_ternary_sm70,
-        iq2xxs_sm70, mla_sm70, mxfp4_sm70, ops_sm70, pack_sm70, sass_hmma, ternary_sm70,
+        dflash_verify_sm70, exact_moe_sm70, fp8_sm70, fused_qwen_sm70, gemm_ns_sm70, gemm_sm70,
+        gemm_v3_sm70, gemv_ternary_sm70, iq2xxs_sm70, iq_gemv_sm70, mla_sm70, mxfp4_sm70,
+        ops_sm70, pack_sm70, qwen35_dp4a_sm70, qwen35_fused_sm70, qwen35_prefill_sm70,
+        qwen35_sm70, qwen35_turbo_sm70, sass_hmma, sealkv_sm70, ternary_sm70,
     };
     use gemm_sm70::SassGemmMode;
     use gemm_v3_sm70::Warp64Tile;
@@ -682,6 +697,16 @@ pub fn collect_all_sm70_kernels() -> Vec<GeneratedKernel> {
     ks.push(iq2xxs_sm70::emit_iq2xxs_hmma_128x128x32_sm70());
     ks.push(iq2xxs_sm70::emit_iq2xxs_hmma_128x64x32_sm70());
 
+    // 7b. `iq_gemv_sm70.rs` (Unsloth IQ4_NL & IQ4_XS pure-register PRMT LUT decode GEMV)
+    ks.push(iq_gemv_sm70::emit_iq4_nl_gemv_sm70());
+    ks.push(iq_gemv_sm70::emit_iq4_xs_gemv_sm70());
+
+    // 7c. `fused_qwen_sm70.rs` (CMU MPK / MegaKernel fused Qwen3.5 / K8V4 blocks)
+    ks.push(fused_qwen_sm70::emit_rmsnorm_add_residual_f32_sm70());
+    ks.push(fused_qwen_sm70::emit_fused_qkv_split_f32_sm70());
+    ks.push(fused_qwen_sm70::emit_fused_conv1d_silu_k4_f32_sm70());
+    ks.push(fused_qwen_sm70::emit_k8_append_f32_sm70());
+
     // 8. `gemm_sm70.rs`, `gemm_v3_sm70.rs`, `gemm_ns_sm70.rs`
     for mode in [SassGemmMode::Nt, SassGemmMode::Nn, SassGemmMode::Tn] {
         ks.push(gemm_sm70::emit_gemm_128x128x32_sm70(mode));
@@ -701,6 +726,31 @@ pub fn collect_all_sm70_kernels() -> Vec<GeneratedKernel> {
     }
     ks.push(pack_sm70::emit_absmean_reduce_sm70());
     ks.push(pack_sm70::emit_pack_f32_to_ternary2b_dual_sm70());
+
+    // 10. `qwen35_sm70.rs` (20 Volta Qwen3.5 hybrid DeltaNet/GQA/TP kernels)
+    ks.extend(qwen35_sm70::all_sm70_qwen35_kernels());
+
+    // 11. `qwen35_turbo_sm70.rs` (25 Volta HBM2-saturated 2-row/warp + fused SwiGLU + native sub-4-bit kernels)
+    ks.extend(qwen35_turbo_sm70::all_sm70_qwen35_turbo_kernels());
+    // 12. `qwen35_dp4a_sm70.rs` (17 Volta Q8_1 + IDP.4A.S8.S8 turbo GEMV & fused SwiGLU kernels)
+    ks.extend(qwen35_dp4a_sm70::all_sm70_qwen35_dp4a_kernels());
+    // 13. `qwen35_fused_sm70.rs` (12 Volta Task 2B fused Add/AR+RMSNorm+Q8, RMSNormGated+Q8, GQA-Fuse kernels)
+    ks.extend(qwen35_fused_sm70::all_sm70_qwen35_fused_kernels());
+    // 14. `qwen35_prefill_sm70.rs` (17 Volta Task 2C Tensor-Core prefill dequant + multi-token kernels)
+    ks.extend(qwen35_prefill_sm70::all_sm70_qwen35_prefill_kernels());
+    // 15. `qwen35moe_sm70.rs` (25 Volta Qwen3.5-MoE / Qwen4Exp MoE + HC + PLE + GPU-AR kernels)
+    ks.extend(crate::qwen35moe_sm70::all_sm70_qwen35moe_kernels());
+    // 16. `dense_gqa_sm70.rs` (6 Volta Dense GQA / Qwen3-MoE RoPE + FlashDecode kernels)
+    ks.extend(crate::dense_gqa_sm70::all_sm70_dense_gqa_kernels());
+    // 17. `dflash_verify_sm70.rs` (B=8 single-read verify GEMMs + batched BAR1 AllReduce)
+    ks.extend(dflash_verify_sm70::all_sm70_dflash_verify_kernels());
+    // 18. `sealkv_sm70.rs` (SealKV int4_bms online append + d=256 decode attention)
+    ks.extend(sealkv_sm70::all_sm70_sealkv_kernels());
+    // 19. `exl3_sm70.rs` (EXL3 trellis GEMV + mixed-bitrate bundle router + FWHT-128 scale)
+    ks.extend(crate::exl3_sm70::all_sm70_exl3_kernels());
+
+    // 16. `ds4_turbo_sm70.rs` (9 DS4 Turbo single-pass RMSNorm / Add / AR4 / HC-Post-Pre-RMSNorm kernels)
+    ks.extend(crate::ds4_turbo_sm70::all_sm70_ds4_turbo_kernels());
 
     ks
 }
@@ -850,6 +900,119 @@ mod tests {
         let rep = audit_kernel(&bad);
         assert!(!rep.ok(), "audit_kernel MUST reject .reuse on non-GPR Immediate slot!");
         assert!(rep.violations.iter().any(|v| v.contains("illegal .reuse")));
+    }
+
+    #[test]
+    fn test_audit_sass_catches_illegal_fadd_sb_forms() {
+        // form=4 (op12=0x821): Imm in Sb is invalid on GV100.
+        let mut a_imm = Sm70Asm::new();
+        a_imm.fadd(0, 1, Src::Imm(0x3F80_0000), Ctrl::stall(6));
+        a_imm.exit(Ctrl::stall(5));
+        a_imm.bra_self();
+        let bad_imm = GeneratedKernel {
+            name: "synthetic_fadd_form4_imm_sb".to_string(),
+            code: a_imm.finish(),
+            regs: 16,
+            barriers: 0,
+            smem_bytes: 0,
+            block_x: 32,
+        };
+        let rep_imm = audit_kernel(&bad_imm);
+        assert!(!rep_imm.ok(), "audit_kernel MUST reject FADD form=4 (0x821)");
+        assert!(
+            rep_imm.violations.iter().any(|v| v.contains("FADD form=4") && v.contains("0x821")),
+            "unexpected violations: {:?}",
+            rep_imm.violations
+        );
+
+        // form=5 (op12=0xA21): Cbuf in Sb is invalid on GV100.
+        let mut a_cbuf = Sm70Asm::new();
+        a_cbuf.fadd(0, 1, Src::Cbuf(0, 0x160), Ctrl::stall(6));
+        a_cbuf.exit(Ctrl::stall(5));
+        a_cbuf.bra_self();
+        let bad_cbuf = GeneratedKernel {
+            name: "synthetic_fadd_form5_cbuf_sb".to_string(),
+            code: a_cbuf.finish(),
+            regs: 16,
+            barriers: 0,
+            smem_bytes: 0,
+            block_x: 32,
+        };
+        let rep_cbuf = audit_kernel(&bad_cbuf);
+        assert!(!rep_cbuf.ok(), "audit_kernel MUST reject FADD form=5 (0xa21)");
+        assert!(
+            rep_cbuf.violations.iter().any(|v| v.contains("FADD form=5") && v.contains("0xa21")),
+            "unexpected violations: {:?}",
+            rep_cbuf.violations
+        );
+
+        // fadd_mod with Imm in Sb (form=4, op12=0x821) MUST also be rejected.
+        let mut a_mod = Sm70Asm::new();
+        a_mod.fadd_mod(0, 1, true, false, Src::Imm(0x3F80_0000), Ctrl::stall(6));
+        a_mod.exit(Ctrl::stall(5));
+        a_mod.bra_self();
+        let bad_mod = GeneratedKernel {
+            name: "synthetic_fadd_mod_form4".to_string(),
+            code: a_mod.finish(),
+            regs: 16,
+            barriers: 0,
+            smem_bytes: 0,
+            block_x: 32,
+        };
+        assert!(!audit_kernel(&bad_mod).ok());
+
+        // form=1 (op12=0x221): reg-reg FADD is legal.
+        let mut a_reg = Sm70Asm::new();
+        a_reg.fadd(0, 1, Src::Reg(2), Ctrl::stall(6));
+        a_reg.exit(Ctrl::stall(5));
+        a_reg.bra_self();
+        let ok_reg = GeneratedKernel {
+            name: "synthetic_fadd_form1_reg".to_string(),
+            code: a_reg.finish(),
+            regs: 16,
+            barriers: 0,
+            smem_bytes: 0,
+            block_x: 32,
+        };
+        assert!(audit_kernel(&ok_reg).ok(), "{:?}", audit_kernel(&ok_reg).violations);
+
+        // form=2 (op12=0x421) and form=3 (op12=0x621): Imm/Cbuf in Sc are legal on GV100.
+        let mut a_sc = Sm70Asm::new();
+        let lo_f2: u64 = 0x021 | (2u64 << 9) | (7u64 << 12) | (0u64 << 16) | (1u64 << 24) | (0x3F80_0000u64 << 32);
+        let lo_f3: u64 = 0x021 | (3u64 << 9) | (7u64 << 12) | (0u64 << 16) | (1u64 << 24) | (0x0160u64 << 38);
+        a_sc.emit_raw(lo_f2, Ctrl::stall(6).encode_hi());
+        a_sc.emit_raw(lo_f3, Ctrl::stall(6).encode_hi());
+        a_sc.exit(Ctrl::stall(5));
+        a_sc.bra_self();
+        let ok_sc = GeneratedKernel {
+            name: "synthetic_fadd_form2_form3_sc".to_string(),
+            code: a_sc.finish(),
+            regs: 16,
+            barriers: 0,
+            smem_bytes: 0,
+            block_x: 32,
+        };
+        assert!(audit_kernel(&ok_sc).ok(), "{:?}", audit_kernel(&ok_sc).violations);
+
+        // form=2 with .reuse_b() MUST fail because FADD form=2 has no GPR in Rb.
+        let mut a_sc_reuse = Sm70Asm::new();
+        a_sc_reuse.emit_raw(lo_f2, Ctrl::stall(6).reuse_b().encode_hi());
+        a_sc_reuse.exit(Ctrl::stall(5));
+        a_sc_reuse.bra_self();
+        let bad_sc_reuse = GeneratedKernel {
+            name: "synthetic_fadd_form2_bad_reuse_b".to_string(),
+            code: a_sc_reuse.finish(),
+            regs: 16,
+            barriers: 0,
+            smem_bytes: 0,
+            block_x: 32,
+        };
+        assert!(
+            audit_kernel(&bad_sc_reuse)
+                .violations
+                .iter()
+                .any(|v| v.contains("illegal .reuse"))
+        );
     }
 
     #[test]

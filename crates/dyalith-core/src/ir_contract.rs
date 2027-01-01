@@ -46,6 +46,13 @@ impl AsyncCopyMode {
 /// Host kernel-driver / resource-manager control plane used to drive a device.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ControlPlaneKind {
+    /// Proprietary NVIDIA RM for Maxwell (`sm_50` GM107/GM108 & `sm_52` GM200/GM204/GM206).
+    /// Uses `MAXWELL_CHANNEL_GPFIFO_A (0xB06F)` BAR1 USERD doorbells, `MAXWELL_COMPUTE_A/B
+    /// (0xB0C0/0xB1C0)`, `MAXWELL_DMA_COPY_A (0xB0B5)`, and `QMDV01_07`.
+    ProprietaryRmMaxwell,
+    /// Proprietary NVIDIA RM for Pascal (`sm_60`/`sm_61`), covered by R580 LTSB.
+    /// Uses `PASCAL_CHANNEL_GPFIFO_A (0xC06F)` BAR1 USERD doorbells and `QMDV02_01`.
+    ProprietaryRmPascal,
     /// Proprietary NVIDIA RM for Volta (`sm_70`), covered by R580 LTSB until
     /// June 2028. Open kernel modules and mainline `nova` are GSP-only (`sm_75+`).
     ProprietaryRmVolta,
@@ -58,9 +65,14 @@ pub enum ControlPlaneKind {
 /// Primary matrix multiply-accumulate instruction family for a target backend.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MmaFamily {
+    /// `sm_50`/`sm_52` (Maxwell GM10x/GM20x) pure FP32 `FFMA` + `XMAD` + `SHFL` path
+    /// (no `IDP4A` and no `HFMA2`/`HADD2`/`HMUL2`).
+    MaxwellFfma,
+    /// `sm_60` (GP100 / Tesla P100) native 2× packed FP16 `HFMA2`/`HADD2`/`HMUL2` (no `IDP4A`).
+    PascalFp16x2,
     /// `sm_70` `HMMA.884` (`mma.sync.m8n8k4.f16`) with 23-bit fraction truncation.
     MmaSyncM8n8k4Fp16,
-    /// `sm_70+` exact 4-way signed/unsigned int8 dot product (`IDP4A`).
+    /// `sm_61`/`sm_70+` exact 4-way signed/unsigned int8 dot product (`IDP.4A` / `IDP4A`).
     Idp4aExactI32,
     /// `sm_75+` exact `s8 x s8 -> s32` IMMA (eliminates weight digit planes for `E2M1 x 2`).
     MmaSyncImmaS8,
@@ -97,6 +109,98 @@ pub struct ArchCaps {
     pub supports_fp4_tc: bool,
     pub supports_imma_s8: bool,
 }
+
+/// Maxwell GM107/GM108 (`sm_50`, GTX 750 Ti / 750, Quadro K1200 / K2200 / M2000M, Tesla M10)
+/// architecture capabilities.
+///
+/// Per-CTA max shared memory is 48 KiB (`49_152` B; 64 KiB/SM), 0 hardware-reserved top GPRs,
+/// pure `FFMA` + `XMAD` + `SHFL` only (no `IDP4A`, no `HFMA2`, no `MUFU.SQRT`), proprietary RM.
+pub const ARCH_SM50_MAXWELL: ArchCaps = ArchCaps {
+    arch_tag: "sm_50",
+    sm_count: None,
+    reserved_top_gprs: 0,
+    max_smem_bytes: 49_152,
+    max_regs_per_thread: 255,
+    max_barriers: 16,
+    async_copy: AsyncCopyMode::Sync,
+    control_plane: ControlPlaneKind::ProprietaryRmMaxwell,
+    primary_mma: MmaFamily::MaxwellFfma,
+    has_tcgen05: false,
+    has_tmem: false,
+    supports_bf16_tc: false,
+    supports_fp8_tc: false,
+    supports_fp4_tc: false,
+    supports_imma_s8: false,
+};
+
+/// Maxwell GM200/GM204/GM206 (`sm_52`, Tesla M40 12/24 GB, Tesla M60 / M4, GTX TITAN X Maxwell,
+/// GTX 980 Ti / 980 / 970 / 960 / 950, Quadro M4000..M6000) architecture capabilities.
+///
+/// Per-CTA max shared memory is 48 KiB (`49_152` B; 96 KiB/SM), 0 hardware-reserved top GPRs,
+/// pure `FFMA` + `XMAD` + `SHFL` only (no `IDP4A`, no `HFMA2`), proprietary RM.
+pub const ARCH_SM52_MAXWELL: ArchCaps = ArchCaps {
+    arch_tag: "sm_52",
+    sm_count: None,
+    reserved_top_gprs: 0,
+    max_smem_bytes: 49_152,
+    max_regs_per_thread: 255,
+    max_barriers: 16,
+    async_copy: AsyncCopyMode::Sync,
+    control_plane: ControlPlaneKind::ProprietaryRmMaxwell,
+    primary_mma: MmaFamily::MaxwellFfma,
+    has_tcgen05: false,
+    has_tmem: false,
+    supports_bf16_tc: false,
+    supports_fp8_tc: false,
+    supports_fp4_tc: false,
+    supports_imma_s8: false,
+};
+
+/// Pascal GP100 (`sm_60`, Tesla P100) architecture capabilities.
+///
+/// Per-CTA max shared memory is 48 KiB (`49_152` B; 64 KiB/SM), 0 hardware-reserved
+/// top GPRs, native 2× packed FP16 `HFMA2`/`HADD2`/`HMUL2`, NO `IDP4A`, proprietary RM.
+pub const ARCH_SM60_PASCAL_GP100: ArchCaps = ArchCaps {
+    arch_tag: "sm_60",
+    sm_count: None,
+    reserved_top_gprs: 0,
+    max_smem_bytes: 49_152,
+    max_regs_per_thread: 255,
+    max_barriers: 16,
+    async_copy: AsyncCopyMode::Sync,
+    control_plane: ControlPlaneKind::ProprietaryRmPascal,
+    primary_mma: MmaFamily::PascalFp16x2,
+    has_tcgen05: false,
+    has_tmem: false,
+    supports_bf16_tc: false,
+    supports_fp8_tc: false,
+    supports_fp4_tc: false,
+    supports_imma_s8: false,
+};
+
+/// Pascal GP102/GP104/GP106 (`sm_61`, GTX 1070/1080 Ti, Tesla P40/P4, P102/P104/P106)
+/// architecture capabilities.
+///
+/// Per-CTA max shared memory is 48 KiB (`49_152` B; 96 KiB/SM), 0 hardware-reserved
+/// top GPRs, native 4-way INT8 `IDP.4A` (up to 47 TOPS on Tesla P40), degraded 1/64-rate
+/// `HFMA2`, proprietary RM.
+pub const ARCH_SM61_PASCAL: ArchCaps = ArchCaps {
+    arch_tag: "sm_61",
+    sm_count: None,
+    reserved_top_gprs: 0,
+    max_smem_bytes: 49_152,
+    max_regs_per_thread: 255,
+    max_barriers: 16,
+    async_copy: AsyncCopyMode::Sync,
+    control_plane: ControlPlaneKind::ProprietaryRmPascal,
+    primary_mma: MmaFamily::Idp4aExactI32,
+    has_tcgen05: false,
+    has_tmem: false,
+    supports_bf16_tc: false,
+    supports_fp8_tc: false,
+    supports_fp4_tc: false,
+    supports_imma_s8: false,
+};
 
 /// Volta (`sm_70`) architecture capabilities.
 ///
@@ -139,12 +243,34 @@ pub const ARCH_SM75_TURING: ArchCaps = ArchCaps {
     supports_imma_s8: true,
 };
 
-/// Ampere (`sm_80`) architecture capabilities (`cp.async`, BF16 TC, `m16n8k32.s8`).
+/// Ampere (`sm_80`) architecture capabilities (GA100: A100 40/80 GB, A30, CMP 170HX, A800;
+/// `cp.async`, BF16 TC, FP64 `DMMA.884`, `m16n8k32.s8`, 164 KiB SMEM/SM).
 pub const ARCH_SM80_AMPERE: ArchCaps = ArchCaps {
     arch_tag: "sm_80",
     sm_count: None,
     reserved_top_gprs: 0,
     max_smem_bytes: 167_936,
+    max_regs_per_thread: 255,
+    max_barriers: 16,
+    async_copy: AsyncCopyMode::CpAsync,
+    control_plane: ControlPlaneKind::OpenRmGsp,
+    primary_mma: MmaFamily::MmaSyncM16n8k32S8,
+    has_tcgen05: false,
+    has_tmem: false,
+    supports_bf16_tc: true,
+    supports_fp8_tc: false,
+    supports_fp4_tc: false,
+    supports_imma_s8: true,
+};
+
+/// Ampere (`sm_86`) architecture capabilities (GA102/GA103/GA104/GA106/GA107:
+/// RTX 3090/3090 Ti/3080/3070/3060, RTX A6000/A5000/A4000, A40, A10;
+/// `cp.async`, BF16 TC, `m16n8k32.s8`, 100 KiB SMEM/SM, no full-rate FP64 DMMA).
+pub const ARCH_SM86_AMPERE: ArchCaps = ArchCaps {
+    arch_tag: "sm_86",
+    sm_count: None,
+    reserved_top_gprs: 0,
+    max_smem_bytes: 102_400,
     max_regs_per_thread: 255,
     max_barriers: 16,
     async_copy: AsyncCopyMode::CpAsync,

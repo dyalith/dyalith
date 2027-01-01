@@ -7,5 +7,10 @@
 //!   `IQ2_XXS`, `MXFP4`, `FP8`, `BF16`, `FP16`, `FP32`) directly on a unified execution unit.
 //!   See `FOUNDATIONS.md`.
 
+pub mod dense_gqa_loader;
+pub mod exl3_trellis;
 pub mod gguf;
+pub mod mmap_embd;
+pub mod qwen35_loader;
+pub mod qwen35moe_loader;
 pub mod safetensors;
