@@ -76,6 +76,7 @@ pub use dyalith_sampling::univer_caltree;
 pub use dyalith_isa_sm70::sass_hmma;
 pub use dyalith_isa_sm70::sass_sm70;
 pub use dyalith_server::server;
+pub use dyalith_server::sm120_server;
 pub use dyalith_isa_sm70::ternary_sm70;
 pub use dyalith_hal_nvrm::volta_dev;
 pub use dyalith_server::webui;

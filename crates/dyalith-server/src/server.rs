@@ -56,10 +56,10 @@ use crate::webui::WEBUI_HTML;
 
 const MODEL_ID: &str = "DeepSeek-V4.1-Flash-1214";
 const MAX_HTTP_BODY_BYTES: usize = 32 * 1024 * 1024;
-const MAX_CONCURRENT_HTTP_CONNS: usize = 128;
-static REQ_COUNTER: AtomicU64 = AtomicU64::new(1);
+pub(crate) const MAX_CONCURRENT_HTTP_CONNS: usize = 128;
+pub(crate) static REQ_COUNTER: AtomicU64 = AtomicU64::new(1);
 static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
-static ACTIVE_HTTP_CONNS: AtomicUsize = AtomicUsize::new(0);
+pub(crate) static ACTIVE_HTTP_CONNS: AtomicUsize = AtomicUsize::new(0);
 static TRUSTED_PLAN_CACHE: OnceLock<TrustedPlanCache> = OnceLock::new();
 
 fn trusted_plan_cache() -> &'static TrustedPlanCache {
@@ -94,9 +94,9 @@ pub fn trigger_graceful_shutdown_for_test() {
     SHUTDOWN_REQUESTED.store(true, Ordering::SeqCst);
 }
 
-struct ActiveHttpConnGuard;
+pub(crate) struct ActiveHttpConnGuard;
 impl ActiveHttpConnGuard {
-    fn enter() -> Self {
+    pub(crate) fn enter() -> Self {
         ACTIVE_HTTP_CONNS.fetch_add(1, Ordering::AcqRel);
         Self
     }
@@ -115,7 +115,7 @@ pub struct HttpRequest {
     pub body: Vec<u8>,
 }
 
-fn unix_ts() -> u64 {
+pub(crate) fn unix_ts() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -314,7 +314,7 @@ fn scope_brain_name_for_auth(cfg: &MayaConfig, auth: AuthContext, raw_name: &str
     }
 }
 
-fn redacted_config_json(cfg: &MayaConfig) -> String {
+pub(crate) fn redacted_config_json(cfg: &MayaConfig) -> String {
     let mut safe = cfg.clone();
     if safe.api_key.as_deref().is_some_and(|k| !k.is_empty()) {
         safe.api_key = Some("***".to_string());
@@ -325,7 +325,7 @@ fn redacted_config_json(cfg: &MayaConfig) -> String {
     safe.to_json()
 }
 
-fn write_http_response(
+pub(crate) fn write_http_response(
     stream: &mut TcpStream,
     status: u16,
     reason: &str,
@@ -348,11 +348,11 @@ fn write_http_response(
     let _ = stream.flush();
 }
 
-fn write_json(stream: &mut TcpStream, status: u16, reason: &str, cors: &str, json: &str) {
+pub(crate) fn write_json(stream: &mut TcpStream, status: u16, reason: &str, cors: &str, json: &str) {
     write_http_response(stream, status, reason, "application/json; charset=utf-8", cors, json.as_bytes());
 }
 
-fn write_error(stream: &mut TcpStream, status: u16, reason: &str, cors: &str, msg: &str) {
+pub(crate) fn write_error(stream: &mut TcpStream, status: u16, reason: &str, cors: &str, msg: &str) {
     let body = format!("{{\"error\":{{\"message\":{},\"type\":\"invalid_request_error\"}}}}", json_quote(msg));
     write_json(stream, status, reason, cors, &body);
 }
@@ -2592,6 +2592,32 @@ pub fn run_http_server(cfg: MayaConfig) -> Result<(), String> {
                     });
                 if target_is_maxwell_or_pascal {
                     return crate::qwen35_pascal_server::run_qwen35_pascal_http_server(cfg);
+                }
+                let target_is_blackwell = cfg
+                    .gpus
+                    .first()
+                    .and_then(|&g| cards.iter().find(|c| c.minor as usize == g || c.index == g))
+                    .map(|c| c.is_blackwell())
+                    .unwrap_or_else(|| {
+                        cards.iter().any(|c| c.is_blackwell())
+                            && !cards.iter().any(|c| c.is_volta())
+                    });
+                let md = std::path::Path::new(&cfg.model_dir);
+                let is_gguf_file = md.is_file()
+                    && md
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .map(|e| e.eq_ignore_ascii_case("gguf"))
+                        .unwrap_or(false);
+                if target_is_blackwell && is_gguf_file {
+                    let gguf_p = md.to_path_buf();
+                    let req_gpu = cfg.gpus.first().copied();
+                    let max_seq = if cfg.max_context > 0 && cfg.max_context <= 32768 {
+                        cfg.max_context
+                    } else {
+                        4096
+                    };
+                    return crate::sm120_server::run_sm120_http_server(cfg, &gguf_p, req_gpu, max_seq);
                 }
             }
             return crate::qwen35_server::run_qwen35_http_server(cfg);

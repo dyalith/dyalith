@@ -15,9 +15,12 @@
 //!
 //! Zero CUDA libraries, zero external crates (`std` only).
 
+use std::cell::RefCell;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
+use dyalith_config::maya_config::SamplingParams;
 use dyalith_core::ir_contract::IsaBackend;
 use dyalith_formats::gguf::{
     dequant_ggml_row, pack_gguf_matrix_to_q8g32_f32, pack_q4_k_to_q4g32_bf16,
@@ -25,15 +28,16 @@ use dyalith_formats::gguf::{
 };
 use dyalith_hal_nvrm::volta_dev::{wc_store_fence, BatchOp, VoltaDevice};
 use dyalith_isa_sm120::backend::Sm120Backend;
-use dyalith_isa_sm120::gemm_sm120::{emit_gemm_128x128_sm120, Sm120GemmKind};
 use dyalith_isa_sm120::ops_sm120::{emit_rmsnorm_f32_sm120, emit_swiglu_f32_sm120};
 use dyalith_isa_sm120::qwen35_batched_sm120::{
     emit_argmax_f32_stage1_multi_sm120, emit_argmax_f32_stage2_multi_sm120,
     emit_attention_causal_multi_d256_gated_f32_sm120, emit_conv1d_silu_k4_multi_f32_sm120,
-    emit_deltanet_multi_d128_f32_sm120, emit_dequant_q4g32_to_bf16_sm120,
-    emit_dequant_q5g32_to_bf16_sm120, emit_dequant_q6g16_to_bf16_sm120,
-    emit_embed_lookup_q4g32_f32_sm120, emit_f32_to_bf16_pad_sm120,
-    emit_gemm_m_q4g32_hmma_bf16_sm120, emit_gemm_m_q5g32_hmma_bf16_sm120,
+    emit_deltanet_multi_d128_f32_sm120, emit_deltanet_prep_multi_f32_sm120,
+    emit_deltanet_slim_multi_d128_f32_sm120, emit_embed_lookup_q4g32_f32_sm120,
+    emit_f32_to_bf16_pad_sm120, emit_gemm_128x128_q4g32_hmma_bf16_sm120,
+    emit_gemm_128x128_q5g32_hmma_bf16_sm120, emit_gemm_128x128_q6g16_hmma_bf16_sm120,
+    emit_gemm_64x64_q4g32_hmma_bf16_sm120, emit_gemm_64x64_q5g32_hmma_bf16_sm120,
+    emit_gemm_64x64_q6g16_hmma_bf16_sm120, emit_gemm_m_q4g32_hmma_bf16_sm120, emit_gemm_m_q5g32_hmma_bf16_sm120,
     emit_gemm_m_q6g16_hmma_bf16_sm120, emit_gemv_q4g32_m_bf16_f32_sm120,
     emit_gemv_q5g32_m_bf16_f32_sm120, emit_gemv_q6g16_m_bf16_f32_sm120,
     emit_gemv_q8g32_m_f32_sm120, emit_qwen35_head_norm_rope_d256_multi_sm120,
@@ -45,12 +49,12 @@ use dyalith_isa_sm120::qwen35_sm120::{
     emit_gemv_q6g16_bf16_f32_sm120, emit_gemv_q8g32_f32_sm120,
 };
 use dyalith_isa_sm120::sass_sm120::GeneratedKernelSm120;
-use dyalith_sampling::sampling::SamDrafter;
+use dyalith_sampling::sampling::{sample_from_logits, Rng64, SamDrafter};
 
 /// Maximum tokens processed in one Tensor Core `HMMA.16816.BF16` prefill chunk.
 pub const PREFILL_MAX_CHUNK: usize = 512;
-/// Minimum prompt chunk size to engage 128x128 dequant+HMMA prefill (below uses fused M=16/32 HMMA!).
-pub const PREFILL_HMMA_MIN_TOKENS: usize = 64;
+/// Minimum prompt chunk size to engage fused `64x64x32` / `128x128x64` quantized HMMA prefill.
+pub const PREFILL_HMMA_MIN_TOKENS: usize = 33;
 /// Maximum speculative batch size (`1 current + up to 31 draft tokens = 32` in ONE single GDDR7 weight pass!).
 pub const SPEC_MAX_BATCH: usize = 32;
 
@@ -106,17 +110,21 @@ struct Qwen35Kernels {
     // Multi-token recurrent / attention / argmax kernels
     conv1d_silu_multi: UploadedKernel,
     deltanet_multi: UploadedKernel,
+    deltanet_prep_multi: UploadedKernel,
+    deltanet_slim_multi: UploadedKernel,
     rmsnorm_gated_multi: UploadedKernel,
     head_norm_rope_multi: UploadedKernel,
     attn_causal_multi: UploadedKernel,
     argmax_s1_multi: UploadedKernel,
     argmax_s2_multi: UploadedKernel,
-    // Tensor Core HMMA.16816.BF16 prefill & fused M=16/32 speculative verification kernels
+    // Fused Q4/Q5/Q6 -> BF16 -> HMMA.16816.F32.BF16 Tensor Core prefill & speculative kernels (0 BF16 VRAM!)
     f32_to_bf16_pad: UploadedKernel,
-    dequant_q4_bf16: UploadedKernel,
-    dequant_q5_bf16: UploadedKernel,
-    dequant_q6_bf16: UploadedKernel,
-    hmma_bf16: UploadedKernel,
+    gemm_64x64_q4_hmma: UploadedKernel,
+    gemm_64x64_q5_hmma: UploadedKernel,
+    gemm_64x64_q6_hmma: UploadedKernel,
+    gemm_128x128_q4_hmma: UploadedKernel,
+    gemm_128x128_q5_hmma: UploadedKernel,
+    gemm_128x128_q6_hmma: UploadedKernel,
     gemm_m16_q4_hmma: UploadedKernel,
     gemm_m16_q5_hmma: UploadedKernel,
     gemm_m16_q6_hmma: UploadedKernel,
@@ -127,9 +135,10 @@ struct Qwen35Kernels {
 
 struct DeltaNetLayerGpu {
     attn_norm: u64,
-    w_qkv: GpuMatrix,
-    w_gate: GpuMatrix,
-    w_alpha_beta: GpuMatrix, // horizontally concatenated [alpha: 32, beta: 32]
+    w_qkv_gate: Option<GpuMatrix>, // zero-extra-VRAM [qkv: 8192 || gate: 4096] for M=1 (-24 launches!)
+    w_qkv: GpuMatrix,              // sliced from w_qkv_gate[0..8192] when merged (0 extra VRAM!)
+    w_gate: GpuMatrix,             // sliced from w_qkv_gate[8192..12288] when merged (0 extra VRAM!)
+    w_alpha_beta: GpuMatrix,       // horizontally concatenated [alpha: 32, beta: 32]
     ssm_conv1d_w: u64,
     ssm_dt_bias: u64,
     ssm_a: u64,
@@ -551,6 +560,19 @@ fn upload_chunked(dev: &mut VoltaDevice, stg_id: usize, dst_va: u64, src: &[u8])
     Ok(())
 }
 
+fn download_chunked(dev: &mut VoltaDevice, stg_id: usize, src_va: u64, dst: &mut [u8]) -> Result<(), String> {
+    let cap = dev.buf(stg_id).size;
+    let stg_va = dev.buf(stg_id).gpu_va;
+    let mut off = 0usize;
+    while off < dst.len() {
+        let len = (dst.len() - off).min(cap);
+        dev.dma_copy(stg_va, src_va + off as u64, len)?;
+        dst[off..off + len].copy_from_slice(&dev.buf(stg_id).as_slice()[..len]);
+        off += len;
+    }
+    Ok(())
+}
+
 fn zero_vram_chunked(dev: &mut VoltaDevice, stg_id: usize, dst_va: u64, bytes: usize) -> Result<(), String> {
     let cap = dev.buf(stg_id).size;
     let stg_va = dev.buf(stg_id).gpu_va;
@@ -582,8 +604,27 @@ pub fn build_partial_rope_tables(max_seq: usize, rope_dim: usize, freq_base: f32
 
 type OpPlanEntry = (UploadedKernel, (u32, u16, u16), [u8; 64], usize, bool);
 
+/// Per-FullGqa-layer indices inside a cached `M = 1` plan whose `pos` / `v_dst` params are patched in-place.
+#[derive(Clone, Copy)]
+struct GqaM1PatchIdx {
+    v_op_idx: usize,
+    v_py_off: usize,
+    v_cache_base: u64,
+    q_rope_idx: usize,
+    k_rope_idx: usize,
+    attn_idx: usize,
+}
+
+/// Reusable pre-built `M = 1` forward plan (eliminates per-token 357-op CPU Vec build & allocation!).
+struct CachedM1Plan {
+    state_bank: usize,
+    compute_logits: bool,
+    plan: Vec<OpPlanEntry>,
+    gqa_patches: Vec<GqaM1PatchIdx>,
+}
+
 /// Bare-metal GPU-resident Blackwell (`sm_120a`) Qwen3.5 hybrid DeltaNet + GQA inference engine
-/// with V100S-grade kernel fusion, ReplayTemplate + `DEPENDENT_QMD`, Tensor Core prefill, and
+/// with V100S-grade kernel fusion, ReplayTemplate + `DEPENDENT_QMD`, fused Tensor Core prefill, and
 /// `SamDrafter` lossless speculative decoding.
 pub struct Sm120Qwen35Engine {
     pub cfg: Qwen35Config,
@@ -607,22 +648,23 @@ pub struct Sm120Qwen35Engine {
     pub load_time_s: f64,
     // Active DeltaNet state bank (0 or 1; flipped on accepted speculative verify)
     state_bank: usize,
-    // Scratch activations & tables (sized for up to PREFILL_MAX_CHUNK = 512 tokens!)
+    // Cached reusable M=1 forward plan (patched in-place for only the 8 Full-GQA layers per token!)
+    m1_plan_cache: RefCell<Option<CachedM1Plan>>,
+    // Scratch activations & tables (sized for up to PREFILL_MAX_CHUNK = 512 tokens; 0 BF16 weight scratch!)
     va_x: u64,           // [512, 4096] f32
     va_x_norm: u64,      // [512, 4096] f32
-    va_qkv: u64,         // [512, 9216] f32 (DeltaNet qkv 8192 OR GQA packed q||k 9216!)
+    va_qkv: u64,         // [512, 9216] f32 (DeltaNet qkv 8192, M=1 qkv||gate 12288, or GQA q||k 9216!)
     va_conv_out: u64,    // [512, 8192] f32
     va_z: u64,           // [512, 4096] f32
-    va_alpha_beta: u64,  // [520, 64] f32 (packed [alpha:32, beta:32] per token)
+    va_alpha_beta: u64,  // [520, 64] f32 (packed [alpha:32, beta:32] or prepped [decay:32, beta_sig:32])
     va_attn_out: u64,    // [512, 4096] f32
     va_o_gated: u64,     // [512, 4096] f32
     va_ffn_gate_up: u64, // [512, 24576] f32 (packed [gate:12288, up:12288] per token)
     va_ffn_act: u64,     // [512, 12288] f32
     va_a_bf16: u64,      // [512, 12288] bf16 (HMMA activation input)
-    va_w_bf16: u64,      // [24576, 4096] bf16 (HMMA dequantized weight scratch)
-    va_logits: u64,      // [8, vocab_size] f32
-    va_argmax_val: u64,  // [8, 256] f32
-    va_argmax_idx: u64,  // [8, 256] u32
+    va_logits: u64,      // [32, vocab_size] f32
+    va_argmax_val: u64,  // [32, 256] f32
+    va_argmax_idx: u64,  // [32, 256] u32
     va_cos_tbl: u64,
     va_sin_tbl: u64,
     va_state_base: u64,
@@ -649,9 +691,9 @@ impl Sm120Qwen35Engine {
         let out_toks_sys_id = dev.alloc_sysmem(4096)?;
         let out_toks_sys_va = dev.buf(out_toks_sys_id).gpu_va;
 
-        // 1. Audit and upload all 35 pure-Rust sm_120a kernels into one contiguous VRAM code slab
+        // 1. Audit and upload all 39 pure-Rust sm_120a kernels into one contiguous VRAM code slab
         let backend = Sm120Backend;
-        let raw_ks: [GeneratedKernelSm120; 35] = [
+        let raw_ks: [GeneratedKernelSm120; 39] = [
             emit_rmsnorm_f32_sm120(),
             emit_res_add_rmsnorm_f32_sm120(),
             emit_embed_lookup_q4g32_f32_sm120(),
@@ -671,16 +713,20 @@ impl Sm120Qwen35Engine {
             emit_gemv_q8g32_m_f32_sm120(8),
             emit_conv1d_silu_k4_multi_f32_sm120(),
             emit_deltanet_multi_d128_f32_sm120(),
+            emit_deltanet_prep_multi_f32_sm120(),
+            emit_deltanet_slim_multi_d128_f32_sm120(),
             emit_rmsnorm_gated_d128_multi_f32_sm120(),
             emit_qwen35_head_norm_rope_d256_multi_sm120(),
             emit_attention_causal_multi_d256_gated_f32_sm120(),
             emit_argmax_f32_stage1_multi_sm120(),
             emit_argmax_f32_stage2_multi_sm120(),
             emit_f32_to_bf16_pad_sm120(),
-            emit_dequant_q4g32_to_bf16_sm120(),
-            emit_dequant_q5g32_to_bf16_sm120(),
-            emit_dequant_q6g16_to_bf16_sm120(),
-            emit_gemm_128x128_sm120(Sm120GemmKind::HmmaBf16),
+            emit_gemm_64x64_q4g32_hmma_bf16_sm120(),
+            emit_gemm_64x64_q5g32_hmma_bf16_sm120(),
+            emit_gemm_64x64_q6g16_hmma_bf16_sm120(),
+            emit_gemm_128x128_q4g32_hmma_bf16_sm120(),
+            emit_gemm_128x128_q5g32_hmma_bf16_sm120(),
+            emit_gemm_128x128_q6g16_hmma_bf16_sm120(),
             emit_gemm_m_q4g32_hmma_bf16_sm120(16),
             emit_gemm_m_q5g32_hmma_bf16_sm120(16),
             emit_gemm_m_q6g16_hmma_bf16_sm120(16),
@@ -689,7 +735,7 @@ impl Sm120Qwen35Engine {
             emit_gemm_m_q6g16_hmma_bf16_sm120(32),
         ];
         let mut code_slab = Vec::new();
-        let mut k_offs = [0usize; 35];
+        let mut k_offs = [0usize; 39];
         for (i, k) in raw_ks.iter().enumerate() {
             backend
                 .audit_kernel(k)
@@ -731,25 +777,29 @@ impl Sm120Qwen35Engine {
             gemv_q8g32_m8: mk_k(16),
             conv1d_silu_multi: mk_k(17),
             deltanet_multi: mk_k(18),
-            rmsnorm_gated_multi: mk_k(19),
-            head_norm_rope_multi: mk_k(20),
-            attn_causal_multi: mk_k(21),
-            argmax_s1_multi: mk_k(22),
-            argmax_s2_multi: mk_k(23),
-            f32_to_bf16_pad: mk_k(24),
-            dequant_q4_bf16: mk_k(25),
-            dequant_q5_bf16: mk_k(26),
-            dequant_q6_bf16: mk_k(27),
-            hmma_bf16: mk_k(28),
-            gemm_m16_q4_hmma: mk_k(29),
-            gemm_m16_q5_hmma: mk_k(30),
-            gemm_m16_q6_hmma: mk_k(31),
-            gemm_m32_q4_hmma: mk_k(32),
-            gemm_m32_q5_hmma: mk_k(33),
-            gemm_m32_q6_hmma: mk_k(34),
+            deltanet_prep_multi: mk_k(19),
+            deltanet_slim_multi: mk_k(20),
+            rmsnorm_gated_multi: mk_k(21),
+            head_norm_rope_multi: mk_k(22),
+            attn_causal_multi: mk_k(23),
+            argmax_s1_multi: mk_k(24),
+            argmax_s2_multi: mk_k(25),
+            f32_to_bf16_pad: mk_k(26),
+            gemm_64x64_q4_hmma: mk_k(27),
+            gemm_64x64_q5_hmma: mk_k(28),
+            gemm_64x64_q6_hmma: mk_k(29),
+            gemm_128x128_q4_hmma: mk_k(30),
+            gemm_128x128_q5_hmma: mk_k(31),
+            gemm_128x128_q6_hmma: mk_k(32),
+            gemm_m16_q4_hmma: mk_k(33),
+            gemm_m16_q5_hmma: mk_k(34),
+            gemm_m16_q6_hmma: mk_k(35),
+            gemm_m32_q4_hmma: mk_k(36),
+            gemm_m32_q5_hmma: mk_k(37),
+            gemm_m32_q6_hmma: mk_k(38),
         };
 
-        // 2. Allocate scratch activation + HMMA dequant + RoPE table VRAM slab (~358 MiB)
+        // 2. Allocate scratch activation + RoPE table VRAM slab (~180 MiB; freed 201 MiB BF16 weight scratch!)
         let mut sc = 0usize;
         let mut slot = |bytes: usize| -> usize {
             let off = (sc + 255) & !255;
@@ -761,7 +811,7 @@ impl Sm120Qwen35Engine {
         let conv_channels = cfg.ssm_inner_size + 2 * cfg.ssm_group_count * cfg.ssm_state_size; // 8192
         let o_x = slot(mc * cfg.hidden_dim * 4);
         let o_xn = slot(mc * cfg.hidden_dim * 4);
-        let o_qkv = slot(mc * qk_dim.max(conv_channels) * 4);
+        let o_qkv = slot((mc * qk_dim.max(conv_channels)).max(conv_channels + cfg.ssm_inner_size) * 4);
         let o_conv = slot(mc * conv_channels * 4);
         let o_z = slot(mc * cfg.ssm_inner_size * 4);
         let o_ab = slot((mc + 8) * (cfg.ssm_time_step_rank * 2) * 4);
@@ -772,10 +822,6 @@ impl Sm120Qwen35Engine {
         let o_fa = slot(mc * cfg.inter_dim * 4);
         let max_k_hmma = cfg.inter_dim.max(cfg.hidden_dim);
         let o_abf16 = slot(mc * max_k_hmma * 2);
-        let max_w_elems = (cfg.inter_dim * 2 * cfg.hidden_dim)
-            .max(cfg.hidden_dim * cfg.inter_dim)
-            .max(qk_dim * cfg.hidden_dim);
-        let o_wbf16 = slot(max_w_elems * 2);
         let o_logits = slot(SPEC_MAX_BATCH * cfg.vocab_size * 4);
         let o_av = slot(SPEC_MAX_BATCH * 256 * 4);
         let o_ai = slot(SPEC_MAX_BATCH * 256 * 4);
@@ -837,6 +883,7 @@ impl Sm120Qwen35Engine {
             Delta {
                 slab: Vec<u8>,
                 attn_norm: usize,
+                w_qkv_gate: Option<MatOff>,
                 w_qkv: MatOff,
                 w_gate: MatOff,
                 w_alpha_beta: MatOff,
@@ -936,8 +983,25 @@ impl Sm120Qwen35Engine {
                             (|| -> Result<PackedLayer, String> {
                                 let mut sb = SlabBuilder::new();
                                 let attn_norm = sb.push(&read_f32_tensor_bytes(gguf_ref, &p("attn_norm.weight"))?);
-                                let w_qkv = sb.push_mat(&pack_tensor_from_gguf(gguf_ref, &p("attn_qkv.weight"))?);
-                                let w_gate = sb.push_mat(&pack_tensor_from_gguf(gguf_ref, &p("attn_gate.weight"))?);
+                                let mqkv = pack_tensor_from_gguf(gguf_ref, &p("attn_qkv.weight"))?;
+                                let mgate = pack_tensor_from_gguf(gguf_ref, &p("attn_gate.weight"))?;
+                                // Zero-extra-VRAM horizontal concat [qkv: 8192 || gate: 4096] for M=1 (-24 launches!);
+                                // M>1 slices w_qkv (offset 0) & w_gate (offset +mqkv bytes) directly out of the same slab!
+                                let (w_qkv_gate, w_qkv, w_gate) = if let Some(merged) = concat_packed_rows(&mqkv, &mgate) {
+                                    let mo = sb.push_mat(&merged);
+                                    let qkv_slice = (mo.0, mo.1, mo.2, mo.3, mqkv.n_rows, mqkv.k_dim);
+                                    let gate_slice = (
+                                        mo.0,
+                                        mo.1 + mqkv.qs.len(),
+                                        mo.2 + mqkv.aux.len(),
+                                        if mo.3 == 0 { 0 } else { mo.3 + mqkv.aux2.len() },
+                                        mgate.n_rows,
+                                        mgate.k_dim,
+                                    );
+                                    (Some(mo), qkv_slice, gate_slice)
+                                } else {
+                                    (None, sb.push_mat(&mqkv), sb.push_mat(&mgate))
+                                };
                                 let ma = pack_tensor_from_gguf(gguf_ref, &p("ssm_alpha.weight"))?;
                                 let mb = pack_tensor_from_gguf(gguf_ref, &p("ssm_beta.weight"))?;
                                 let mab = concat_packed_rows(&ma, &mb)
@@ -962,6 +1026,7 @@ impl Sm120Qwen35Engine {
                                 Ok(PackedLayer::Delta {
                                     slab: sb.finish(),
                                     attn_norm,
+                                    w_qkv_gate,
                                     w_qkv,
                                     w_gate,
                                     w_alpha_beta,
@@ -1007,6 +1072,7 @@ impl Sm120Qwen35Engine {
                     PackedLayer::Delta {
                         slab,
                         attn_norm,
+                        w_qkv_gate,
                         w_qkv,
                         w_gate,
                         w_alpha_beta,
@@ -1029,6 +1095,7 @@ impl Sm120Qwen35Engine {
                     total_weight_bytes += slab.len();
                     layers.push(Qwen35LayerGpu::DeltaNet(DeltaNetLayerGpu {
                         attn_norm: base + attn_norm as u64,
+                        w_qkv_gate: w_qkv_gate.map(|m| to_mat(base, m)),
                         w_qkv: to_mat(base, w_qkv),
                         w_gate: to_mat(base, w_gate),
                         w_alpha_beta: to_mat(base, w_alpha_beta),
@@ -1152,6 +1219,7 @@ impl Sm120Qwen35Engine {
             total_state_bytes: state_slab_bytes,
             load_time_s,
             state_bank: 0,
+            m1_plan_cache: RefCell::new(None),
             va_x: sb_va + o_x as u64,
             va_x_norm: sb_va + o_xn as u64,
             va_qkv: sb_va + o_qkv as u64,
@@ -1163,7 +1231,6 @@ impl Sm120Qwen35Engine {
             va_ffn_gate_up: sb_va + o_fgu as u64,
             va_ffn_act: sb_va + o_fa as u64,
             va_a_bf16: sb_va + o_abf16 as u64,
-            va_w_bf16: sb_va + o_wbf16 as u64,
             va_logits: sb_va + o_logits as u64,
             va_argmax_val: sb_va + o_av as u64,
             va_argmax_idx: sb_va + o_ai as u64,
@@ -1357,61 +1424,113 @@ impl Sm120Qwen35Engine {
         plan.push((self.kernels.f32_to_bf16_pad, (gx, m_pad as u16, 1), p, 24, wait));
     }
 
-    /// Push `dequant(mat -> va_w_bf16)` + `HMMA.16816.BF16(va_a_bf16 * va_w_bf16^T -> p_y)` (`102 TFLOP/s`!).
-    fn push_dequant_hmma(
+    /// Push fused `64x64x32` (high occupancy, `5 CTAs/SM`, true double-buffered!) or `128x128x64`
+    /// `Q4/Q5/Q6 -> BF16 -> HMMA.16816.F32.BF16` prefill GEMM (0 BF16 VRAM traffic!).
+    fn push_fused_128x128_hmma(
         &self,
         plan: &mut Vec<OpPlanEntry>,
         mat: GpuMatrix,
         p_y: u64,
         m_pad: u32,
-        wait_before_dequant: bool,
+        wait: bool,
     ) {
-        debug_assert!(m_pad % 128 == 0 && mat.n_rows % 128 == 0 && mat.k_dim % 32 == 0);
-        let total_groups = mat.n_rows * (mat.k_dim / 32);
-        let dq_gx = (total_groups + 255) / 256;
-        match mat.kind {
-            QuantKind::Q4G32Bf16 => {
-                let mut p = [0u8; 64];
-                p[0..8].copy_from_slice(&mat.qs_va.to_le_bytes());
-                p[8..16].copy_from_slice(&mat.aux_va.to_le_bytes());
-                p[16..24].copy_from_slice(&self.va_w_bf16.to_le_bytes());
-                p[24..28].copy_from_slice(&total_groups.to_le_bytes());
-                plan.push((self.kernels.dequant_q4_bf16, (dq_gx, 1, 1), p, 28, wait_before_dequant));
-            }
-            QuantKind::Q5G32Bf16 => {
-                let mut p = [0u8; 64];
-                p[0..8].copy_from_slice(&mat.qs_va.to_le_bytes());
-                p[8..16].copy_from_slice(&mat.aux_va.to_le_bytes());
-                p[16..24].copy_from_slice(&self.va_w_bf16.to_le_bytes());
-                p[24..28].copy_from_slice(&total_groups.to_le_bytes());
-                plan.push((self.kernels.dequant_q5_bf16, (dq_gx, 1, 1), p, 28, wait_before_dequant));
-            }
-            QuantKind::Q6G16Bf16 => {
-                let mut p = [0u8; 64];
-                p[0..8].copy_from_slice(&mat.qs_va.to_le_bytes());
-                p[8..16].copy_from_slice(&mat.aux_va.to_le_bytes());
-                p[16..24].copy_from_slice(&mat.aux2_va.to_le_bytes());
-                p[24..32].copy_from_slice(&self.va_w_bf16.to_le_bytes());
-                p[32..36].copy_from_slice(&total_groups.to_le_bytes());
-                plan.push((self.kernels.dequant_q6_bf16, (dq_gx, 1, 1), p, 36, wait_before_dequant));
-            }
-            QuantKind::Q8G32F32 => unreachable!("Q8G32 should use batched GEMV, not BF16 HMMA"),
+        debug_assert!(m_pad % 64 == 0 && mat.n_rows % 64 == 0 && mat.k_dim % 32 == 0);
+        // Wave-quantization-aware tile selector tuned on live RTX 5080 (84 SMs):
+        // - `128x128x32` (`2 CTAs/SM`, 168 CTAs/wave) cuts L2 traffic & dequant work in half once the grid
+        //   has >= 384 CTAs (>= 2.3 full waves, e.g. `ffn_gate_up` N=24576 at M>=256 or N=4096 at M>=1536).
+        // - `64x64x32` (`5 CTAs/SM`, 82.6 TFLOP/s Q4 / 80.7 TFLOP/s Q5) avoids partial-wave stalls below that.
+        let cta_128 = (m_pad as u64 / 128) * (mat.n_rows as u64 / 128);
+        let use_128 = m_pad % 128 == 0 && mat.n_rows % 128 == 0 && cta_128 >= 384;
+        let (tile, k_q4, k_q5, k_q6) = if !use_128 {
+            (
+                64u32,
+                self.kernels.gemm_64x64_q4_hmma,
+                self.kernels.gemm_64x64_q5_hmma,
+                self.kernels.gemm_64x64_q6_hmma,
+            )
+        } else {
+            (
+                128u32,
+                self.kernels.gemm_128x128_q4_hmma,
+                self.kernels.gemm_128x128_q5_hmma,
+                self.kernels.gemm_128x128_q6_hmma,
+            )
+        };
+        let grid = (mat.n_rows / tile, (m_pad / tile) as u16, 1);
+        let mut p = [0u8; 64];
+        if mat.kind == QuantKind::Q6G16Bf16 {
+            p[0..8].copy_from_slice(&mat.qs_va.to_le_bytes());
+            p[8..16].copy_from_slice(&mat.aux_va.to_le_bytes());
+            p[16..24].copy_from_slice(&mat.aux2_va.to_le_bytes());
+            p[24..32].copy_from_slice(&self.va_a_bf16.to_le_bytes());
+            p[32..40].copy_from_slice(&p_y.to_le_bytes());
+            p[40..44].copy_from_slice(&mat.n_rows.to_le_bytes());
+            p[44..48].copy_from_slice(&mat.k_dim.to_le_bytes());
+            plan.push((k_q6, grid, p, 48, wait));
+        } else {
+            p[0..8].copy_from_slice(&mat.qs_va.to_le_bytes());
+            p[8..16].copy_from_slice(&mat.aux_va.to_le_bytes());
+            p[16..24].copy_from_slice(&self.va_a_bf16.to_le_bytes());
+            p[24..32].copy_from_slice(&p_y.to_le_bytes());
+            p[32..36].copy_from_slice(&mat.n_rows.to_le_bytes());
+            p[36..40].copy_from_slice(&mat.k_dim.to_le_bytes());
+            let k = match mat.kind {
+                QuantKind::Q4G32Bf16 => k_q4,
+                QuantKind::Q5G32Bf16 => k_q5,
+                _ => unreachable!("Q8G32 should use batched GEMV, not BF16 HMMA"),
+            };
+            plan.push((k, grid, p, 40, wait));
         }
-        // HMMA.16816.BF16: grid = (N/128, M_pad/128, 1), params = [p_a, p_b, p_c, M, N, K_bytes]
-        let mut ph = [0u8; 64];
-        ph[0..8].copy_from_slice(&self.va_a_bf16.to_le_bytes());
-        ph[8..16].copy_from_slice(&self.va_w_bf16.to_le_bytes());
-        ph[16..24].copy_from_slice(&p_y.to_le_bytes());
-        ph[24..28].copy_from_slice(&m_pad.to_le_bytes());
-        ph[28..32].copy_from_slice(&mat.n_rows.to_le_bytes());
-        ph[32..36].copy_from_slice(&(mat.k_dim * 2).to_le_bytes());
-        plan.push((
-            self.kernels.hmma_bf16,
-            (mat.n_rows / 128, (m_pad / 128) as u16, 1),
-            ph,
-            36,
-            true,
-        ));
+    }
+
+    /// Push Gated DeltaNet recurrence for `n_tokens`:
+    /// - `n_tokens == 1`: single-kernel `deltanet_multi` (0 extra launch/WFI overhead on M=1 decode!).
+    /// - `n_tokens >= 2`: split `deltanet_prep_multi` + `deltanet_slim_multi` (eliminates 128x redundant
+    ///   L2-norm & 7x MUFU recomputation per head/token -> 4-5x faster prefill & speculative verify!).
+    /// Note: `p_ab_in` is NEVER mutated when `p_ab_in != self.va_alpha_beta` (preserves speculative `stash_ab`!).
+    #[allow(clippy::too_many_arguments)]
+    fn push_deltanet_multi(
+        &self,
+        plan: &mut Vec<OpPlanEntry>,
+        dn: &DeltaNetLayerGpu,
+        p_ab_in: u64,
+        in_bank: usize,
+        out_bank: usize,
+        n_tokens: u32,
+        wait_before: bool,
+    ) {
+        let eps_sq = self.cfg.rms_norm_eps * self.cfg.rms_norm_eps;
+        if n_tokens == 1 {
+            let mut p = [0u8; 64];
+            p[0..8].copy_from_slice(&self.va_conv_out.to_le_bytes());
+            p[8..16].copy_from_slice(&p_ab_in.to_le_bytes());
+            p[16..24].copy_from_slice(&dn.ssm_dt_bias.to_le_bytes());
+            p[24..32].copy_from_slice(&dn.ssm_a.to_le_bytes());
+            p[32..40].copy_from_slice(&dn.ssm_state[in_bank].to_le_bytes());
+            p[40..48].copy_from_slice(&dn.ssm_state[out_bank].to_le_bytes());
+            p[48..56].copy_from_slice(&self.va_attn_out.to_le_bytes());
+            p[56..60].copy_from_slice(&eps_sq.to_le_bytes());
+            p[60..64].copy_from_slice(&1u32.to_le_bytes());
+            plan.push((self.kernels.deltanet_multi, (512, 1, 1), p, 64, wait_before));
+        } else {
+            let mut pp = [0u8; 64];
+            pp[0..8].copy_from_slice(&self.va_conv_out.to_le_bytes());
+            pp[8..16].copy_from_slice(&p_ab_in.to_le_bytes());
+            pp[16..24].copy_from_slice(&dn.ssm_dt_bias.to_le_bytes());
+            pp[24..32].copy_from_slice(&dn.ssm_a.to_le_bytes());
+            pp[32..40].copy_from_slice(&self.va_alpha_beta.to_le_bytes());
+            pp[40..44].copy_from_slice(&eps_sq.to_le_bytes());
+            plan.push((self.kernels.deltanet_prep_multi, (32, n_tokens as u16, 1), pp, 44, wait_before));
+
+            let mut ps = [0u8; 64];
+            ps[0..8].copy_from_slice(&self.va_conv_out.to_le_bytes());
+            ps[8..16].copy_from_slice(&self.va_alpha_beta.to_le_bytes());
+            ps[16..24].copy_from_slice(&dn.ssm_state[in_bank].to_le_bytes());
+            ps[24..32].copy_from_slice(&dn.ssm_state[out_bank].to_le_bytes());
+            ps[32..40].copy_from_slice(&self.va_attn_out.to_le_bytes());
+            ps[40..44].copy_from_slice(&n_tokens.to_le_bytes());
+            plan.push((self.kernels.deltanet_slim_multi, (512, 1, 1), ps, 44, true));
+        }
     }
 
     fn push_argmax(&self, plan: &mut Vec<OpPlanEntry>, m_rows: u16) {
@@ -1460,7 +1579,6 @@ impl Sm120Qwen35Engine {
         let kv_dim = (self.cfg.n_kv_heads * self.cfg.head_dim) as u32;
         let gqa_ratio = (self.cfg.n_heads / self.cfg.n_kv_heads) as u32;
         let eps = self.cfg.rms_norm_eps;
-        let eps_sq = eps * eps;
         let attn_scale = 1.0f32 / (self.cfg.head_dim as f32).sqrt();
         let conv_channels = (self.cfg.ssm_inner_size + 2 * self.cfg.ssm_group_count * self.cfg.ssm_state_size) as u32;
         let m_op = if use_fused_hmma { m_real } else { m_pad };
@@ -1498,16 +1616,29 @@ impl Sm120Qwen35Engine {
                 Qwen35LayerGpu::DeltaNet(dn) => {
                     let qkv_dst = if spec_checkpoint { dn.stash_qkv } else { self.va_qkv };
                     let ab_dst = if spec_checkpoint { dn.stash_ab } else { self.va_alpha_beta };
-                    // Concurrent QKV + Gate + packed Alpha||Beta projections!
-                    if use_fused_hmma {
+                    // On M=1 decode (non-checkpoint), fuse w_qkv || w_gate into ONE 12288x4096 GEMV (-24 launches)!
+                    let z_src = if m_pad == 1 && !spec_checkpoint {
+                        if let Some(wqg) = dn.w_qkv_gate {
+                            self.push_gemv_m(&mut plan, wqg, self.va_x_norm, self.va_qkv, 1, 1, true);
+                            self.push_gemv_m(&mut plan, dn.w_alpha_beta, self.va_x_norm, ab_dst, 1, 1, false);
+                            self.va_qkv + (conv_channels as u64) * 4
+                        } else {
+                            self.push_gemv_m(&mut plan, dn.w_qkv, self.va_x_norm, qkv_dst, 1, 1, true);
+                            self.push_gemv_m(&mut plan, dn.w_gate, self.va_x_norm, self.va_z, 1, 1, false);
+                            self.push_gemv_m(&mut plan, dn.w_alpha_beta, self.va_x_norm, ab_dst, 1, 1, false);
+                            self.va_z
+                        }
+                    } else if use_fused_hmma {
                         self.push_fused_hmma(&mut plan, dn.w_qkv, qkv_dst, m_pad, 1, true);
                         self.push_fused_hmma(&mut plan, dn.w_gate, self.va_z, m_pad, 1, false);
                         self.push_gemv_m(&mut plan, dn.w_alpha_beta, self.va_x_norm, ab_dst, ab_m, ab_gy, false);
+                        self.va_z
                     } else {
                         self.push_gemv_m(&mut plan, dn.w_qkv, self.va_x_norm, qkv_dst, gemv_m, gemv_gy, true);
                         self.push_gemv_m(&mut plan, dn.w_gate, self.va_x_norm, self.va_z, gemv_m, gemv_gy, false);
                         self.push_gemv_m(&mut plan, dn.w_alpha_beta, self.va_x_norm, ab_dst, ab_m, ab_gy, false);
-                    }
+                        self.va_z
+                    };
                     // Register-resident multi-token Conv1D + SiLU (T = m_real)
                     {
                         let mut p = [0u8; 64];
@@ -1526,26 +1657,14 @@ impl Sm120Qwen35Engine {
                             true,
                         ));
                     }
-                    // Register-resident multi-token Gated DeltaNet (T = m_real)
-                    {
-                        let mut p = [0u8; 64];
-                        p[0..8].copy_from_slice(&self.va_conv_out.to_le_bytes());
-                        p[8..16].copy_from_slice(&ab_dst.to_le_bytes());
-                        p[16..24].copy_from_slice(&dn.ssm_dt_bias.to_le_bytes());
-                        p[24..32].copy_from_slice(&dn.ssm_a.to_le_bytes());
-                        p[32..40].copy_from_slice(&dn.ssm_state[in_bank].to_le_bytes());
-                        p[40..48].copy_from_slice(&dn.ssm_state[out_bank].to_le_bytes());
-                        p[48..56].copy_from_slice(&self.va_attn_out.to_le_bytes());
-                        p[56..60].copy_from_slice(&eps_sq.to_le_bytes());
-                        p[60..64].copy_from_slice(&m_real_u32.to_le_bytes());
-                        plan.push((self.kernels.deltanet_multi, (512, 1, 1), p, 64, true));
-                    }
+                    // Gated DeltaNet: single-launch on M=1, split prep+slim on M>=2!
+                    self.push_deltanet_multi(&mut plan, dn, ab_dst, in_bank, out_bank, m_real_u32, true);
                     // Per-head gated RMSNorm(o) * SiLU(z)
                     {
                         let mut p = [0u8; 64];
                         p[0..8].copy_from_slice(&self.va_attn_out.to_le_bytes());
                         p[8..16].copy_from_slice(&dn.ssm_norm.to_le_bytes());
-                        p[16..24].copy_from_slice(&self.va_z.to_le_bytes());
+                        p[16..24].copy_from_slice(&z_src.to_le_bytes());
                         p[24..32].copy_from_slice(&self.va_o_gated.to_le_bytes());
                         p[32..36].copy_from_slice(&eps.to_le_bytes());
                         plan.push((self.kernels.rmsnorm_gated_multi, (32, m_u16, 1), p, 36, true));
@@ -1701,10 +1820,10 @@ impl Sm120Qwen35Engine {
         plan
     }
 
-    /// Build a Tensor Core `HMMA.16816.BF16` (`102 TFLOP/s`!) prefill plan for `m_real` tokens (`24..=512`),
-    /// padding `M` to `m_pad = (m_real + 127) & !127` and executing ALL 32 layers in ONE doorbell!
+    /// Build a fused `128x128x64` `Q4/Q5/Q6 -> BF16 -> HMMA.16816.F32.BF16` prefill plan
+    /// (`m_real` in `48..=512`, `0` intermediate BF16 weight VRAM traffic!) executing ALL 32 layers in ONE doorbell!
     fn build_hmma_prefill_plan(&self, pos_base: u32, m_real: usize, compute_last_logits: bool) -> Vec<OpPlanEntry> {
-        let m_pad = ((m_real + 127) & !127) as u32;
+        let m_pad = ((m_real + 63) & !63) as u32;
         let m_real_u32 = m_real as u32;
         let m_real_u16 = m_real as u16;
         let h = self.cfg.hidden_dim as u32;
@@ -1714,13 +1833,12 @@ impl Sm120Qwen35Engine {
         let kv_dim = (self.cfg.n_kv_heads * self.cfg.head_dim) as u32;
         let gqa_ratio = (self.cfg.n_heads / self.cfg.n_kv_heads) as u32;
         let eps = self.cfg.rms_norm_eps;
-        let eps_sq = eps * eps;
         let attn_scale = 1.0f32 / (self.cfg.head_dim as f32).sqrt();
         let conv_channels = (self.cfg.ssm_inner_size + 2 * self.cfg.ssm_group_count * self.cfg.ssm_state_size) as u32;
         let bank = self.state_bank;
         let ab_grid_y = ((m_real + 7) / 8) as u16;
 
-        let mut plan = Vec::with_capacity(700);
+        let mut plan = Vec::with_capacity(560);
         self.push_embed_if_gpu(&mut plan, m_real_u32);
         let first_norm_w = match &self.layers[0] {
             Qwen35LayerGpu::DeltaNet(dn) => dn.attn_norm,
@@ -1745,10 +1863,10 @@ impl Sm120Qwen35Engine {
 
             let (post_norm, w_fgu, w_fg, w_fu, w_fd) = match layer {
                 Qwen35LayerGpu::DeltaNet(dn) => {
-                    // Note: tiny w_alpha_beta (N=64) runs concurrently with dequant(w_qkv)!
+                    // Concurrent fused QKV + Gate + tiny Alpha||Beta (ZERO shared BF16 weight buffer!)
+                    self.push_fused_128x128_hmma(&mut plan, dn.w_qkv, self.va_qkv, m_pad, true);
+                    self.push_fused_128x128_hmma(&mut plan, dn.w_gate, self.va_z, m_pad, false);
                     self.push_gemv_m(&mut plan, dn.w_alpha_beta, self.va_x_norm, self.va_alpha_beta, 8, ab_grid_y, false);
-                    self.push_dequant_hmma(&mut plan, dn.w_qkv, self.va_qkv, m_pad, true);
-                    self.push_dequant_hmma(&mut plan, dn.w_gate, self.va_z, m_pad, true);
                     // Register-resident multi-token Conv1D + SiLU (m_real steps in registers!)
                     {
                         let mut p = [0u8; 64];
@@ -1767,20 +1885,8 @@ impl Sm120Qwen35Engine {
                             true,
                         ));
                     }
-                    // Register-resident multi-token Gated DeltaNet (M stays 100% in registers across all m_real tokens!)
-                    {
-                        let mut p = [0u8; 64];
-                        p[0..8].copy_from_slice(&self.va_conv_out.to_le_bytes());
-                        p[8..16].copy_from_slice(&self.va_alpha_beta.to_le_bytes());
-                        p[16..24].copy_from_slice(&dn.ssm_dt_bias.to_le_bytes());
-                        p[24..32].copy_from_slice(&dn.ssm_a.to_le_bytes());
-                        p[32..40].copy_from_slice(&dn.ssm_state[bank].to_le_bytes());
-                        p[40..48].copy_from_slice(&dn.ssm_state[bank].to_le_bytes());
-                        p[48..56].copy_from_slice(&self.va_attn_out.to_le_bytes());
-                        p[56..60].copy_from_slice(&eps_sq.to_le_bytes());
-                        p[60..64].copy_from_slice(&m_real_u32.to_le_bytes());
-                        plan.push((self.kernels.deltanet_multi, (512, 1, 1), p, 64, true));
-                    }
+                    // Split prep (Q/K L2-norm + decay/beta ONCE per head/tok!) + slim register-resident DeltaNet!
+                    self.push_deltanet_multi(&mut plan, dn, self.va_alpha_beta, bank, bank, m_real_u32, true);
                     // Per-head gated RMSNorm(o) * SiLU(z)
                     {
                         let mut p = [0u8; 64];
@@ -1792,19 +1898,19 @@ impl Sm120Qwen35Engine {
                         plan.push((self.kernels.rmsnorm_gated_multi, (32, m_real_u16, 1), p, 36, true));
                     }
                     self.push_f32_to_bf16(&mut plan, self.va_o_gated, m_real_u32, m_pad, h, true);
-                    self.push_dequant_hmma(&mut plan, dn.w_ssm_out, self.va_attn_out, m_pad, true);
+                    self.push_fused_128x128_hmma(&mut plan, dn.w_ssm_out, self.va_attn_out, m_pad, true);
                     (dn.post_attn_norm, dn.w_ffn_gate_up, dn.w_ffn_gate, dn.w_ffn_up, dn.w_ffn_down)
                 }
                 Qwen35LayerGpu::FullGqa(gqa) => {
                     let v_dst = gqa.v_cache + (pos_base as u64) * (kv_dim as u64) * 4;
                     let (qk_stride, k_src_va) = if let Some(wqk) = gqa.w_q_k {
-                        self.push_dequant_hmma(&mut plan, wqk, self.va_qkv, m_pad, true);
-                        self.push_dequant_hmma(&mut plan, gqa.w_v, v_dst, m_pad, true);
+                        self.push_fused_128x128_hmma(&mut plan, wqk, self.va_qkv, m_pad, true);
+                        self.push_fused_128x128_hmma(&mut plan, gqa.w_v, v_dst, m_pad, false);
                         (9216u32, self.va_qkv + 8192 * 4)
                     } else {
-                        self.push_dequant_hmma(&mut plan, gqa.w_q, self.va_qkv, m_pad, true);
-                        self.push_dequant_hmma(&mut plan, gqa.w_k, self.va_conv_out, m_pad, true);
-                        self.push_dequant_hmma(&mut plan, gqa.w_v, v_dst, m_pad, true);
+                        self.push_fused_128x128_hmma(&mut plan, gqa.w_q, self.va_qkv, m_pad, true);
+                        self.push_fused_128x128_hmma(&mut plan, gqa.w_k, self.va_conv_out, m_pad, false);
+                        self.push_fused_128x128_hmma(&mut plan, gqa.w_v, v_dst, m_pad, false);
                         (8192u32, self.va_conv_out)
                     };
                     // Concurrent Q-norm+RoPE and K-norm+RoPE (-> k_cache[pos_base .. pos_base+m_real])!
@@ -1855,7 +1961,7 @@ impl Sm120Qwen35Engine {
                         plan.push((self.kernels.attn_causal_multi, (nh, m_real_u16, 1), p, 64, true));
                     }
                     self.push_f32_to_bf16(&mut plan, self.va_o_gated, m_real_u32, m_pad, h, true);
-                    self.push_dequant_hmma(&mut plan, gqa.w_o, self.va_attn_out, m_pad, true);
+                    self.push_fused_128x128_hmma(&mut plan, gqa.w_o, self.va_attn_out, m_pad, true);
                     (gqa.post_attn_norm, gqa.w_ffn_gate_up, gqa.w_ffn_gate, gqa.w_ffn_up, gqa.w_ffn_down)
                 }
             };
@@ -1863,7 +1969,7 @@ impl Sm120Qwen35Engine {
             self.push_res_add_rmsnorm(&mut plan, self.va_x, self.va_attn_out, post_norm, self.va_x_norm, m_real_u32, true);
             self.push_f32_to_bf16(&mut plan, self.va_x_norm, m_real_u32, m_pad, h, true);
             if let Some(wfgu) = w_fgu {
-                self.push_dequant_hmma(&mut plan, wfgu, self.va_ffn_gate_up, m_pad, true);
+                self.push_fused_128x128_hmma(&mut plan, wfgu, self.va_ffn_gate_up, m_pad, true);
                 let mut p = [0u8; 64];
                 p[0..8].copy_from_slice(&self.va_ffn_gate_up.to_le_bytes());
                 p[8..16].copy_from_slice(&self.va_ffn_act.to_le_bytes());
@@ -1871,8 +1977,8 @@ impl Sm120Qwen35Engine {
                 plan.push((self.kernels.swiglu_packed, ((inter + 255) / 256, m_real_u16, 1), p, 20, true));
             } else {
                 let up_va = self.va_ffn_gate_up + (m_pad as u64) * (inter as u64) * 4;
-                self.push_dequant_hmma(&mut plan, w_fg, self.va_ffn_gate_up, m_pad, true);
-                self.push_dequant_hmma(&mut plan, w_fu, up_va, m_pad, true);
+                self.push_fused_128x128_hmma(&mut plan, w_fg, self.va_ffn_gate_up, m_pad, true);
+                self.push_fused_128x128_hmma(&mut plan, w_fu, up_va, m_pad, false);
                 let mut p = [0u8; 64];
                 p[0..8].copy_from_slice(&self.va_ffn_gate_up.to_le_bytes());
                 p[8..16].copy_from_slice(&up_va.to_le_bytes());
@@ -1882,7 +1988,7 @@ impl Sm120Qwen35Engine {
             }
             if let Some(nnw) = next_norm_w {
                 self.push_f32_to_bf16(&mut plan, self.va_ffn_act, m_real_u32, m_pad, inter, true);
-                self.push_dequant_hmma(&mut plan, w_fd, self.va_o_gated, m_pad, true);
+                self.push_fused_128x128_hmma(&mut plan, w_fd, self.va_o_gated, m_pad, true);
                 self.push_res_add_rmsnorm(&mut plan, self.va_x, self.va_o_gated, nnw, self.va_x_norm, m_real_u32, true);
             }
         }
@@ -1942,7 +2048,36 @@ impl Sm120Qwen35Engine {
         u32::from_le_bytes(sl[idx * 4..idx * 4 + 4].try_into().unwrap())
     }
 
-    /// Execute one fused zero-DMA Qwen3.5 token step at `pos` via ONE single GPFIFO doorbell!
+    /// Locate the 8 Full-GQA layers' `pos`-dependent op indices inside a freshly built `M = 1` plan.
+    fn index_m1_gqa_patches(&self, plan: &[OpPlanEntry]) -> Vec<GqaM1PatchIdx> {
+        let mut patches = Vec::new();
+        let mut gqa_iter = self.layers.iter().filter_map(|l| match l {
+            Qwen35LayerGpu::FullGqa(g) => Some(g),
+            _ => None,
+        });
+        let mut i = 0usize;
+        while i < plan.len() {
+            if plan[i].0.va == self.kernels.attn_causal_multi.va {
+                // Preceding ops are always: [..., v_op, q_rope, k_rope, attn_causal_multi]
+                let gqa = gqa_iter.next().expect("FullGqa layer count matches attn ops");
+                let v_op_idx = i - 3;
+                let v_py_off = if gqa.w_v.kind == QuantKind::Q6G16Bf16 { 32 } else { 24 };
+                patches.push(GqaM1PatchIdx {
+                    v_op_idx,
+                    v_py_off,
+                    v_cache_base: gqa.v_cache,
+                    q_rope_idx: i - 2,
+                    k_rope_idx: i - 1,
+                    attn_idx: i,
+                });
+            }
+            i += 1;
+        }
+        patches
+    }
+
+    /// Execute one fused zero-DMA Qwen3.5 token step at `pos` via ONE single GPFIFO doorbell,
+    /// patching ONLY the 8 Full-GQA layers' `pos`/`v_dst` params inside the cached `M = 1` template!
     pub fn step_token(
         &self,
         dev: &mut VoltaDevice,
@@ -1955,8 +2090,36 @@ impl Sm120Qwen35Engine {
             return Err(format!("pos={pos} exceeds max_seq={}", self.max_seq));
         }
         self.stage_input_tokens(dev, &[token_id], 1)?;
-        let plan = self.build_gemv_plan(pos, 1, 1, false, if compute_logits { 1 } else { 0 });
-        let gpu_ns = Self::execute_plan(dev, &plan, use_fast_batch)?;
+
+        let kv_dim = (self.cfg.n_kv_heads * self.cfg.head_dim) as u64;
+        let mut cache = self.m1_plan_cache.borrow_mut();
+        let need_rebuild = match cache.as_ref() {
+            Some(c) => c.state_bank != self.state_bank || c.compute_logits != compute_logits,
+            None => true,
+        };
+        if need_rebuild {
+            let plan = self.build_gemv_plan(pos, 1, 1, false, if compute_logits { 1 } else { 0 });
+            let gqa_patches = self.index_m1_gqa_patches(&plan);
+            *cache = Some(CachedM1Plan {
+                state_bank: self.state_bank,
+                compute_logits,
+                plan,
+                gqa_patches,
+            });
+        } else {
+            let c = cache.as_mut().unwrap();
+            let pos_le = pos.to_le_bytes();
+            let v_off_bytes = (pos as u64) * kv_dim * 4;
+            for gp in &c.gqa_patches {
+                let v_dst = (gp.v_cache_base + v_off_bytes).to_le_bytes();
+                c.plan[gp.v_op_idx].2[gp.v_py_off..gp.v_py_off + 8].copy_from_slice(&v_dst);
+                c.plan[gp.q_rope_idx].2[52..56].copy_from_slice(&pos_le);
+                c.plan[gp.k_rope_idx].2[52..56].copy_from_slice(&pos_le);
+                c.plan[gp.k_rope_idx].2[56..60].copy_from_slice(&pos_le);
+                c.plan[gp.attn_idx].2[40..44].copy_from_slice(&pos_le);
+            }
+        }
+        let gpu_ns = Self::execute_plan(dev, &cache.as_ref().unwrap().plan, use_fast_batch)?;
         if !compute_logits {
             return Ok((0, gpu_ns));
         }
@@ -2060,10 +2223,9 @@ impl Sm120Qwen35Engine {
     /// Takes ~0.14 ms for ALL 24 DeltaNet layers (ZERO GEMVs re-run, 100% bit-exact!).
     fn rollback_deltanet_exact(&self, dev: &mut VoltaDevice, n_commit: u32) -> Result<(), String> {
         let conv_channels = (self.cfg.ssm_inner_size + 2 * self.cfg.ssm_group_count * self.cfg.ssm_state_size) as u32;
-        let eps_sq = self.cfg.rms_norm_eps * self.cfg.rms_norm_eps;
         let in_bank = self.state_bank;
         let out_bank = self.state_bank ^ 1;
-        let mut plan = Vec::with_capacity(48);
+        let mut plan = Vec::with_capacity(72);
         for layer in &self.layers {
             if let Qwen35LayerGpu::DeltaNet(dn) = layer {
                 let mut pc = [0u8; 64];
@@ -2081,18 +2243,7 @@ impl Sm120Qwen35Engine {
                     48,
                     !plan.is_empty(),
                 ));
-
-                let mut pd = [0u8; 64];
-                pd[0..8].copy_from_slice(&self.va_conv_out.to_le_bytes());
-                pd[8..16].copy_from_slice(&dn.stash_ab.to_le_bytes());
-                pd[16..24].copy_from_slice(&dn.ssm_dt_bias.to_le_bytes());
-                pd[24..32].copy_from_slice(&dn.ssm_a.to_le_bytes());
-                pd[32..40].copy_from_slice(&dn.ssm_state[in_bank].to_le_bytes());
-                pd[40..48].copy_from_slice(&dn.ssm_state[out_bank].to_le_bytes());
-                pd[48..56].copy_from_slice(&self.va_attn_out.to_le_bytes());
-                pd[56..60].copy_from_slice(&eps_sq.to_le_bytes());
-                pd[60..64].copy_from_slice(&n_commit.to_le_bytes());
-                plan.push((self.kernels.deltanet_multi, (512, 1, 1), pd, 64, true));
+                self.push_deltanet_multi(&mut plan, dn, dn.stash_ab, in_bank, out_bank, n_commit, true);
             }
         }
         let _ = Self::execute_plan(dev, &plan, true)?;
@@ -2324,5 +2475,346 @@ impl Sm120Qwen35Engine {
 
     pub fn has_gpu_embed(&self) -> bool {
         self.w_embed_q4.is_some()
+    }
+
+    pub fn max_seq(&self) -> usize {
+        self.max_seq
+    }
+
+    /// Download FP32 logits for row `row` (`0..SPEC_MAX_BATCH`) from VRAM into `dst[..vocab_size]`.
+    pub fn read_logits_f32(&self, dev: &mut VoltaDevice, row: usize, dst: &mut [f32]) -> Result<(), String> {
+        let v = self.cfg.vocab_size;
+        if dst.len() < v {
+            return Err(format!("read_logits_f32 buffer too small: {} < {v}", dst.len()));
+        }
+        let src_va = self.va_logits + (row as u64) * (v as u64) * 4;
+        let bytes = unsafe { std::slice::from_raw_parts_mut(dst.as_mut_ptr() as *mut u8, v * 4) };
+        download_chunked(dev, self.stg_id, src_va, bytes)
+    }
+
+    /// Streaming OpenAI-ready generation on Blackwell `sm_120a`:
+    /// - Greedy (`temperature <= 1e-6 && !has_penalties()`): zero-DMA GPU argmax + `SamDrafter`
+    ///   (`SuffixDecoding` + `COPY_FIRST` + OpenAI `prediction`) at 140–1,150+ tok/s!
+    /// - Non-greedy (`temperature > 0` or penalties): full `sample_from_logits` (`temperature`,
+    ///   `top_k`, `top_p`, `min_p`, `repetition/presence/frequency` penalties, `seed`)!
+    /// - Supports `<think>...</think>` stream separation, custom `stop` strings, and live
+    ///   `AtomicBool` client disconnect cancellation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_stream_sampled<F>(
+        &mut self,
+        dev: &mut VoltaDevice,
+        prompt_tokens: &[u32],
+        sampling: &SamplingParams,
+        use_spec: bool,
+        start_in_think: bool,
+        prediction_tokens: Option<&[u32]>,
+        cancel: &AtomicBool,
+        mut on_delta: F,
+    ) -> Result<(String, String, String, Qwen35SpecStats), String>
+    where
+        F: FnMut(&str, bool),
+    {
+        let max_new = sampling.max_tokens.max(1);
+        let greedy_fast = sampling.temperature <= 1e-6 && !sampling.has_penalties();
+        let mut rng = Rng64::from_seed(sampling.seed.unwrap_or_else(|| {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(0x9E37_79B9_7F4A_7C15)
+        }));
+        let mut logits_buf = if greedy_fast {
+            Vec::new()
+        } else {
+            vec![0.0f32; self.cfg.vocab_size]
+        };
+
+        self.reset_state(dev)?;
+        let (mut next_tok, prefill_ns) = self.prefill_tokens(dev, prompt_tokens, 0, true, true)?;
+        let prefill_ms = prefill_ns as f64 / 1e6;
+        let mut pos = prompt_tokens.len() as u32;
+
+        let mut history = Vec::with_capacity(prompt_tokens.len() + max_new + 8);
+        history.extend_from_slice(prompt_tokens);
+        if !greedy_fast {
+            self.read_logits_f32(dev, 0, &mut logits_buf)?;
+            next_tok = sample_from_logits(&mut logits_buf, sampling, &history, &mut rng);
+        }
+
+        let mut sam = SamDrafter::new();
+        if let Some(pt) = prediction_tokens {
+            sam.set_prediction(pt);
+        }
+        let mut consec_misses = 0u32;
+        let mut generated: Vec<u32> = Vec::with_capacity(max_new.min(4096));
+        let mut decoded_len = 0usize;
+        let mut in_think = start_in_think;
+        let mut pending_tag = String::new();
+        let mut reasoning_text = String::new();
+        let mut content_text = String::new();
+        let mut finish_reason = "length".to_string();
+
+        let eos_ids: [u32; 2] = [self.tokenizer.eos_id, 151_645];
+        let is_eos = |tid: u32| eos_ids.contains(&tid);
+
+        let mut stats = Qwen35SpecStats {
+            prompt_tokens: prompt_tokens.len(),
+            prefill_ms,
+            prefill_tok_s: (prompt_tokens.len() as f64) / (prefill_ms * 1e-3).max(1e-9),
+            ..Default::default()
+        };
+
+        let emit_text = |chunk: &str,
+                         in_think: &mut bool,
+                         pending_tag: &mut String,
+                         reasoning_text: &mut String,
+                         content_text: &mut String,
+                         on_delta: &mut F| {
+            if chunk.is_empty() {
+                return;
+            }
+            if !*in_think {
+                content_text.push_str(chunk);
+                on_delta(chunk, false);
+                return;
+            }
+            pending_tag.push_str(chunk);
+            if let Some(idx) = pending_tag.find("</think>") {
+                let before = &pending_tag[..idx];
+                if !before.is_empty() {
+                    reasoning_text.push_str(before);
+                    on_delta(before, true);
+                }
+                let after = pending_tag[idx + "</think>".len()..].trim_start_matches('\n').to_string();
+                pending_tag.clear();
+                *in_think = false;
+                if !after.is_empty() {
+                    content_text.push_str(&after);
+                    on_delta(&after, false);
+                }
+            } else {
+                let keep = (1..pending_tag.len().min("</think>".len()))
+                    .rev()
+                    .find(|&k| {
+                        pending_tag.is_char_boundary(pending_tag.len() - k)
+                            && "</think>".starts_with(&pending_tag[pending_tag.len() - k..])
+                    })
+                    .unwrap_or(0);
+                let safe_end = pending_tag.len() - keep;
+                if safe_end > 0 {
+                    let out = pending_tag[..safe_end].to_string();
+                    pending_tag.drain(..safe_end);
+                    reasoning_text.push_str(&out);
+                    on_delta(&out, true);
+                }
+            }
+        };
+
+        let t_dec = Instant::now();
+        let flush_new_tokens = |tok: &GgufBpeTokenizer,
+                                generated: &[u32],
+                                decoded_len: &mut usize,
+                                in_think: &mut bool,
+                                pending_tag: &mut String,
+                                reasoning_text: &mut String,
+                                content_text: &mut String,
+                                on_delta: &mut F|
+         -> bool {
+            let full = tok.decode(generated);
+            if full.len() > *decoded_len {
+                let mut end = full.len();
+                while end > *decoded_len && full[..end].ends_with('\u{FFFD}') {
+                    end -= '\u{FFFD}'.len_utf8();
+                }
+                if end > *decoded_len {
+                    let piece = &full[*decoded_len..end];
+                    *decoded_len = end;
+                    emit_text(piece, in_think, pending_tag, reasoning_text, content_text, on_delta);
+                }
+            }
+            if !sampling.stop.is_empty() {
+                for s in &sampling.stop {
+                    if !s.is_empty() && content_text.ends_with(s.as_str()) {
+                        let new_len = content_text.len() - s.len();
+                        content_text.truncate(new_len);
+                        return true;
+                    }
+                }
+            }
+            false
+        };
+
+        while generated.len() < max_new {
+            if cancel.load(Ordering::Relaxed) {
+                finish_reason = "cancelled".to_string();
+                break;
+            }
+            if is_eos(next_tok) {
+                finish_reason = "stop".to_string();
+                break;
+            }
+            generated.push(next_tok);
+            history.push(next_tok);
+            if flush_new_tokens(
+                &self.tokenizer,
+                &generated,
+                &mut decoded_len,
+                &mut in_think,
+                &mut pending_tag,
+                &mut reasoning_text,
+                &mut content_text,
+                &mut on_delta,
+            ) {
+                finish_reason = "stop".to_string();
+                break;
+            }
+            if generated.len() >= max_new || (pos as usize) + 1 >= self.max_seq {
+                break;
+            }
+
+            let remaining = max_new - generated.len();
+            let draft = if greedy_fast
+                && use_spec
+                && remaining >= 2
+                && (pos as usize) + SPEC_MAX_BATCH <= self.max_seq
+            {
+                let max_d = remaining.min(SPEC_MAX_BATCH - 1);
+                let pred_draft = prediction_tokens.and_then(|pt| {
+                    if history.len() < 3 || pt.len() < 6 {
+                        return None;
+                    }
+                    let max_m = history.len().min(32).min(pt.len());
+                    for mlen in (3..=max_m).rev() {
+                        let tail = &history[history.len() - mlen..];
+                        if let Some(idx) = pt.windows(mlen).position(|w| w == tail) {
+                            let start = idx + mlen;
+                            let avail = (pt.len() - start).min(max_d);
+                            if avail >= 3 {
+                                return Some(pt[start..start + avail].to_vec());
+                            }
+                        }
+                    }
+                    None
+                });
+                if pred_draft.is_some() {
+                    pred_draft
+                } else if let Some(toks) = sam.draft_for_dspark(&history, max_d, max_d.min(24)) {
+                    Some(toks)
+                } else if let Some(cf) = sam.draft_copy_first(&history, max_d.min(15), true) {
+                    Some(cf.tokens)
+                } else if consec_misses == 0 && history.len() >= 6 {
+                    let tail3 = &history[history.len() - 3..];
+                    let search = &history[..history.len() - 3];
+                    search.windows(3).rposition(|w| w == tail3).and_then(|idx| {
+                        let start = idx + 3;
+                        let avail = (history.len() - start).min(max_d.min(15));
+                        if avail >= 3 {
+                            Some(history[start..start + avail].to_vec())
+                        } else {
+                            None
+                        }
+                    })
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            if let Some(draft_toks) = draft {
+                let k = draft_toks.len().min(SPEC_MAX_BATCH - 1);
+                let (accepted, did_rb) = self.step_speculative(dev, next_tok, &draft_toks[..k], pos)?;
+                stats.total_steps += 1;
+                if k + 1 <= 16 {
+                    stats.spec_m16_steps += 1;
+                } else {
+                    stats.spec_m32_steps += 1;
+                }
+                if did_rb {
+                    stats.rollbacks += 1;
+                }
+                stats.spec_tokens_accepted += accepted.len();
+                if accepted.len() >= 2 {
+                    consec_misses = 0;
+                } else {
+                    consec_misses = consec_misses.saturating_add(1);
+                }
+                pos += accepted.len() as u32;
+                let n_acc = accepted.len();
+                let mut stopped = false;
+                for &tok in &accepted[..n_acc - 1] {
+                    if is_eos(tok) {
+                        finish_reason = "stop".to_string();
+                        stopped = true;
+                        break;
+                    }
+                    if generated.len() >= max_new {
+                        stopped = true;
+                        break;
+                    }
+                    generated.push(tok);
+                    history.push(tok);
+                }
+                if flush_new_tokens(
+                    &self.tokenizer,
+                    &generated,
+                    &mut decoded_len,
+                    &mut in_think,
+                    &mut pending_tag,
+                    &mut reasoning_text,
+                    &mut content_text,
+                    &mut on_delta,
+                ) {
+                    finish_reason = "stop".to_string();
+                    stopped = true;
+                }
+                if stopped {
+                    break;
+                }
+                next_tok = accepted[n_acc - 1];
+            } else {
+                let (nt_argmax, _) = self.step_token(dev, next_tok, pos, true, true)?;
+                let nt = if greedy_fast {
+                    nt_argmax
+                } else {
+                    self.read_logits_f32(dev, 0, &mut logits_buf)?;
+                    sample_from_logits(&mut logits_buf, sampling, &history, &mut rng)
+                };
+                stats.total_steps += 1;
+                stats.m1_steps += 1;
+                if consec_misses > 0 {
+                    consec_misses -= 1;
+                }
+                pos += 1;
+                next_tok = nt;
+            }
+        }
+
+        if !pending_tag.is_empty() {
+            let rem = std::mem::take(&mut pending_tag);
+            if in_think {
+                reasoning_text.push_str(&rem);
+                on_delta(&rem, true);
+            } else {
+                content_text.push_str(&rem);
+                on_delta(&rem, false);
+            }
+        }
+
+        let decode_s = t_dec.elapsed().as_secs_f64();
+        stats.generated_tokens = generated.len();
+        stats.decode_ms = decode_s * 1e3;
+        stats.decode_tok_s = (generated.len() as f64) / decode_s.max(1e-9);
+        let spec_steps = stats.spec_m16_steps + stats.spec_m32_steps;
+        stats.mean_accept_per_spec_step = if spec_steps > 0 {
+            (stats.spec_tokens_accepted as f64) / (spec_steps as f64)
+        } else {
+            1.0
+        };
+        stats.mean_tokens_per_step = if stats.total_steps > 0 {
+            (generated.len() as f64) / (stats.total_steps as f64)
+        } else {
+            1.0
+        };
+        Ok((finish_reason, reasoning_text, content_text, stats))
     }
 }

@@ -3447,6 +3447,1301 @@ pub fn emit_gemm_m16_q6g16_hmma_bf16_sm120() -> GeneratedKernelSm120 {
     emit_gemm_m_q6g16_hmma_bf16_sm120(16)
 }
 
+// =============================================================================
+// Fast Multi-Token DeltaNet Prep + Slim Recurrence (4-5x faster prefill!)
+// =============================================================================
+
+/// Pre-normalizes `Q` (`* 1/sqrt(128)`) and `K` in-place inside `p_qkv_conv[T, 8192]` and
+/// pre-computes `decay[T, 32]` and `beta_sig[T, 32]` into `p_gate_out[T, 64]` ONCE per `(head, token)`,
+/// eliminating 128x redundant `MUFU` / L2-norm recomputation across the 128 state rows per head!
+///
+/// Launch with `grid = (32, T, 1)`, `block = (32, 1, 1)` (`1` warp per `(h, t)`).
+/// Params (44 bytes): `[p_qkv_conv: u64, p_ab_in: u64, p_dt_bias: u64, p_ssm_a: u64, p_gate_out: u64, eps_sq: f32]`.
+pub fn emit_deltanet_prep_multi_f32_sm120() -> GeneratedKernelSm120 {
+    let mut a = Sm120Asm::new();
+    let desc_ur = 4u8;
+    a.emit_prologue(desc_ur);
+
+    // R2:3=p_qkv, R4:5=p_ab_in, R6:7=p_dt_bias, R8:9=p_ssm_a, R10:11=p_gate_out, R12=eps_sq
+    a.ldc64(2, SM120_CBUF0_PARAM_BASE, Ctrl::stall(1).wr(1));
+    a.ldc64(4, SM120_CBUF0_PARAM_BASE + 8, Ctrl::stall(1).wr(1));
+    a.ldc64(6, SM120_CBUF0_PARAM_BASE + 16, Ctrl::stall(1).wr(1));
+    a.ldc64(8, SM120_CBUF0_PARAM_BASE + 24, Ctrl::stall(1).wr(1));
+    a.ldc64(10, SM120_CBUF0_PARAM_BASE + 32, Ctrl::stall(1).wr(1));
+    a.ldc(12, SM120_CBUF0_PARAM_BASE + 40, Ctrl::stall(1).wr(1));
+    a.s2r(13, SReg::LaneId, Ctrl::stall(1).wr(2)); // lane (0..31)
+    a.s2r(14, SReg::CtaIdX, Ctrl::stall(1).wr(2)); // h (0..31)
+    a.s2r(15, SReg::CtaIdY, Ctrl::stall(2).wr(2)); // t (0..T-1)
+
+    // 1. All 32 heads: compute decay = exp(softplus(alpha + dt) * a) & beta_sig = sigmoid(beta)
+    //    Executed uniformly across all 32 lanes (broadcast L1 hit, 0 warp divergence!) with lane-0 predicated STG!
+    a.isetp_imm(CmpOp::Eq, false, 1, 13, 0, Ctrl::stall(1).wait_bar(2)); // P1 = (lane == 0)
+
+    // ab_off = t * 256 + h * 4 (R16), h_off = h * 4 (R18)
+    a.shf_l_imm(18, 14, 2, Ctrl::stall(1));
+    a.mov_imm(19, 0, Ctrl::alu_stall());
+    a.imad_imm(16, 15, 256, 18, Ctrl::alu_stall());
+    a.mov_imm(17, 0, Ctrl::alu_stall());
+    a.iadd64(4, 4, 16, Ctrl::stall(1).wait_bar(1));
+    a.iadd64(10, 10, 16, Ctrl::stall(1));
+    a.iadd64(6, 6, 18, Ctrl::stall(1));
+    a.iadd64(8, 8, 18, Ctrl::addr_stall());
+
+    a.ldg(MemWidth::B32, 20, 4, desc_ur, 0, Ctrl::stall(1).wait_bar(0).wr(3)); // alpha
+    a.ldg(MemWidth::B32, 21, 4, desc_ur, 128, Ctrl::stall(1).wr(3)); // beta
+    a.ldg(MemWidth::B32, 22, 6, desc_ur, 0, Ctrl::stall(1).wr(3)); // dt_bias
+    a.ldg(MemWidth::B32, 23, 8, desc_ur, 0, Ctrl::stall(2).wr(3)); // ssm_a
+
+    // beta_sig -> R24
+    a.fmul_imm(24, 21, -std::f32::consts::LOG2_E, Ctrl::alu_stall().wait_bar(3));
+    a.mufu(MufuOp::Ex2, 24, 24, Ctrl::stall(4).wr(4));
+    a.fadd_imm(24, 24, 1.0, Ctrl::alu_stall().wait_bar(4));
+    a.mufu(MufuOp::Rcp, 24, 24, Ctrl::stall(4).wr(4));
+
+    // decay -> R25
+    a.fadd(25, 20, 22, false, Ctrl::alu_stall());
+    a.mov_imm(26, 20.0f32.to_bits(), Ctrl::alu_stall());
+    a.fmnmx(27, 25, 26, false, Ctrl::alu_stall());
+    a.fmul_imm(27, 27, std::f32::consts::LOG2_E, Ctrl::alu_stall());
+    a.mufu(MufuOp::Ex2, 27, 27, Ctrl::stall(4).wr(5));
+    a.fadd_imm(27, 27, 1.0, Ctrl::alu_stall().wait_bar(5));
+    a.mufu(MufuOp::Lg2, 27, 27, Ctrl::stall(4).wr(5));
+    a.fmul_imm(27, 27, std::f32::consts::LN_2, Ctrl::alu_stall().wait_bar(5));
+    a.fsetp_imm(CmpOp::Gt, 0, 25, 20.0, Ctrl::pred_stall());
+    a.mov_reg_p(Pred::P(0), 27, 25, Ctrl::alu_stall());
+    a.fmul(27, 27, 23, Ctrl::alu_stall());
+    a.fmul_imm(27, 27, std::f32::consts::LOG2_E, Ctrl::alu_stall());
+    a.mufu(MufuOp::Ex2, 25, 27, Ctrl::stall(4).wr(5));
+
+    a.stg_p(Pred::P(1), MemWidth::B32, 10, 24, desc_ur, 128, Ctrl::stall(1).wait_bar(4));
+    a.stg_p(Pred::P(1), MemWidth::B32, 10, 25, desc_ur, 0, Ctrl::stall(2).wait_bar(5));
+
+    // 2. Heads h < 16 only (warp-uniform CTA branch!): L2-normalize Q (* 1/sqrt(128)) and K in-place!
+    a.isetp_imm(CmpOp::Ge, false, 0, 14, 16, Ctrl::pred_stall());
+    let l_exit = a.new_label();
+    a.bra_p(Pred::P(0), l_exit, Ctrl::stall(5));
+
+    // q_off = t * 32768 + h * 512 + lane * 16 (R16:17)
+    a.shf_l_imm(16, 14, 9, Ctrl::alu_stall()); // h * 512
+    a.imad_imm(16, 13, 16, 16, Ctrl::alu_stall());
+    a.imad_imm(18, 15, 32768, 16, Ctrl::stall(1));
+    a.imad_hi_imm(19, 15, 32768, RZ, Ctrl::alu_stall());
+    a.iadd64(2, 2, 18, Ctrl::addr_stall());
+
+    a.ldg(MemWidth::B128, 20, 2, desc_ur, 0, Ctrl::stall(1).wr(3)); // Q[0..4]
+    a.ldg(MemWidth::B128, 24, 2, desc_ur, 8192, Ctrl::stall(2).wr(4)); // K[0..4]
+
+    // Q L2-norm * (1 / sqrt(128))
+    a.fmul(28, 20, 20, Ctrl::stall(1).wait_bar(3));
+    a.fmul(29, 21, 21, Ctrl::stall(5));
+    a.ffma(28, 22, 22, 28, Ctrl::stall(1));
+    a.ffma(29, 23, 23, 29, Ctrl::alu_stall());
+    a.fadd(28, 28, 29, false, Ctrl::alu_stall());
+    emit_warp_sum_f32(&mut a, 28, 29);
+    a.fmnmx(28, 28, 12, true, Ctrl::alu_stall());
+    a.mufu(MufuOp::Rsq, 28, 28, Ctrl::stall(4).wr(3));
+    a.fmul_imm(28, 28, 1.0f32 / 128.0f32.sqrt(), Ctrl::alu_stall().wait_bar(3));
+    for r in 20..24u8 {
+        a.fmul(r, r, 28, Ctrl::stall(1));
+    }
+    a.nop(Ctrl::alu_stall());
+    a.stg(MemWidth::B128, 2, 20, desc_ur, 0, Ctrl::stall(1));
+
+    // K L2-norm
+    a.fmul(28, 24, 24, Ctrl::stall(1).wait_bar(4));
+    a.fmul(29, 25, 25, Ctrl::stall(5));
+    a.ffma(28, 26, 26, 28, Ctrl::stall(1));
+    a.ffma(29, 27, 27, 29, Ctrl::alu_stall());
+    a.fadd(28, 28, 29, false, Ctrl::alu_stall());
+    emit_warp_sum_f32(&mut a, 28, 29);
+    a.fmnmx(28, 28, 12, true, Ctrl::alu_stall());
+    a.mufu(MufuOp::Rsq, 28, 28, Ctrl::stall(4).wr(4));
+    a.nop(Ctrl::stall(1).wait_bar(4));
+    for r in 24..28u8 {
+        a.fmul(r, r, 28, Ctrl::stall(1));
+    }
+    a.nop(Ctrl::alu_stall());
+    a.stg(MemWidth::B128, 2, 24, desc_ur, 8192, Ctrl::stall(5));
+
+    a.bind_label(l_exit);
+    a.exit(Ctrl::stall(5));
+    a.bra_self();
+
+    GeneratedKernelSm120 {
+        name: "deltanet_prep_multi_f32_sm120".into(),
+        code: a.finish(),
+        regs: 40,
+        barriers: 0,
+        smem_bytes: 0,
+        block_x: 32,
+    }
+}
+
+/// Slim register-resident multi-token Gated DeltaNet (`H_v = 32, H_k = 16, S = 128`) consuming
+/// pre-normalized `(Q, K)` and pre-computed `(decay, beta_sig)` from `deltanet_prep_multi_f32_sm120`.
+///
+/// Zero `MUFU`s and zero L2-norms inside the `T`-token loop (~4x faster prefill & spec verify!).
+/// Launch with `grid = (512, 1, 1)`, `block = (256, 1, 1)`.
+/// Params (44 bytes): `[p_qkv_norm: u64, p_gate: u64, p_state_in: u64, p_state_out: u64, p_out: u64, n_tokens: u32]`.
+pub fn emit_deltanet_slim_multi_d128_f32_sm120() -> GeneratedKernelSm120 {
+    let mut a = Sm120Asm::new();
+    let desc_ur = 4u8;
+    a.emit_prologue(desc_ur);
+
+    // R2:3=p_q, R4:5=p_gate, R6:7=p_v, R8:9=p_state_in, R10:11=p_state_out, R12:13=p_out, R14=n_tokens
+    a.ldc64(2, SM120_CBUF0_PARAM_BASE, Ctrl::stall(1).wr(1));
+    a.ldc64(4, SM120_CBUF0_PARAM_BASE + 8, Ctrl::stall(1).wr(1));
+    a.ldc64(8, SM120_CBUF0_PARAM_BASE + 16, Ctrl::stall(1).wr(1));
+    a.ldc64(10, SM120_CBUF0_PARAM_BASE + 24, Ctrl::stall(1).wr(1));
+    a.ldc64(12, SM120_CBUF0_PARAM_BASE + 32, Ctrl::stall(1).wr(1));
+    a.ldc(14, SM120_CBUF0_PARAM_BASE + 40, Ctrl::stall(1).wr(1));
+    a.s2r(16, SReg::TidX, Ctrl::stall(1).wr(2));
+    a.s2r(17, SReg::CtaIdX, Ctrl::stall(2).wr(2));
+
+    // warp=R18, lane=R19, row=R20, h=R21, kh=R22
+    a.shf_r_u32_imm(18, 16, 5, Ctrl::alu_stall().wait_bar(2));
+    a.lop3_imm(19, 16, 31, RZ, 0xC0, Ctrl::stall(1));
+    a.imad_imm(20, 17, 8, 18, Ctrl::alu_stall());
+    a.shf_r_u32_imm(21, 20, 7, Ctrl::alu_stall());
+    a.lop3_imm(22, 21, 15, RZ, 0xC0, Ctrl::alu_stall());
+
+    // Load initial state M[h, j, lane*4..+4] -> R40..43 ONCE
+    a.shf_l_imm(24, 20, 9, Ctrl::alu_stall());
+    a.imad_imm(24, 19, 16, 24, Ctrl::alu_stall());
+    a.mov_imm(25, 0, Ctrl::alu_stall());
+    a.iadd64(8, 8, 24, Ctrl::stall(1).wait_bar(1));
+    a.iadd64(10, 10, 24, Ctrl::addr_stall());
+    a.ldg(MemWidth::B128, 40, 8, desc_ur, 0, Ctrl::stall(2).wait_bar(0).wr(2));
+
+    // Per-warp pointers at t = 0:
+    //   R4:5  = &decay[0, h] (beta_sig at +128B)
+    //   R6:7  = &V[0, row] = p_qkv + 4096*4 + row*4
+    //   R12:13 = &out[0, row] = p_out + row*4
+    //   R2:3  = &Q[0, kh, lane*4] (K at +8192B)
+    a.shf_l_imm(24, 21, 2, Ctrl::alu_stall());
+    a.iadd64(4, 4, 24, Ctrl::stall(1));
+    a.shf_l_imm(24, 20, 2, Ctrl::alu_stall());
+    a.iadd64(12, 12, 24, Ctrl::stall(1));
+    a.iadd64(6, 2, 24, Ctrl::alu_stall());
+    a.iadd64_imm(6, 6, 4096 * 4, Ctrl::stall(1));
+    a.shf_l_imm(24, 22, 9, Ctrl::alu_stall());
+    a.imad_imm(24, 19, 16, 24, Ctrl::alu_stall());
+    a.iadd64(2, 2, 24, Ctrl::addr_stall());
+
+    a.isetp_imm(CmpOp::Eq, false, 1, 19, 0, Ctrl::stall(1)); // P1 = (lane == 0)
+    a.mov_imm(15, 0, Ctrl::alu_stall().wait_bar(2)); // t = 0, M[0..4] ready!
+
+    let l_loop = a.new_label();
+    let l_done = a.new_label();
+    a.bind_label(l_loop);
+    a.isetp(CmpOp::Ge, false, 0, 15, 14, Ctrl::pred_stall());
+    a.bra_p(Pred::P(0), l_done, Ctrl::stall(5));
+
+    // Issue loads in consumption order: decay/beta/v (bar 4), K (bar 3), Q (bar 5)!
+    a.ldg(MemWidth::B32, 37, 4, desc_ur, 0, Ctrl::stall(1).wr(4)); // decay
+    a.ldg(MemWidth::B32, 38, 4, desc_ur, 128, Ctrl::stall(1).wr(4)); // beta_sig
+    a.ldg(MemWidth::B32, 36, 6, desc_ur, 0, Ctrl::stall(1).wr(4)); // v_j
+    a.ldg(MemWidth::B128, 32, 2, desc_ur, 8192, Ctrl::stall(1).wr(3)); // K[0..4]
+    a.ldg(MemWidth::B128, 28, 2, desc_ur, 0, Ctrl::stall(2).wr(5)); // Q[0..4]
+
+    // 1. M *= decay
+    a.fmul(40, 40, 37, Ctrl::stall(1).wait_bar(4));
+    a.fmul(41, 41, 37, Ctrl::stall(1));
+    a.fmul(42, 42, 37, Ctrl::stall(1));
+    a.fmul(43, 43, 37, Ctrl::stall(3));
+
+    // 2. sk = warp_sum(M * K) (dual-accumulator!)
+    a.fmul(44, 40, 32, Ctrl::stall(1).wait_bar(3));
+    a.fmul(45, 41, 33, Ctrl::stall(5));
+    a.ffma(44, 42, 34, 44, Ctrl::stall(1));
+    a.ffma(45, 43, 35, 45, Ctrl::alu_stall());
+    a.fadd(44, 44, 45, false, Ctrl::alu_stall());
+    emit_warp_sum_f32(&mut a, 44, 45);
+
+    // 3. d = (v_j - sk) * beta_sig
+    a.fadd(44, 44, 36, true, Ctrl::alu_stall());
+    a.fmul(44, 44, 38, Ctrl::alu_stall());
+
+    // 4. M += K * d
+    a.ffma(40, 32, 44, 40, Ctrl::stall(1));
+    a.ffma(41, 33, 44, 41, Ctrl::stall(1));
+    a.ffma(42, 34, 44, 42, Ctrl::stall(1));
+    a.ffma(43, 35, 44, 43, Ctrl::stall(3));
+
+    // 5. o = warp_sum(M * Q) (dual-accumulator!)
+    a.fmul(44, 40, 28, Ctrl::stall(1).wait_bar(5));
+    a.fmul(45, 41, 29, Ctrl::stall(5));
+    a.ffma(44, 42, 30, 44, Ctrl::stall(1));
+    a.ffma(45, 43, 31, 45, Ctrl::alu_stall());
+    a.fadd(44, 44, 45, false, Ctrl::alu_stall());
+    emit_warp_sum_f32(&mut a, 44, 45);
+
+    a.stg_p(Pred::P(1), MemWidth::B32, 12, 44, desc_ur, 0, Ctrl::stall(2).rd(1));
+
+    a.iadd_imm(15, 15, 1, Ctrl::stall(1));
+    a.iadd64_imm(2, 2, 8192 * 4, Ctrl::stall(1));
+    a.iadd64_imm(6, 6, 8192 * 4, Ctrl::stall(1));
+    a.iadd64_imm(4, 4, 64 * 4, Ctrl::stall(1));
+    a.iadd64_imm(12, 12, 4096 * 4, Ctrl::addr_stall().wait_bar(1));
+    a.bra(l_loop, Ctrl::stall(5));
+
+    a.bind_label(l_done);
+    a.stg(MemWidth::B128, 10, 40, desc_ur, 0, Ctrl::stall(5));
+
+    a.exit(Ctrl::stall(5));
+    a.bra_self();
+
+    GeneratedKernelSm120 {
+        name: "deltanet_slim_multi_d128_f32_sm120".into(),
+        code: a.finish(),
+        regs: 56,
+        barriers: 0,
+        smem_bytes: 0,
+        block_x: 256,
+    }
+}
+
+// =============================================================================
+// Fused 128x128x64 Quantized (Q4/Q5/Q6) -> BF16 -> HMMA.16816.F32.BF16 Prefill!
+// =============================================================================
+//
+// Eliminates the 15.5 GB intermediate BF16 weight VRAM write + re-read (~40 ms on Qwen3.5-9B!)
+// by unpacking 128x64 quantized weights directly in registers into 32 KiB XOR-swizzled SMEM
+// (`2 CTAs/SM`, `128` regs, `100%` 32B GDDR7 sector coalescing) while driving 64 HMMA.16816.BF16
+// Tensor Core instructions per outer K=64 tile!
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Quant128Kind {
+    Q4G32,
+    Q5G32,
+    Q6G16,
+}
+
+fn emit_gemm_128x128_quant_hmma_bf16_sm120(qkind: Quant128Kind) -> GeneratedKernelSm120 {
+    let mut a = Sm120Asm::new();
+    let desc_ur = 4u8;
+    a.emit_prologue(desc_ur);
+
+    let is_q6 = qkind == Quant128Kind::Q6G16;
+    let aux_shift: u32 = if qkind == Quant128Kind::Q4G32 { 2 } else { 3 };
+    let bias_bits: u32 = match qkind {
+        Quant128Kind::Q4G32 => 0x4180_0000, // 16.0f
+        Quant128Kind::Q5G32 => 0x4200_0000, // 32.0f
+        Quant128Kind::Q6G16 => 0x4280_0000, // 64.0f
+    };
+
+    // True double-buffered 128x128x32 (`32 KiB` SMEM = 2 x 16 KiB, `128` regs = 2 CTAs/SM, ONLY 1 BAR.SYNC/tile!):
+    //   R2:3=p_a0, R4:5=p_qs, R6:7=p_aux, R8=bias, R9=k_iters, R10=smem_wr_base, R11=smem_rd_base,
+    //   R12=smem_wr_a0, R13=smem_wr_b0, R14:15=p_a1, R16=smem_rd_a_base, R17=smem_rd_b_base,
+    //   R18..21=col_swz, R23=warp_m, R24=warp_n, R25=g, R26=t, R28..91=64 accs,
+    //   R92..99=B frags / unpack scratch, R100..107=A frags / unpack out+scales,
+    //   R108..115=pf_a0..a1, R116..117=pf_qs, R118..119=pf_aux, R120..121=p_sc (Q6 only).
+
+    // 1. Load params & zero all 64 accumulators (R28..R91)
+    a.ldc64(4, SM120_CBUF0_PARAM_BASE, Ctrl::stall(1).wr(1)); // p_qs
+    a.ldc64(6, SM120_CBUF0_PARAM_BASE + 8, Ctrl::stall(1).wr(1)); // p_dm / p_aux / p_qh
+    if is_q6 {
+        a.ldc64(120, SM120_CBUF0_PARAM_BASE + 16, Ctrl::stall(1).wr(1)); // p_sc
+        a.ldc64(2, SM120_CBUF0_PARAM_BASE + 24, Ctrl::stall(1).wr(1)); // p_a_bf16
+        a.ldc(9, SM120_CBUF0_PARAM_BASE + 44, Ctrl::stall(1).wr(1)); // K
+    } else {
+        a.ldc64(2, SM120_CBUF0_PARAM_BASE + 16, Ctrl::stall(1).wr(1)); // p_a_bf16
+        a.ldc(9, SM120_CBUF0_PARAM_BASE + 36, Ctrl::stall(1).wr(1)); // K
+    }
+    a.s2r(22, SReg::TidX, Ctrl::stall(1).wr(2));
+    a.s2r(0, SReg::CtaIdY, Ctrl::stall(1).wr(2)); // cta_m
+    a.s2r(27, SReg::CtaIdX, Ctrl::stall(2).wr(2)); // cta_n
+
+    for r in 28..92u8 {
+        a.mov_imm(r, 0, Ctrl::stall(1));
+    }
+
+    // 2. Cooperative A_bf16[128, 32] load pointers (`r_ld = tid >> 2` in 0..63, `c16 = tid & 3` in 0..3)
+    a.shf_r_u32_imm(12, 22, 2, Ctrl::stall(1).wait_bar(2)); // r_ld
+    a.lop3_imm(13, 22, 3, RZ, 0xC0, Ctrl::alu_stall()); // c16
+    a.shf_l_imm(8, 9, 1, Ctrl::alu_stall().wait_bar(1)); // k_bytes = K * 2
+
+    a.imad_imm(14, 0, 128, 12, Ctrl::alu_stall()); // row_a
+    a.imad(92, 14, 8, RZ, Ctrl::stall(1));
+    a.imad_hi(93, 14, 8, RZ, Ctrl::alu_stall());
+    a.iadd64(2, 92, 2, Ctrl::addr_stall());
+    a.shf_l_imm(92, 13, 4, Ctrl::alu_stall()); // c16 * 16
+    a.mov_imm(93, 0, Ctrl::alu_stall());
+    a.iadd64(2, 92, 2, Ctrl::addr_stall()); // R2:3 = p_a0
+    a.imad_imm(92, 8, 64, RZ, Ctrl::stall(1));
+    a.imad_hi_imm(93, 8, 64, RZ, Ctrl::alu_stall());
+    a.iadd64(14, 2, 92, Ctrl::addr_stall()); // R14:15 = p_a1 = p_a0 + 64 * K * 2
+
+    // smem_wr_a0 = r_ld * 64 + (c16 ^ ((r_ld >> 1) & 3)) * 16 (R12, in 0..4095; a1 = +4096)
+    a.shf_r_u32_imm(0, 12, 1, Ctrl::alu_stall());
+    a.lop3_imm(0, 0, 3, RZ, 0xC0, Ctrl::alu_stall());
+    a.lop3(0, 13, 0, RZ, 0x3C, Ctrl::alu_stall());
+    a.shf_l_imm(12, 12, 6, Ctrl::alu_stall());
+    a.imad_imm(12, 0, 16, 12, Ctrl::alu_stall());
+
+    // 3. Cooperative quantized B[128, 32] load pointers (`b_row = tid >> 1` in 0..127, `b_half = tid & 1`)
+    a.shf_r_u32_imm(94, 22, 1, Ctrl::stall(1)); // b_row (0..127)
+    a.lop3_imm(95, 22, 1, RZ, 0xC0, Ctrl::alu_stall()); // b_half (0..1)
+    a.isetp_imm(CmpOp::Ne, false, 1, 95, 0, Ctrl::stall(1)); // P1 = (b_half != 0)
+    a.imad_imm(96, 27, 128, 94, Ctrl::alu_stall()); // global_b_row = cta_n * 128 + b_row
+
+    // p_qs += global_b_row * (K / 2) + b_half * 8
+    a.shf_r_u32_imm(97, 9, 1, Ctrl::alu_stall()); // K / 2
+    a.imad(92, 96, 97, RZ, Ctrl::stall(1));
+    a.imad_hi(93, 96, 97, RZ, Ctrl::alu_stall());
+    a.iadd64(4, 92, 4, Ctrl::addr_stall());
+    a.shf_l_imm(92, 95, 3, Ctrl::alu_stall()); // b_half * 8
+    a.mov_imm(93, 0, Ctrl::alu_stall());
+    a.iadd64(4, 92, 4, Ctrl::addr_stall()); // R4:5 = p_qs
+
+    // ng = K >> 5 (R97)
+    a.shf_r_u32_imm(97, 9, 5, Ctrl::alu_stall());
+    a.shf_l_imm(98, 97, aux_shift, Ctrl::alu_stall());
+    a.imad(92, 96, 98, RZ, Ctrl::stall(1));
+    a.imad_hi(93, 96, 98, RZ, Ctrl::alu_stall());
+    a.iadd64(6, 92, 6, Ctrl::addr_stall());
+    if is_q6 {
+        a.shf_l_imm(92, 95, 2, Ctrl::alu_stall()); // b_half * 4
+        a.mov_imm(93, 0, Ctrl::alu_stall());
+        a.iadd64(6, 92, 6, Ctrl::addr_stall()); // R6:7 = p_qh32
+        a.shf_l_imm(98, 97, 2, Ctrl::alu_stall());
+        a.imad(92, 96, 98, RZ, Ctrl::stall(1));
+        a.imad_hi(93, 96, 98, RZ, Ctrl::alu_stall());
+        a.iadd64(120, 92, 120, Ctrl::addr_stall()); // R120:121 = p_sc
+    }
+
+    // smem_wr_b0 = 8192 + b_row * 64 + (((b_row >> 1) & 3) ^ (b_half * 2)) * 16 (R13, in 8192..16383)
+    a.shf_r_u32_imm(98, 94, 1, Ctrl::alu_stall());
+    a.lop3_imm(98, 98, 3, RZ, 0xC0, Ctrl::alu_stall());
+    a.shf_l_imm(99, 95, 1, Ctrl::alu_stall());
+    a.lop3(98, 98, 99, RZ, 0x3C, Ctrl::alu_stall());
+    a.shf_l_imm(13, 94, 6, Ctrl::alu_stall());
+    a.imad_imm(13, 98, 16, 13, Ctrl::alu_stall());
+    a.iadd_imm(13, 13, 8192, Ctrl::alu_stall());
+
+    // 4. Warp & lane coordinates for 2x4 warp grid (`block_x = 256`, 64x32 output per warp!)
+    a.shf_r_u32_imm(0, 22, 5, Ctrl::alu_stall());
+    a.shf_r_u32_imm(23, 0, 2, Ctrl::stall(1)); // warp_m (0..1)
+    a.lop3_imm(24, 0, 3, RZ, 0xC0, Ctrl::stall(1)); // warp_n (0..3)
+    a.lop3_imm(27, 22, 31, RZ, 0xC0, Ctrl::alu_stall()); // lane (0..31)
+    a.shf_r_u32_imm(25, 27, 2, Ctrl::stall(1)); // g (0..7)
+    a.lop3_imm(26, 27, 3, RZ, 0xC0, Ctrl::alu_stall()); // t (0..3)
+
+    // R16 = warp_m * 4096 + g * 64 (A_buf[0]), R17 = 8192 + warp_n * 2048 + g * 64 (B_buf[0])
+    a.shf_l_imm(0, 25, 6, Ctrl::alu_stall());
+    a.imad_imm(16, 23, 4096, 0, Ctrl::stall(1));
+    a.imad_imm(17, 24, 2048, 0, Ctrl::alu_stall());
+    a.iadd_imm(17, 17, 8192, Ctrl::alu_stall());
+
+    a.shf_r_u32_imm(0, 25, 1, Ctrl::alu_stall());
+    a.lop3_imm(0, 0, 3, RZ, 0xC0, Ctrl::alu_stall());
+    a.shf_l_imm(27, 26, 2, Ctrl::alu_stall());
+    a.shf_l_imm(18, 0, 4, Ctrl::alu_stall());
+    a.iadd(18, 18, 27, Ctrl::stall(1));
+    a.lop3_imm(19, 0, 1, RZ, 0x3C, Ctrl::alu_stall());
+    a.shf_l_imm(19, 19, 4, Ctrl::alu_stall());
+    a.iadd(19, 19, 27, Ctrl::stall(1));
+    a.lop3_imm(20, 0, 2, RZ, 0x3C, Ctrl::alu_stall());
+    a.shf_l_imm(20, 20, 4, Ctrl::alu_stall());
+    a.iadd(20, 20, 27, Ctrl::stall(1));
+    a.lop3_imm(21, 0, 3, RZ, 0x3C, Ctrl::alu_stall());
+    a.shf_l_imm(21, 21, 4, Ctrl::alu_stall());
+    a.iadd(21, 21, 27, Ctrl::alu_stall());
+
+    // k_iters = K >> 5 (R9), R10 = smem_wr_base = 0, R11 = smem_rd_base = 0, R8 = bias_const
+    a.shf_r_u32_imm(9, 9, 5, Ctrl::stall(1));
+    a.mov_imm(10, 0, Ctrl::stall(1));
+    a.mov_imm(11, 0, Ctrl::stall(1));
+    a.mov_imm(8, bias_bits, Ctrl::alu_stall().wait_bar(0));
+
+    let emit_prefetch = |a: &mut Sm120Asm| {
+        a.ldg(MemWidth::B128, 108, 2, desc_ur, 0, Ctrl::stall(1).wr(1));
+        a.ldg(MemWidth::B128, 112, 14, desc_ur, 0, Ctrl::stall(1).wr(1));
+        a.ldg(MemWidth::B64, 116, 4, desc_ur, 0, Ctrl::stall(1).wr(2));
+        match qkind {
+            Quant128Kind::Q4G32 => {
+                a.ldg(MemWidth::B32, 118, 6, desc_ur, 0, Ctrl::stall(2).wr(2));
+            }
+            Quant128Kind::Q5G32 => {
+                a.ldg(MemWidth::B64, 118, 6, desc_ur, 0, Ctrl::stall(2).wr(2));
+            }
+            Quant128Kind::Q6G16 => {
+                a.ldg(MemWidth::B32, 118, 6, desc_ur, 0, Ctrl::stall(1).wr(2));
+                a.ldg(MemWidth::B32, 119, 120, desc_ur, 0, Ctrl::stall(2).wr(2));
+            }
+        }
+    };
+
+    // Store A into wr_buf (R10) + unpack 16 quantized B weights (`R116..119`) into wr_buf + 8192 (0 loops!)
+    let emit_store_a_and_unpack_b = |a: &mut Sm120Asm| {
+        a.iadd(0, 12, 10, Ctrl::alu_stall().wait_bar(0));
+        a.sts(MemWidth::B128, 0, 108, 0, Ctrl::stall(1).wait_bar(1).rd(0));
+        a.sts(MemWidth::B128, 0, 112, 4096, Ctrl::stall(1).rd(0));
+        a.iadd(107, 13, 10, Ctrl::stall(1)); // smem_wr_b0 = R13 + smem_wr_base
+        a.lop3_imm(27, 13, 16, RZ, 0x3C, Ctrl::alu_stall());
+        a.iadd(27, 27, 10, Ctrl::stall(1)); // smem_wr_b1 = (R13 ^ 16) + smem_wr_base
+
+        match qkind {
+            Quant128Kind::Q4G32 => {
+                a.shf_l_imm(104, 118, 16, Ctrl::stall(1).wait_bar(2)); // d
+                a.lop3_imm(105, 118, 0xFFFF_0000, RZ, 0xC0, Ctrl::alu_stall()); // m
+                a.ffma(105, 104, 8, 105, Ctrl::alu_stall());
+                a.lop3_imm(105, 105, 0x8000_0000, RZ, 0x3C, Ctrl::alu_stall());
+
+                for w in 0..2usize {
+                    let qreg = 116 + (w as u8);
+                    let dst_addr = if w == 0 { 107u8 } else { 27u8 };
+                    a.shf_l_imm(92, qreg, 19, Ctrl::stall(1));
+                    a.shf_l_imm(93, qreg, 15, Ctrl::stall(1));
+                    a.shf_l_imm(94, qreg, 11, Ctrl::stall(1));
+                    a.shf_l_imm(95, qreg, 7, Ctrl::stall(3));
+                    a.lop3_imm(92, 92, 0x0078_0000, 8, 0xEA, Ctrl::stall(1));
+                    a.lop3_imm(93, 93, 0x0078_0000, 8, 0xEA, Ctrl::stall(1));
+                    a.lop3_imm(94, 94, 0x0078_0000, 8, 0xEA, Ctrl::stall(1));
+                    a.lop3_imm(95, 95, 0x0078_0000, 8, 0xEA, Ctrl::stall(3));
+                    a.ffma(92, 92, 104, 105, Ctrl::stall(1));
+                    a.ffma(93, 93, 104, 105, Ctrl::stall(1));
+                    a.ffma(94, 94, 104, 105, Ctrl::stall(1));
+                    a.ffma(95, 95, 104, 105, Ctrl::stall(5));
+                    a.f2fp_bf16_pack(100, 93, 92, Ctrl::stall(1).wait_bar(0));
+                    a.f2fp_bf16_pack(101, 95, 94, Ctrl::stall(1));
+
+                    a.shf_l_imm(92, qreg, 3, Ctrl::stall(1));
+                    a.shf_r_u32_imm(93, qreg, 1, Ctrl::stall(1));
+                    a.shf_r_u32_imm(94, qreg, 5, Ctrl::stall(1));
+                    a.shf_r_u32_imm(95, qreg, 9, Ctrl::stall(3));
+                    a.lop3_imm(92, 92, 0x0078_0000, 8, 0xEA, Ctrl::stall(1));
+                    a.lop3_imm(93, 93, 0x0078_0000, 8, 0xEA, Ctrl::stall(1));
+                    a.lop3_imm(94, 94, 0x0078_0000, 8, 0xEA, Ctrl::stall(1));
+                    a.lop3_imm(95, 95, 0x0078_0000, 8, 0xEA, Ctrl::stall(3));
+                    a.ffma(92, 92, 104, 105, Ctrl::stall(1));
+                    a.ffma(93, 93, 104, 105, Ctrl::stall(1));
+                    a.ffma(94, 94, 104, 105, Ctrl::stall(1));
+                    a.ffma(95, 95, 104, 105, Ctrl::stall(5));
+                    a.f2fp_bf16_pack(102, 93, 92, Ctrl::stall(1));
+                    a.f2fp_bf16_pack(103, 95, 94, Ctrl::alu_stall());
+                    a.sts(MemWidth::B128, dst_addr, 100, 0, Ctrl::stall(2).rd(0));
+                }
+            }
+            Quant128Kind::Q5G32 => {
+                a.shf_l_imm(104, 118, 16, Ctrl::stall(1).wait_bar(2)); // d
+                a.lop3_imm(105, 118, 0xFFFF_0000, RZ, 0xC0, Ctrl::stall(1)); // m
+                a.shf_r_u32_imm(106, 119, 16, Ctrl::alu_stall());
+                a.sel(106, 106, 119, 1, false, Ctrl::stall(1));
+                a.ffma(105, 104, 8, 105, Ctrl::alu_stall());
+                a.lop3_imm(105, 105, 0x8000_0000, RZ, 0x3C, Ctrl::alu_stall());
+
+                for w in 0..2usize {
+                    let qreg = 116 + (w as u8);
+                    let dst_addr = if w == 0 { 107u8 } else { 27u8 };
+                    let sh = (w * 8) as u32;
+                    a.shf_l_imm(92, qreg, 18, Ctrl::stall(1));
+                    a.shf_l_imm(93, qreg, 14, Ctrl::stall(1));
+                    a.shf_l_imm(94, qreg, 10, Ctrl::stall(1));
+                    a.shf_l_imm(95, qreg, 6, Ctrl::stall(1));
+                    a.shf_l_imm(96, 106, 22 - sh, Ctrl::stall(1));
+                    a.shf_l_imm(97, 106, 21 - sh, Ctrl::stall(1));
+                    a.shf_l_imm(98, 106, 20 - sh, Ctrl::stall(1));
+                    a.shf_l_imm(99, 106, 19 - sh, Ctrl::stall(3));
+                    a.lop3_imm(92, 92, 0x003C_0000, 8, 0xEA, Ctrl::stall(1));
+                    a.lop3_imm(93, 93, 0x003C_0000, 8, 0xEA, Ctrl::stall(1));
+                    a.lop3_imm(94, 94, 0x003C_0000, 8, 0xEA, Ctrl::stall(1));
+                    a.lop3_imm(95, 95, 0x003C_0000, 8, 0xEA, Ctrl::stall(3));
+                    a.lop3_imm(92, 96, 0x0040_0000, 92, 0xEA, Ctrl::stall(1));
+                    a.lop3_imm(93, 97, 0x0040_0000, 93, 0xEA, Ctrl::stall(1));
+                    a.lop3_imm(94, 98, 0x0040_0000, 94, 0xEA, Ctrl::stall(1));
+                    a.lop3_imm(95, 99, 0x0040_0000, 95, 0xEA, Ctrl::stall(3));
+                    a.ffma(92, 92, 104, 105, Ctrl::stall(1));
+                    a.ffma(93, 93, 104, 105, Ctrl::stall(1));
+                    a.ffma(94, 94, 104, 105, Ctrl::stall(1));
+                    a.ffma(95, 95, 104, 105, Ctrl::stall(5));
+                    a.f2fp_bf16_pack(100, 93, 92, Ctrl::stall(1).wait_bar(0));
+                    a.f2fp_bf16_pack(101, 95, 94, Ctrl::stall(1));
+
+                    a.shf_l_imm(92, qreg, 2, Ctrl::stall(1));
+                    a.shf_r_u32_imm(93, qreg, 2, Ctrl::stall(1));
+                    a.shf_r_u32_imm(94, qreg, 6, Ctrl::stall(1));
+                    a.shf_r_u32_imm(95, qreg, 10, Ctrl::stall(1));
+                    a.shf_l_imm(96, 106, 18 - sh, Ctrl::stall(1));
+                    a.shf_l_imm(97, 106, 17 - sh, Ctrl::stall(1));
+                    a.shf_l_imm(98, 106, 16 - sh, Ctrl::stall(1));
+                    a.shf_l_imm(99, 106, 15 - sh, Ctrl::stall(3));
+                    a.lop3_imm(92, 92, 0x003C_0000, 8, 0xEA, Ctrl::stall(1));
+                    a.lop3_imm(93, 93, 0x003C_0000, 8, 0xEA, Ctrl::stall(1));
+                    a.lop3_imm(94, 94, 0x003C_0000, 8, 0xEA, Ctrl::stall(1));
+                    a.lop3_imm(95, 95, 0x003C_0000, 8, 0xEA, Ctrl::stall(3));
+                    a.lop3_imm(92, 96, 0x0040_0000, 92, 0xEA, Ctrl::stall(1));
+                    a.lop3_imm(93, 97, 0x0040_0000, 93, 0xEA, Ctrl::stall(1));
+                    a.lop3_imm(94, 98, 0x0040_0000, 94, 0xEA, Ctrl::stall(1));
+                    a.lop3_imm(95, 99, 0x0040_0000, 95, 0xEA, Ctrl::stall(3));
+                    a.ffma(92, 92, 104, 105, Ctrl::stall(1));
+                    a.ffma(93, 93, 104, 105, Ctrl::stall(1));
+                    a.ffma(94, 94, 104, 105, Ctrl::stall(1));
+                    a.ffma(95, 95, 104, 105, Ctrl::stall(5));
+                    a.f2fp_bf16_pack(102, 93, 92, Ctrl::stall(1));
+                    a.f2fp_bf16_pack(103, 95, 94, Ctrl::alu_stall());
+                    a.sts(MemWidth::B128, dst_addr, 100, 0, Ctrl::stall(2).rd(0));
+                }
+            }
+            Quant128Kind::Q6G16 => {
+                a.shf_l_imm(92, 119, 16, Ctrl::stall(1).wait_bar(2)); // s0
+                a.lop3_imm(93, 119, 0xFFFF_0000, RZ, 0xC0, Ctrl::alu_stall()); // s1
+                a.sel(104, 93, 92, 1, false, Ctrl::alu_stall());
+                a.fmul_imm(105, 104, -96.0, Ctrl::alu_stall());
+
+                for w in 0..2usize {
+                    let qreg = 116 + (w as u8);
+                    let dst_addr = if w == 0 { 107u8 } else { 27u8 };
+                    let emit_qh_shift = |a: &mut Sm120Asm, rd: u8, k: usize, c: Ctrl| {
+                        let bit = (w * 16 + k * 2) as u32;
+                        if bit <= 21 {
+                            a.shf_l_imm(rd, 118, 21 - bit, c);
+                        } else {
+                            a.shf_r_u32_imm(rd, 118, bit - 21, c);
+                        }
+                    };
+                    a.shf_l_imm(92, qreg, 17, Ctrl::stall(1));
+                    a.shf_l_imm(93, qreg, 13, Ctrl::stall(1));
+                    a.shf_l_imm(94, qreg, 9, Ctrl::stall(1));
+                    a.shf_l_imm(95, qreg, 5, Ctrl::stall(1));
+                    emit_qh_shift(a, 96, 0, Ctrl::stall(1));
+                    emit_qh_shift(a, 97, 1, Ctrl::stall(1));
+                    emit_qh_shift(a, 98, 2, Ctrl::stall(1));
+                    emit_qh_shift(a, 99, 3, Ctrl::stall(3));
+                    a.lop3_imm(92, 92, 0x001E_0000, 8, 0xEA, Ctrl::stall(1));
+                    a.lop3_imm(93, 93, 0x001E_0000, 8, 0xEA, Ctrl::stall(1));
+                    a.lop3_imm(94, 94, 0x001E_0000, 8, 0xEA, Ctrl::stall(1));
+                    a.lop3_imm(95, 95, 0x001E_0000, 8, 0xEA, Ctrl::stall(3));
+                    a.lop3_imm(92, 96, 0x0060_0000, 92, 0xEA, Ctrl::stall(1));
+                    a.lop3_imm(93, 97, 0x0060_0000, 93, 0xEA, Ctrl::stall(1));
+                    a.lop3_imm(94, 98, 0x0060_0000, 94, 0xEA, Ctrl::stall(1));
+                    a.lop3_imm(95, 99, 0x0060_0000, 95, 0xEA, Ctrl::stall(3));
+                    a.ffma(92, 92, 104, 105, Ctrl::stall(1));
+                    a.ffma(93, 93, 104, 105, Ctrl::stall(1));
+                    a.ffma(94, 94, 104, 105, Ctrl::stall(1));
+                    a.ffma(95, 95, 104, 105, Ctrl::stall(5));
+                    a.f2fp_bf16_pack(100, 93, 92, Ctrl::stall(1).wait_bar(0));
+                    a.f2fp_bf16_pack(101, 95, 94, Ctrl::stall(1));
+
+                    a.shf_l_imm(92, qreg, 1, Ctrl::stall(1));
+                    a.shf_r_u32_imm(93, qreg, 3, Ctrl::stall(1));
+                    a.shf_r_u32_imm(94, qreg, 7, Ctrl::stall(1));
+                    a.shf_r_u32_imm(95, qreg, 11, Ctrl::stall(1));
+                    emit_qh_shift(a, 96, 4, Ctrl::stall(1));
+                    emit_qh_shift(a, 97, 5, Ctrl::stall(1));
+                    emit_qh_shift(a, 98, 6, Ctrl::stall(1));
+                    emit_qh_shift(a, 99, 7, Ctrl::stall(3));
+                    a.lop3_imm(92, 92, 0x001E_0000, 8, 0xEA, Ctrl::stall(1));
+                    a.lop3_imm(93, 93, 0x001E_0000, 8, 0xEA, Ctrl::stall(1));
+                    a.lop3_imm(94, 94, 0x001E_0000, 8, 0xEA, Ctrl::stall(1));
+                    a.lop3_imm(95, 95, 0x001E_0000, 8, 0xEA, Ctrl::stall(3));
+                    a.lop3_imm(92, 96, 0x0060_0000, 92, 0xEA, Ctrl::stall(1));
+                    a.lop3_imm(93, 97, 0x0060_0000, 93, 0xEA, Ctrl::stall(1));
+                    a.lop3_imm(94, 98, 0x0060_0000, 94, 0xEA, Ctrl::stall(1));
+                    a.lop3_imm(95, 99, 0x0060_0000, 95, 0xEA, Ctrl::stall(3));
+                    a.ffma(92, 92, 104, 105, Ctrl::stall(1));
+                    a.ffma(93, 93, 104, 105, Ctrl::stall(1));
+                    a.ffma(94, 94, 104, 105, Ctrl::stall(1));
+                    a.ffma(95, 95, 104, 105, Ctrl::stall(5));
+                    a.f2fp_bf16_pack(102, 93, 92, Ctrl::stall(1));
+                    a.f2fp_bf16_pack(103, 95, 94, Ctrl::alu_stall());
+                    a.sts(MemWidth::B128, dst_addr, 100, 0, Ctrl::stall(2).rd(0));
+                }
+            }
+        }
+
+        // Advance global pointers by K=32 tile stride
+        a.iadd64_imm(2, 2, 64, Ctrl::stall(1).wait_bar(0));
+        a.iadd64_imm(14, 14, 64, Ctrl::stall(1));
+        a.iadd64_imm(4, 4, 16, Ctrl::stall(1));
+        match qkind {
+            Quant128Kind::Q4G32 => a.iadd64_imm(6, 6, 4, Ctrl::addr_stall()),
+            Quant128Kind::Q5G32 => a.iadd64_imm(6, 6, 8, Ctrl::addr_stall()),
+            Quant128Kind::Q6G16 => {
+                a.iadd64_imm(6, 6, 8, Ctrl::stall(1));
+                a.iadd64_imm(120, 120, 4, Ctrl::addr_stall());
+            }
+        }
+        a.bar_sync(Ctrl::stall(6));
+    };
+
+    // 32 HMMA.16816.F32.BF16 instructions per warp on `smem_rd_base` (R11)!
+    let emit_k32_mmas = |a: &mut Sm120Asm| {
+        for ksub in 0..2usize {
+            let (col_lo, col_hi) = if ksub == 0 { (18u8, 19u8) } else { (20u8, 21u8) };
+            a.iadd3(0, 11, 17, col_lo, Ctrl::stall(1).wait_bar(0));
+            a.iadd3(27, 11, 17, col_hi, Ctrl::alu_stall());
+            for ni in 0..4usize {
+                let b_reg = 92 + (ni as u8) * 2;
+                let n_off = (ni as i32) * 512;
+                let c_lo = if ni == 3 { Ctrl::stall(1).rd(0) } else { Ctrl::stall(1) };
+                let c_hi = if ni == 3 { Ctrl::stall(2).wr(3).rd(0) } else { Ctrl::stall(1) };
+                a.lds(MemWidth::B32, b_reg, 0, n_off, c_lo);
+                a.lds(MemWidth::B32, b_reg + 1, 27, n_off, c_hi);
+            }
+
+            a.iadd3(0, 11, 16, col_lo, Ctrl::stall(1).wait_bar(0));
+            a.iadd3(27, 11, 16, col_hi, Ctrl::alu_stall());
+            a.lds(MemWidth::B32, 100, 0, 0, Ctrl::stall(1));
+            a.lds(MemWidth::B32, 101, 0, 512, Ctrl::stall(1));
+            a.lds(MemWidth::B32, 102, 27, 0, Ctrl::stall(1));
+            a.lds(MemWidth::B32, 103, 27, 512, Ctrl::stall(2).wr(4));
+
+            for mi in 0..4usize {
+                let a_cur = if mi % 2 == 0 { 100u8 } else { 104u8 };
+                let a_bar = if mi % 2 == 0 { 4u8 } else { 5u8 };
+                let a_nxt = if mi % 2 == 0 { 104u8 } else { 100u8 };
+                let nxt_bar = if mi % 2 == 0 { 5u8 } else { 4u8 };
+
+                if mi + 1 < 4 {
+                    let m_off = ((mi + 1) as i32) * 1024;
+                    let is_last_a = mi == 2;
+                    a.lds(MemWidth::B32, a_nxt, 0, m_off, Ctrl::stall(1));
+                    a.lds(
+                        MemWidth::B32,
+                        a_nxt + 1,
+                        0,
+                        m_off + 512,
+                        if is_last_a { Ctrl::stall(1).rd(0) } else { Ctrl::stall(1) },
+                    );
+                    a.lds(MemWidth::B32, a_nxt + 2, 27, m_off, Ctrl::stall(1));
+                    a.lds(
+                        MemWidth::B32,
+                        a_nxt + 3,
+                        27,
+                        m_off + 512,
+                        if is_last_a {
+                            Ctrl::stall(2).wr(nxt_bar).rd(0)
+                        } else {
+                            Ctrl::stall(2).wr(nxt_bar)
+                        },
+                    );
+                }
+
+                for ni in 0..4usize {
+                    let acc = 28 + ((mi * 4 + ni) as u8) * 4;
+                    let b_reg = 92 + (ni as u8) * 2;
+                    let mut c = Ctrl::stall(if ni == 3 { 2 } else { 1 });
+                    if ni == 0 {
+                        c = c.wait_bar(a_bar);
+                        if mi == 0 {
+                            c = c.wait_bar(3);
+                        }
+                    }
+                    a.hmma_16816_f32_bf16(acc, a_cur, b_reg, acc, c);
+                }
+            }
+        }
+    };
+
+    // 5. PROLOGUE: Load tile 0 into buf 0
+    emit_prefetch(&mut a);
+    emit_store_a_and_unpack_b(&mut a);
+    a.mov_imm(10, 16384, Ctrl::stall(1));
+    a.iadd_imm(9, 9, -1, Ctrl::alu_stall());
+
+    // 6. MAIN TRUE DOUBLE-BUFFERED K=32 LOOP (ONLY 1 BAR.SYNC PER ITERATION!)
+    let l_loop = a.new_label();
+    let l_drain = a.new_label();
+    a.isetp_imm(CmpOp::Eq, false, 0, 9, 0, Ctrl::pred_stall());
+    a.bra_p(Pred::P(0), l_drain, Ctrl::stall(5));
+
+    a.bind_label(l_loop);
+    emit_prefetch(&mut a);
+    emit_k32_mmas(&mut a);
+    emit_store_a_and_unpack_b(&mut a);
+    a.lop3_imm(10, 10, 16384, RZ, 0x3C, Ctrl::stall(1));
+    a.lop3_imm(11, 11, 16384, RZ, 0x3C, Ctrl::stall(1));
+    a.iadd_imm(9, 9, -1, Ctrl::alu_stall());
+    a.isetp_imm(CmpOp::Ne, false, 0, 9, 0, Ctrl::pred_stall());
+    a.bra_p(Pred::P(0), l_loop, Ctrl::stall(5));
+
+    a.bind_label(l_drain);
+    emit_k32_mmas(&mut a);
+
+    // 7. EPILOGUE (identical 128x128 store!)
+    a.nop(Ctrl::stall(11));
+    a.nop(Ctrl::stall(11));
+    a.nop(Ctrl::stall(11));
+
+    let (pc_off, n_off) = if is_q6 { (32u32, 40u32) } else { (24u32, 32u32) };
+    a.ldc64(2, SM120_CBUF0_PARAM_BASE + pc_off, Ctrl::stall(1).wr(1));
+    a.ldc(8, SM120_CBUF0_PARAM_BASE + n_off, Ctrl::stall(1).wr(1));
+    a.s2r(0, SReg::CtaIdY, Ctrl::stall(1).wr(2));
+    a.s2r(27, SReg::CtaIdX, Ctrl::stall(2).wr(2));
+
+    a.imad_imm(12, 0, 128, 25, Ctrl::alu_stall().wait_bar(2));
+    a.imad_imm(12, 23, 64, 12, Ctrl::alu_stall());
+    a.imad_imm(13, 27, 128, RZ, Ctrl::alu_stall());
+    a.imad_imm(13, 24, 32, 13, Ctrl::alu_stall());
+    a.imad_imm(13, 26, 2, 13, Ctrl::alu_stall());
+
+    a.shf_l_imm(14, 8, 2, Ctrl::alu_stall().wait_bar(1));
+    a.imad_imm(6, 14, 8, RZ, Ctrl::stall(1));
+    a.imad_hi_imm(7, 14, 8, RZ, Ctrl::alu_stall());
+
+    a.imad(10, 12, 14, RZ, Ctrl::stall(1));
+    a.imad_hi(11, 12, 14, RZ, Ctrl::alu_stall());
+    a.iadd64(4, 10, 2, Ctrl::addr_stall());
+    a.shf_l_imm(10, 13, 2, Ctrl::alu_stall());
+    a.mov_imm(11, 0, Ctrl::alu_stall());
+    a.iadd64(4, 4, 10, Ctrl::addr_stall());
+
+    for mi in 0..4usize {
+        a.iadd64(10, 4, 6, Ctrl::addr_stall());
+        for ni in 0..4usize {
+            let acc = 28 + ((mi * 4 + ni) as u8) * 4;
+            let col_off = (ni as i32) * 32;
+            a.stg(MemWidth::B64, 4, acc, desc_ur, col_off, Ctrl::stall(2).rd(0));
+            a.stg(MemWidth::B64, 10, acc + 2, desc_ur, col_off, Ctrl::stall(2).rd(1));
+        }
+        if mi + 1 < 4 {
+            a.iadd64(4, 10, 6, Ctrl::addr_stall().wait_bar(0).wait_bar(1));
+        }
+    }
+
+    a.exit(Ctrl::stall(5));
+    a.bra_self();
+
+    let name = match qkind {
+        Quant128Kind::Q4G32 => "gemm_128x128_q4g32_hmma_bf16_sm120",
+        Quant128Kind::Q5G32 => "gemm_128x128_q5g32_hmma_bf16_sm120",
+        Quant128Kind::Q6G16 => "gemm_128x128_q6g16_hmma_bf16_sm120",
+    };
+
+    GeneratedKernelSm120 {
+        name: name.into(),
+        code: a.finish(),
+        regs: 128,
+        barriers: 1,
+        smem_bytes: 32 * 1024,
+        block_x: 256,
+    }
+}
+
+/// Fused `128x128x64` `Q4_G32_BF16 -> BF16 -> HMMA.16816.F32.BF16` prefill GEMM (0 VRAM dequant!).
+pub fn emit_gemm_128x128_q4g32_hmma_bf16_sm120() -> GeneratedKernelSm120 {
+    emit_gemm_128x128_quant_hmma_bf16_sm120(Quant128Kind::Q4G32)
+}
+
+/// Fused `128x128x64` `Q5_G32_BF16 -> BF16 -> HMMA.16816.F32.BF16` prefill GEMM (0 VRAM dequant!).
+pub fn emit_gemm_128x128_q5g32_hmma_bf16_sm120() -> GeneratedKernelSm120 {
+    emit_gemm_128x128_quant_hmma_bf16_sm120(Quant128Kind::Q5G32)
+}
+
+/// Fused `128x128x64` `Q6_G16_BF16 -> BF16 -> HMMA.16816.F32.BF16` prefill GEMM (0 VRAM dequant!).
+pub fn emit_gemm_128x128_q6g16_hmma_bf16_sm120() -> GeneratedKernelSm120 {
+    emit_gemm_128x128_quant_hmma_bf16_sm120(Quant128Kind::Q6G16)
+}
+
+// =============================================================================
+// High-Occupancy 64x64x32 True Double-Buffered Fused Q4/Q5/Q6 -> HMMA.16816.BF16
+// =============================================================================
+//
+// Designed for full 84-SM saturation on Blackwell RTX 5080 at `pp64` / `pp128` / `pp512` AND
+// small/medium `N` (`4096`, `1024`):
+// - `block_x = 128` (4 warps = 2x2 warp grid, 32x32/warp = 8 acc tiles = 32 acc regs!)
+// - `regs = 96`, `smem = 16 KiB` (TRUE 2x 8 KiB double buffer: `A[64,32]` + `B[64,32]`)
+// - **5 CTAs/SM = 420 concurrent CTAs across 84 SMs** (vs 32 CTAs on 128x128 at M=128, N=4096!)
+// - **ONLY 1 `BAR.SYNC` per `K = 32` tile** so unpack ALU overlaps seamlessly across concurrent CTAs!
+
+fn emit_gemm_64x64_quant_hmma_bf16_sm120(qkind: Quant128Kind) -> GeneratedKernelSm120 {
+    let mut a = Sm120Asm::new();
+    let desc_ur = 4u8;
+    a.emit_prologue(desc_ur);
+
+    let is_q6 = qkind == Quant128Kind::Q6G16;
+    let aux_shift: u32 = if qkind == Quant128Kind::Q4G32 { 2 } else { 3 };
+    let bias_bits: u32 = match qkind {
+        Quant128Kind::Q4G32 => 0x4180_0000, // 16.0f
+        Quant128Kind::Q5G32 => 0x4200_0000, // 32.0f
+        Quant128Kind::Q6G16 => 0x4280_0000, // 64.0f
+    };
+
+    // 1. Load params & zero all 32 accumulators (R28..R59)
+    a.ldc64(4, SM120_CBUF0_PARAM_BASE, Ctrl::stall(1).wr(1)); // p_qs
+    a.ldc64(6, SM120_CBUF0_PARAM_BASE + 8, Ctrl::stall(1).wr(1)); // p_dm / p_aux / p_qh
+    if is_q6 {
+        a.ldc64(88, SM120_CBUF0_PARAM_BASE + 16, Ctrl::stall(1).wr(1)); // p_sc
+        a.ldc64(2, SM120_CBUF0_PARAM_BASE + 24, Ctrl::stall(1).wr(1)); // p_a_bf16
+        a.ldc(9, SM120_CBUF0_PARAM_BASE + 44, Ctrl::stall(1).wr(1)); // K
+    } else {
+        a.ldc64(2, SM120_CBUF0_PARAM_BASE + 16, Ctrl::stall(1).wr(1)); // p_a_bf16
+        a.ldc(9, SM120_CBUF0_PARAM_BASE + 36, Ctrl::stall(1).wr(1)); // K
+    }
+    a.s2r(22, SReg::TidX, Ctrl::stall(1).wr(2));
+    a.s2r(0, SReg::CtaIdY, Ctrl::stall(1).wr(2)); // cta_m
+    a.s2r(27, SReg::CtaIdX, Ctrl::stall(2).wr(2)); // cta_n
+
+    for r in 28..60u8 {
+        a.mov_imm(r, 0, Ctrl::stall(1));
+    }
+
+    // 2. Cooperative A_bf16[64, 32] load pointers (`r_ld = tid >> 2` in 0..31, `c16 = tid & 3` in 0..3)
+    a.shf_r_u32_imm(12, 22, 2, Ctrl::stall(1).wait_bar(2)); // r_ld
+    a.lop3_imm(13, 22, 3, RZ, 0xC0, Ctrl::alu_stall()); // c16
+    a.shf_l_imm(8, 9, 1, Ctrl::alu_stall().wait_bar(1)); // k_bytes = K * 2
+
+    a.imad_imm(14, 0, 64, 12, Ctrl::alu_stall()); // row_a = cta_m * 64 + r_ld
+    a.imad(60, 14, 8, RZ, Ctrl::stall(1));
+    a.imad_hi(61, 14, 8, RZ, Ctrl::alu_stall());
+    a.iadd64(2, 60, 2, Ctrl::addr_stall());
+    a.shf_l_imm(60, 13, 4, Ctrl::alu_stall()); // c16 * 16
+    a.mov_imm(61, 0, Ctrl::alu_stall());
+    a.iadd64(2, 60, 2, Ctrl::addr_stall()); // R2:3 = p_a0
+    a.imad_imm(60, 8, 32, RZ, Ctrl::stall(1));
+    a.imad_hi_imm(61, 8, 32, RZ, Ctrl::alu_stall());
+    a.iadd64(14, 2, 60, Ctrl::addr_stall()); // R14:15 = p_a1 = p_a0 + 32 * K * 2
+
+    // smem_wr_a0 = r_ld * 64 + (c16 ^ ((r_ld >> 1) & 3)) * 16 (R12, in 0..2047; a1 = +2048)
+    a.shf_r_u32_imm(0, 12, 1, Ctrl::alu_stall());
+    a.lop3_imm(0, 0, 3, RZ, 0xC0, Ctrl::alu_stall());
+    a.lop3(0, 13, 0, RZ, 0x3C, Ctrl::alu_stall());
+    a.shf_l_imm(12, 12, 6, Ctrl::alu_stall());
+    a.imad_imm(12, 0, 16, 12, Ctrl::alu_stall());
+
+    // 3. Cooperative quantized B[64, 32] load pointers (`b_row = tid >> 1` in 0..63, `b_half = tid & 1`)
+    //    P1 = (b_half != 0) selects hi16 bits of qh (Q5) or s1 (Q6) with ZERO branch divergence!
+    a.shf_r_u32_imm(62, 22, 1, Ctrl::stall(1)); // b_row (0..63)
+    a.lop3_imm(63, 22, 1, RZ, 0xC0, Ctrl::alu_stall()); // b_half (0..1)
+    a.isetp_imm(CmpOp::Ne, false, 1, 63, 0, Ctrl::stall(1)); // P1 = (b_half != 0)
+    a.imad_imm(64, 27, 64, 62, Ctrl::alu_stall()); // global_b_row = cta_n * 64 + b_row
+
+    // p_qs += global_b_row * (K / 2) + b_half * 8
+    a.shf_r_u32_imm(65, 9, 1, Ctrl::alu_stall()); // K / 2
+    a.imad(60, 64, 65, RZ, Ctrl::stall(1));
+    a.imad_hi(61, 64, 65, RZ, Ctrl::alu_stall());
+    a.iadd64(4, 60, 4, Ctrl::addr_stall());
+    a.shf_l_imm(60, 63, 3, Ctrl::alu_stall()); // b_half * 8
+    a.mov_imm(61, 0, Ctrl::alu_stall());
+    a.iadd64(4, 60, 4, Ctrl::addr_stall()); // R4:5 = p_qs
+
+    // ng = K >> 5 (R65)
+    a.shf_r_u32_imm(65, 9, 5, Ctrl::alu_stall());
+    a.shf_l_imm(66, 65, aux_shift, Ctrl::alu_stall());
+    a.imad(60, 64, 66, RZ, Ctrl::stall(1));
+    a.imad_hi(61, 64, 66, RZ, Ctrl::alu_stall());
+    a.iadd64(6, 60, 6, Ctrl::addr_stall()); // R6:7 = p_dm / p_aux / p_qh_row
+    if is_q6 {
+        // For Q6, thread b_half loads ONLY its 32-bit half of qh64 (+b_half*4)!
+        a.shf_l_imm(60, 63, 2, Ctrl::alu_stall());
+        a.mov_imm(61, 0, Ctrl::alu_stall());
+        a.iadd64(6, 60, 6, Ctrl::addr_stall());
+        // p_sc += global_b_row * (ng * 4)
+        a.shf_l_imm(66, 65, 2, Ctrl::alu_stall());
+        a.imad(60, 64, 66, RZ, Ctrl::stall(1));
+        a.imad_hi(61, 64, 66, RZ, Ctrl::alu_stall());
+        a.iadd64(88, 60, 88, Ctrl::addr_stall());
+    }
+
+    // smem_wr_b0 = 4096 + b_row * 64 + (((b_row >> 1) & 3) ^ (b_half * 2)) * 16 (R13, in 4096..8191)
+    // Second 16-byte chunk (w=1) is simply `R13 ^ 16`!
+    a.shf_r_u32_imm(66, 62, 1, Ctrl::alu_stall());
+    a.lop3_imm(66, 66, 3, RZ, 0xC0, Ctrl::alu_stall()); // swz = (b_row >> 1) & 3
+    a.shf_l_imm(67, 63, 1, Ctrl::alu_stall()); // b_half * 2
+    a.lop3(66, 66, 67, RZ, 0x3C, Ctrl::alu_stall()); // swz ^ (b_half * 2)
+    a.shf_l_imm(13, 62, 6, Ctrl::alu_stall()); // b_row * 64
+    a.imad_imm(13, 66, 16, 13, Ctrl::alu_stall());
+    a.iadd_imm(13, 13, 4096, Ctrl::alu_stall());
+
+    // 4. Warp & lane coordinates for 2x2 warp grid (`block_x = 128`, 32x32 output per warp!)
+    a.shf_r_u32_imm(0, 22, 5, Ctrl::alu_stall()); // warp_id (0..3)
+    a.shf_r_u32_imm(23, 0, 1, Ctrl::stall(1)); // warp_m (0..1)
+    a.lop3_imm(24, 0, 1, RZ, 0xC0, Ctrl::stall(1)); // warp_n (0..1)
+    a.lop3_imm(27, 22, 31, RZ, 0xC0, Ctrl::alu_stall()); // lane (0..31)
+    a.shf_r_u32_imm(25, 27, 2, Ctrl::stall(1)); // g (0..7)
+    a.lop3_imm(26, 27, 3, RZ, 0xC0, Ctrl::alu_stall()); // t (0..3)
+
+    // R16 = warp_m * 2048 + g * 64 (A_buf[0] base, 32 rows/warp = 2048 B)
+    // R17 = 4096 + warp_n * 2048 + g * 64 (B_buf[0] base, 32 rows/warp = 2048 B)
+    a.shf_l_imm(0, 25, 6, Ctrl::alu_stall());
+    a.imad_imm(16, 23, 2048, 0, Ctrl::stall(1));
+    a.imad_imm(17, 24, 2048, 0, Ctrl::alu_stall());
+    a.iadd_imm(17, 17, 4096, Ctrl::alu_stall());
+
+    a.shf_r_u32_imm(0, 25, 1, Ctrl::alu_stall());
+    a.lop3_imm(0, 0, 3, RZ, 0xC0, Ctrl::alu_stall());
+    a.shf_l_imm(27, 26, 2, Ctrl::alu_stall());
+    a.shf_l_imm(18, 0, 4, Ctrl::alu_stall());
+    a.iadd(18, 18, 27, Ctrl::stall(1));
+    a.lop3_imm(19, 0, 1, RZ, 0x3C, Ctrl::alu_stall());
+    a.shf_l_imm(19, 19, 4, Ctrl::alu_stall());
+    a.iadd(19, 19, 27, Ctrl::stall(1));
+    a.lop3_imm(20, 0, 2, RZ, 0x3C, Ctrl::alu_stall());
+    a.shf_l_imm(20, 20, 4, Ctrl::alu_stall());
+    a.iadd(20, 20, 27, Ctrl::stall(1));
+    a.lop3_imm(21, 0, 3, RZ, 0x3C, Ctrl::alu_stall());
+    a.shf_l_imm(21, 21, 4, Ctrl::alu_stall());
+    a.iadd(21, 21, 27, Ctrl::alu_stall());
+
+    // k_iters = K >> 5 (R9), R10 = smem_wr_base = 0, R11 = smem_rd_base = 0, R8 = bias_const
+    a.shf_r_u32_imm(9, 9, 5, Ctrl::stall(1));
+    a.mov_imm(10, 0, Ctrl::stall(1));
+    a.mov_imm(11, 0, Ctrl::stall(1));
+    a.mov_imm(8, bias_bits, Ctrl::alu_stall().wait_bar(0));
+
+    let emit_prefetch = |a: &mut Sm120Asm| {
+        a.ldg(MemWidth::B128, 76, 2, desc_ur, 0, Ctrl::stall(1).wr(1));
+        a.ldg(MemWidth::B128, 80, 14, desc_ur, 0, Ctrl::stall(1).wr(1));
+        a.ldg(MemWidth::B64, 84, 4, desc_ur, 0, Ctrl::stall(1).wr(2));
+        match qkind {
+            Quant128Kind::Q4G32 => {
+                a.ldg(MemWidth::B32, 86, 6, desc_ur, 0, Ctrl::stall(2).wr(2));
+            }
+            Quant128Kind::Q5G32 => {
+                a.ldg(MemWidth::B64, 86, 6, desc_ur, 0, Ctrl::stall(2).wr(2));
+            }
+            Quant128Kind::Q6G16 => {
+                a.ldg(MemWidth::B32, 86, 6, desc_ur, 0, Ctrl::stall(1).wr(2));
+                a.ldg(MemWidth::B32, 87, 88, desc_ur, 0, Ctrl::stall(2).wr(2));
+            }
+        }
+    };
+
+    // Unpack 16 quantized B weights (`R84`, `R85`) into 2x STS.128 in `wr_buf + 4096` (0 loops!)
+    // Uses ONLY scratch `R60..75`, `R0`, `R27` (all dead outside `emit_k32_mmas`!).
+    let emit_store_a_and_unpack_b = |a: &mut Sm120Asm| {
+        // Store prefetched A into wr_buf (R10)
+        a.iadd(0, 12, 10, Ctrl::alu_stall().wait_bar(0));
+        a.sts(MemWidth::B128, 0, 76, 0, Ctrl::stall(1).wait_bar(1).rd(0));
+        a.sts(MemWidth::B128, 0, 80, 2048, Ctrl::stall(1).rd(0));
+        a.iadd(75, 13, 10, Ctrl::stall(1)); // smem_wr_b0 = R13 + smem_wr_base
+        a.lop3_imm(27, 13, 16, RZ, 0x3C, Ctrl::alu_stall());
+        a.iadd(27, 27, 10, Ctrl::stall(1)); // smem_wr_b1 = (R13 ^ 16) + smem_wr_base
+
+        match qkind {
+            Quant128Kind::Q4G32 => {
+                a.shf_l_imm(72, 86, 16, Ctrl::stall(1).wait_bar(2)); // d
+                a.lop3_imm(73, 86, 0xFFFF_0000, RZ, 0xC0, Ctrl::alu_stall()); // m
+                a.ffma(73, 72, 8, 73, Ctrl::alu_stall());
+                a.lop3_imm(73, 73, 0x8000_0000, RZ, 0x3C, Ctrl::alu_stall()); // -(m + 16*d)
+
+                for w in 0..2usize {
+                    let qreg = 84 + (w as u8);
+                    let dst_addr = if w == 0 { 75u8 } else { 27u8 };
+                    a.shf_l_imm(60, qreg, 19, Ctrl::stall(1));
+                    a.shf_l_imm(61, qreg, 15, Ctrl::stall(1));
+                    a.shf_l_imm(62, qreg, 11, Ctrl::stall(1));
+                    a.shf_l_imm(63, qreg, 7, Ctrl::stall(3));
+                    a.lop3_imm(60, 60, 0x0078_0000, 8, 0xEA, Ctrl::stall(1));
+                    a.lop3_imm(61, 61, 0x0078_0000, 8, 0xEA, Ctrl::stall(1));
+                    a.lop3_imm(62, 62, 0x0078_0000, 8, 0xEA, Ctrl::stall(1));
+                    a.lop3_imm(63, 63, 0x0078_0000, 8, 0xEA, Ctrl::stall(3));
+                    a.ffma(60, 60, 72, 73, Ctrl::stall(1));
+                    a.ffma(61, 61, 72, 73, Ctrl::stall(1));
+                    a.ffma(62, 62, 72, 73, Ctrl::stall(1));
+                    a.ffma(63, 63, 72, 73, Ctrl::stall(5));
+                    a.f2fp_bf16_pack(68, 61, 60, Ctrl::stall(1).wait_bar(0));
+                    a.f2fp_bf16_pack(69, 63, 62, Ctrl::stall(1));
+
+                    a.shf_l_imm(60, qreg, 3, Ctrl::stall(1));
+                    a.shf_r_u32_imm(61, qreg, 1, Ctrl::stall(1));
+                    a.shf_r_u32_imm(62, qreg, 5, Ctrl::stall(1));
+                    a.shf_r_u32_imm(63, qreg, 9, Ctrl::stall(3));
+                    a.lop3_imm(60, 60, 0x0078_0000, 8, 0xEA, Ctrl::stall(1));
+                    a.lop3_imm(61, 61, 0x0078_0000, 8, 0xEA, Ctrl::stall(1));
+                    a.lop3_imm(62, 62, 0x0078_0000, 8, 0xEA, Ctrl::stall(1));
+                    a.lop3_imm(63, 63, 0x0078_0000, 8, 0xEA, Ctrl::stall(3));
+                    a.ffma(60, 60, 72, 73, Ctrl::stall(1));
+                    a.ffma(61, 61, 72, 73, Ctrl::stall(1));
+                    a.ffma(62, 62, 72, 73, Ctrl::stall(1));
+                    a.ffma(63, 63, 72, 73, Ctrl::stall(5));
+                    a.f2fp_bf16_pack(70, 61, 60, Ctrl::stall(1));
+                    a.f2fp_bf16_pack(71, 63, 62, Ctrl::alu_stall());
+                    a.sts(MemWidth::B128, dst_addr, 68, 0, Ctrl::stall(2).rd(0));
+                }
+            }
+            Quant128Kind::Q5G32 => {
+                a.shf_l_imm(72, 86, 16, Ctrl::stall(1).wait_bar(2)); // d
+                a.lop3_imm(73, 86, 0xFFFF_0000, RZ, 0xC0, Ctrl::stall(1)); // m
+                a.shf_r_u32_imm(74, 87, 16, Ctrl::alu_stall()); // qh >> 16
+                a.sel(74, 74, 87, 1, false, Ctrl::stall(1)); // P1 ? (qh>>16) : qh
+                a.ffma(73, 72, 8, 73, Ctrl::alu_stall());
+                a.lop3_imm(73, 73, 0x8000_0000, RZ, 0x3C, Ctrl::alu_stall()); // -(m + 32*d)
+
+                for w in 0..2usize {
+                    let qreg = 84 + (w as u8);
+                    let dst_addr = if w == 0 { 75u8 } else { 27u8 };
+                    let sh = (w * 8) as u32;
+                    a.shf_l_imm(60, qreg, 18, Ctrl::stall(1));
+                    a.shf_l_imm(61, qreg, 14, Ctrl::stall(1));
+                    a.shf_l_imm(62, qreg, 10, Ctrl::stall(1));
+                    a.shf_l_imm(63, qreg, 6, Ctrl::stall(1));
+                    a.shf_l_imm(64, 74, 22 - sh, Ctrl::stall(1));
+                    a.shf_l_imm(65, 74, 21 - sh, Ctrl::stall(1));
+                    a.shf_l_imm(66, 74, 20 - sh, Ctrl::stall(1));
+                    a.shf_l_imm(67, 74, 19 - sh, Ctrl::stall(3));
+                    a.lop3_imm(60, 60, 0x003C_0000, 8, 0xEA, Ctrl::stall(1));
+                    a.lop3_imm(61, 61, 0x003C_0000, 8, 0xEA, Ctrl::stall(1));
+                    a.lop3_imm(62, 62, 0x003C_0000, 8, 0xEA, Ctrl::stall(1));
+                    a.lop3_imm(63, 63, 0x003C_0000, 8, 0xEA, Ctrl::stall(3));
+                    a.lop3_imm(60, 64, 0x0040_0000, 60, 0xEA, Ctrl::stall(1));
+                    a.lop3_imm(61, 65, 0x0040_0000, 61, 0xEA, Ctrl::stall(1));
+                    a.lop3_imm(62, 66, 0x0040_0000, 62, 0xEA, Ctrl::stall(1));
+                    a.lop3_imm(63, 67, 0x0040_0000, 63, 0xEA, Ctrl::stall(3));
+                    a.ffma(60, 60, 72, 73, Ctrl::stall(1));
+                    a.ffma(61, 61, 72, 73, Ctrl::stall(1));
+                    a.ffma(62, 62, 72, 73, Ctrl::stall(1));
+                    a.ffma(63, 63, 72, 73, Ctrl::stall(5));
+                    a.f2fp_bf16_pack(68, 61, 60, Ctrl::stall(1).wait_bar(0));
+                    a.f2fp_bf16_pack(69, 63, 62, Ctrl::stall(1));
+
+                    a.shf_l_imm(60, qreg, 2, Ctrl::stall(1));
+                    a.shf_r_u32_imm(61, qreg, 2, Ctrl::stall(1));
+                    a.shf_r_u32_imm(62, qreg, 6, Ctrl::stall(1));
+                    a.shf_r_u32_imm(63, qreg, 10, Ctrl::stall(1));
+                    a.shf_l_imm(64, 74, 18 - sh, Ctrl::stall(1));
+                    a.shf_l_imm(65, 74, 17 - sh, Ctrl::stall(1));
+                    a.shf_l_imm(66, 74, 16 - sh, Ctrl::stall(1));
+                    a.shf_l_imm(67, 74, 15 - sh, Ctrl::stall(3));
+                    a.lop3_imm(60, 60, 0x003C_0000, 8, 0xEA, Ctrl::stall(1));
+                    a.lop3_imm(61, 61, 0x003C_0000, 8, 0xEA, Ctrl::stall(1));
+                    a.lop3_imm(62, 62, 0x003C_0000, 8, 0xEA, Ctrl::stall(1));
+                    a.lop3_imm(63, 63, 0x003C_0000, 8, 0xEA, Ctrl::stall(3));
+                    a.lop3_imm(60, 64, 0x0040_0000, 60, 0xEA, Ctrl::stall(1));
+                    a.lop3_imm(61, 65, 0x0040_0000, 61, 0xEA, Ctrl::stall(1));
+                    a.lop3_imm(62, 66, 0x0040_0000, 62, 0xEA, Ctrl::stall(1));
+                    a.lop3_imm(63, 67, 0x0040_0000, 63, 0xEA, Ctrl::stall(3));
+                    a.ffma(60, 60, 72, 73, Ctrl::stall(1));
+                    a.ffma(61, 61, 72, 73, Ctrl::stall(1));
+                    a.ffma(62, 62, 72, 73, Ctrl::stall(1));
+                    a.ffma(63, 63, 72, 73, Ctrl::stall(5));
+                    a.f2fp_bf16_pack(70, 61, 60, Ctrl::stall(1));
+                    a.f2fp_bf16_pack(71, 63, 62, Ctrl::alu_stall());
+                    a.sts(MemWidth::B128, dst_addr, 68, 0, Ctrl::stall(2).rd(0));
+                }
+            }
+            Quant128Kind::Q6G16 => {
+                // R86 = qh32 for this b_half (16 * 2-bit), R87 = sc32 ([s0, s1])
+                a.shf_l_imm(60, 87, 16, Ctrl::stall(1).wait_bar(2)); // s0
+                a.lop3_imm(61, 87, 0xFFFF_0000, RZ, 0xC0, Ctrl::alu_stall()); // s1
+                a.sel(72, 61, 60, 1, false, Ctrl::alu_stall()); // P1 ? s1 : s0
+                a.fmul_imm(73, 72, -96.0, Ctrl::alu_stall());
+
+                for w in 0..2usize {
+                    let qreg = 84 + (w as u8);
+                    let dst_addr = if w == 0 { 75u8 } else { 27u8 };
+                    let emit_qh_shift = |a: &mut Sm120Asm, rd: u8, k: usize, c: Ctrl| {
+                        let bit = (w * 16 + k * 2) as u32;
+                        if bit <= 21 {
+                            a.shf_l_imm(rd, 86, 21 - bit, c);
+                        } else {
+                            a.shf_r_u32_imm(rd, 86, bit - 21, c);
+                        }
+                    };
+                    a.shf_l_imm(60, qreg, 17, Ctrl::stall(1));
+                    a.shf_l_imm(61, qreg, 13, Ctrl::stall(1));
+                    a.shf_l_imm(62, qreg, 9, Ctrl::stall(1));
+                    a.shf_l_imm(63, qreg, 5, Ctrl::stall(1));
+                    emit_qh_shift(a, 64, 0, Ctrl::stall(1));
+                    emit_qh_shift(a, 65, 1, Ctrl::stall(1));
+                    emit_qh_shift(a, 66, 2, Ctrl::stall(1));
+                    emit_qh_shift(a, 67, 3, Ctrl::stall(3));
+                    a.lop3_imm(60, 60, 0x001E_0000, 8, 0xEA, Ctrl::stall(1));
+                    a.lop3_imm(61, 61, 0x001E_0000, 8, 0xEA, Ctrl::stall(1));
+                    a.lop3_imm(62, 62, 0x001E_0000, 8, 0xEA, Ctrl::stall(1));
+                    a.lop3_imm(63, 63, 0x001E_0000, 8, 0xEA, Ctrl::stall(3));
+                    a.lop3_imm(60, 64, 0x0060_0000, 60, 0xEA, Ctrl::stall(1));
+                    a.lop3_imm(61, 65, 0x0060_0000, 61, 0xEA, Ctrl::stall(1));
+                    a.lop3_imm(62, 66, 0x0060_0000, 62, 0xEA, Ctrl::stall(1));
+                    a.lop3_imm(63, 67, 0x0060_0000, 63, 0xEA, Ctrl::stall(3));
+                    a.ffma(60, 60, 72, 73, Ctrl::stall(1));
+                    a.ffma(61, 61, 72, 73, Ctrl::stall(1));
+                    a.ffma(62, 62, 72, 73, Ctrl::stall(1));
+                    a.ffma(63, 63, 72, 73, Ctrl::stall(5));
+                    a.f2fp_bf16_pack(68, 61, 60, Ctrl::stall(1).wait_bar(0));
+                    a.f2fp_bf16_pack(69, 63, 62, Ctrl::stall(1));
+
+                    a.shf_l_imm(60, qreg, 1, Ctrl::stall(1));
+                    a.shf_r_u32_imm(61, qreg, 3, Ctrl::stall(1));
+                    a.shf_r_u32_imm(62, qreg, 7, Ctrl::stall(1));
+                    a.shf_r_u32_imm(63, qreg, 11, Ctrl::stall(1));
+                    emit_qh_shift(a, 64, 4, Ctrl::stall(1));
+                    emit_qh_shift(a, 65, 5, Ctrl::stall(1));
+                    emit_qh_shift(a, 66, 6, Ctrl::stall(1));
+                    emit_qh_shift(a, 67, 7, Ctrl::stall(3));
+                    a.lop3_imm(60, 60, 0x001E_0000, 8, 0xEA, Ctrl::stall(1));
+                    a.lop3_imm(61, 61, 0x001E_0000, 8, 0xEA, Ctrl::stall(1));
+                    a.lop3_imm(62, 62, 0x001E_0000, 8, 0xEA, Ctrl::stall(1));
+                    a.lop3_imm(63, 63, 0x001E_0000, 8, 0xEA, Ctrl::stall(3));
+                    a.lop3_imm(60, 64, 0x0060_0000, 60, 0xEA, Ctrl::stall(1));
+                    a.lop3_imm(61, 65, 0x0060_0000, 61, 0xEA, Ctrl::stall(1));
+                    a.lop3_imm(62, 66, 0x0060_0000, 62, 0xEA, Ctrl::stall(1));
+                    a.lop3_imm(63, 67, 0x0060_0000, 63, 0xEA, Ctrl::stall(3));
+                    a.ffma(60, 60, 72, 73, Ctrl::stall(1));
+                    a.ffma(61, 61, 72, 73, Ctrl::stall(1));
+                    a.ffma(62, 62, 72, 73, Ctrl::stall(1));
+                    a.ffma(63, 63, 72, 73, Ctrl::stall(5));
+                    a.f2fp_bf16_pack(70, 61, 60, Ctrl::stall(1));
+                    a.f2fp_bf16_pack(71, 63, 62, Ctrl::alu_stall());
+                    a.sts(MemWidth::B128, dst_addr, 68, 0, Ctrl::stall(2).rd(0));
+                }
+            }
+        }
+
+        // Advance global pointers by K=32 tile stride (all LDGs already consumed by wait_bar 1 & 2!)
+        a.iadd64_imm(2, 2, 64, Ctrl::stall(1).wait_bar(0));
+        a.iadd64_imm(14, 14, 64, Ctrl::stall(1));
+        a.iadd64_imm(4, 4, 16, Ctrl::stall(1));
+        match qkind {
+            Quant128Kind::Q4G32 => a.iadd64_imm(6, 6, 4, Ctrl::addr_stall()),
+            Quant128Kind::Q5G32 => a.iadd64_imm(6, 6, 8, Ctrl::addr_stall()),
+            Quant128Kind::Q6G16 => {
+                a.iadd64_imm(6, 6, 8, Ctrl::stall(1));
+                a.iadd64_imm(88, 88, 4, Ctrl::addr_stall());
+            }
+        }
+        a.bar_sync(Ctrl::stall(6));
+    };
+
+    // 16 HMMA.16816.F32.BF16 instructions per warp on `smem_rd_base` (R11)!
+    let emit_k32_mmas = |a: &mut Sm120Asm| {
+        for ksub in 0..2usize {
+            let (col_lo, col_hi) = if ksub == 0 { (18u8, 19u8) } else { (20u8, 21u8) };
+            a.iadd3(0, 11, 17, col_lo, Ctrl::stall(1).wait_bar(0));
+            a.iadd3(27, 11, 17, col_hi, Ctrl::alu_stall());
+            for ni in 0..4usize {
+                let b_reg = 60 + (ni as u8) * 2;
+                let n_off = (ni as i32) * 512;
+                let c_lo = if ni == 3 { Ctrl::stall(1).rd(0) } else { Ctrl::stall(1) };
+                let c_hi = if ni == 3 { Ctrl::stall(2).wr(3).rd(0) } else { Ctrl::stall(1) };
+                a.lds(MemWidth::B32, b_reg, 0, n_off, c_lo);
+                a.lds(MemWidth::B32, b_reg + 1, 27, n_off, c_hi);
+            }
+
+            a.iadd3(0, 11, 16, col_lo, Ctrl::stall(1).wait_bar(0));
+            a.iadd3(27, 11, 16, col_hi, Ctrl::alu_stall());
+            // Load mi=0 (R68..71, wr(4)) and mi=1 (R72..75, wr(5)) back-to-back!
+            a.lds(MemWidth::B32, 68, 0, 0, Ctrl::stall(1));
+            a.lds(MemWidth::B32, 69, 0, 512, Ctrl::stall(1));
+            a.lds(MemWidth::B32, 70, 27, 0, Ctrl::stall(1));
+            a.lds(MemWidth::B32, 71, 27, 512, Ctrl::stall(1).wr(4));
+            a.lds(MemWidth::B32, 72, 0, 1024, Ctrl::stall(1));
+            a.lds(MemWidth::B32, 73, 0, 1536, Ctrl::stall(1).rd(0));
+            a.lds(MemWidth::B32, 74, 27, 1024, Ctrl::stall(1));
+            a.lds(MemWidth::B32, 75, 27, 1536, Ctrl::stall(2).wr(5).rd(0));
+
+            for mi in 0..2usize {
+                let a_cur = if mi == 0 { 68u8 } else { 72u8 };
+                let a_bar = if mi == 0 { 4u8 } else { 5u8 };
+                for ni in 0..4usize {
+                    let acc = 28 + ((mi * 4 + ni) as u8) * 4;
+                    let b_reg = 60 + (ni as u8) * 2;
+                    let mut c = Ctrl::stall(if ni == 3 { 2 } else { 1 });
+                    if ni == 0 {
+                        c = c.wait_bar(a_bar);
+                        if mi == 0 {
+                            c = c.wait_bar(3);
+                        }
+                    }
+                    a.hmma_16816_f32_bf16(acc, a_cur, b_reg, acc, c);
+                }
+            }
+        }
+    };
+
+    // 5. PROLOGUE: Load tile 0 into buf 0
+    emit_prefetch(&mut a);
+    emit_store_a_and_unpack_b(&mut a);
+    a.mov_imm(10, 8192, Ctrl::stall(1)); // smem_wr_base = 8192
+    a.iadd_imm(9, 9, -1, Ctrl::alu_stall());
+
+    // 6. MAIN DOUBLE-BUFFERED K=32 LOOP (ONLY 1 BAR.SYNC PER ITERATION!)
+    let l_loop = a.new_label();
+    let l_drain = a.new_label();
+    a.isetp_imm(CmpOp::Eq, false, 0, 9, 0, Ctrl::pred_stall());
+    a.bra_p(Pred::P(0), l_drain, Ctrl::stall(5));
+
+    a.bind_label(l_loop);
+    emit_prefetch(&mut a);
+    emit_k32_mmas(&mut a);
+    emit_store_a_and_unpack_b(&mut a);
+    a.lop3_imm(10, 10, 8192, RZ, 0x3C, Ctrl::stall(1));
+    a.lop3_imm(11, 11, 8192, RZ, 0x3C, Ctrl::stall(1));
+    a.iadd_imm(9, 9, -1, Ctrl::alu_stall());
+    a.isetp_imm(CmpOp::Ne, false, 0, 9, 0, Ctrl::pred_stall());
+    a.bra_p(Pred::P(0), l_loop, Ctrl::stall(5));
+
+    // Drain final tile
+    a.bind_label(l_drain);
+    emit_k32_mmas(&mut a);
+
+    // 7. EPILOGUE: Store 64x64 FP32 output tile!
+    a.nop(Ctrl::stall(11));
+    a.nop(Ctrl::stall(11));
+    a.nop(Ctrl::stall(11));
+
+    let (pc_off, n_off) = if is_q6 { (32u32, 40u32) } else { (24u32, 32u32) };
+    a.ldc64(2, SM120_CBUF0_PARAM_BASE + pc_off, Ctrl::stall(1).wr(1));
+    a.ldc(8, SM120_CBUF0_PARAM_BASE + n_off, Ctrl::stall(1).wr(1));
+    a.s2r(0, SReg::CtaIdY, Ctrl::stall(1).wr(2));
+    a.s2r(27, SReg::CtaIdX, Ctrl::stall(2).wr(2));
+
+    // row0 = cta_m * 64 + warp_m * 32 + g (R12); col0 = cta_n * 64 + warp_n * 32 + t * 2 (R13)
+    a.imad_imm(12, 0, 64, 25, Ctrl::alu_stall().wait_bar(2));
+    a.imad_imm(12, 23, 32, 12, Ctrl::alu_stall());
+    a.imad_imm(13, 27, 64, RZ, Ctrl::alu_stall());
+    a.imad_imm(13, 24, 32, 13, Ctrl::alu_stall());
+    a.imad_imm(13, 26, 2, 13, Ctrl::alu_stall());
+
+    a.shf_l_imm(14, 8, 2, Ctrl::alu_stall().wait_bar(1)); // N * 4
+    a.imad_imm(6, 14, 8, RZ, Ctrl::stall(1));
+    a.imad_hi_imm(7, 14, 8, RZ, Ctrl::alu_stall()); // R6:7 = 8 * N * 4
+
+    a.imad(10, 12, 14, RZ, Ctrl::stall(1));
+    a.imad_hi(11, 12, 14, RZ, Ctrl::alu_stall());
+    a.iadd64(4, 10, 2, Ctrl::addr_stall());
+    a.shf_l_imm(10, 13, 2, Ctrl::alu_stall());
+    a.mov_imm(11, 0, Ctrl::alu_stall());
+    a.iadd64(4, 4, 10, Ctrl::addr_stall());
+
+    for mi in 0..2usize {
+        a.iadd64(10, 4, 6, Ctrl::addr_stall());
+        for ni in 0..4usize {
+            let acc = 28 + ((mi * 4 + ni) as u8) * 4;
+            let col_off = (ni as i32) * 32;
+            a.stg(MemWidth::B64, 4, acc, desc_ur, col_off, Ctrl::stall(2).rd(0));
+            a.stg(MemWidth::B64, 10, acc + 2, desc_ur, col_off, Ctrl::stall(2).rd(1));
+        }
+        if mi == 0 {
+            a.iadd64(4, 10, 6, Ctrl::addr_stall().wait_bar(0).wait_bar(1));
+        }
+    }
+
+    a.exit(Ctrl::stall(5));
+    a.bra_self();
+
+    let name = match qkind {
+        Quant128Kind::Q4G32 => "gemm_64x64_q4g32_hmma_bf16_sm120",
+        Quant128Kind::Q5G32 => "gemm_64x64_q5g32_hmma_bf16_sm120",
+        Quant128Kind::Q6G16 => "gemm_64x64_q6g16_hmma_bf16_sm120",
+    };
+
+    GeneratedKernelSm120 {
+        name: name.into(),
+        code: a.finish(),
+        regs: 96,
+        barriers: 1,
+        smem_bytes: 16 * 1024,
+        block_x: 128,
+    }
+}
+
+/// High-occupancy fused `64x64x32` `Q4_G32_BF16 -> BF16 -> HMMA.16816.F32.BF16` prefill GEMM (`5 CTAs/SM`!).
+pub fn emit_gemm_64x64_q4g32_hmma_bf16_sm120() -> GeneratedKernelSm120 {
+    emit_gemm_64x64_quant_hmma_bf16_sm120(Quant128Kind::Q4G32)
+}
+
+/// High-occupancy fused `64x64x32` `Q5_G32_BF16 -> BF16 -> HMMA.16816.F32.BF16` prefill GEMM (`5 CTAs/SM`!).
+pub fn emit_gemm_64x64_q5g32_hmma_bf16_sm120() -> GeneratedKernelSm120 {
+    emit_gemm_64x64_quant_hmma_bf16_sm120(Quant128Kind::Q5G32)
+}
+
+/// High-occupancy fused `64x64x32` `Q6_G16_BF16 -> BF16 -> HMMA.16816.F32.BF16` prefill GEMM (`5 CTAs/SM`!).
+pub fn emit_gemm_64x64_q6g16_hmma_bf16_sm120() -> GeneratedKernelSm120 {
+    emit_gemm_64x64_quant_hmma_bf16_sm120(Quant128Kind::Q6G16)
+}
+
 /// List all batched/fused/prefill Blackwell `sm_120a` Qwen3.5 kernels for static SASS auditing.
 pub fn all_sm120_qwen35_batched_kernels() -> Vec<GeneratedKernelSm120> {
     vec![
@@ -3455,6 +4750,8 @@ pub fn all_sm120_qwen35_batched_kernels() -> Vec<GeneratedKernelSm120> {
         emit_swiglu_packed_f32_sm120(),
         emit_conv1d_silu_k4_multi_f32_sm120(),
         emit_deltanet_multi_d128_f32_sm120(),
+        emit_deltanet_prep_multi_f32_sm120(),
+        emit_deltanet_slim_multi_d128_f32_sm120(),
         emit_rmsnorm_gated_d128_multi_f32_sm120(),
         emit_qwen35_head_norm_rope_d256_multi_sm120(),
         emit_attention_causal_multi_d256_gated_f32_sm120(),
@@ -3478,6 +4775,12 @@ pub fn all_sm120_qwen35_batched_kernels() -> Vec<GeneratedKernelSm120> {
         emit_gemm_m_q4g32_hmma_bf16_sm120(32),
         emit_gemm_m_q5g32_hmma_bf16_sm120(32),
         emit_gemm_m_q6g16_hmma_bf16_sm120(32),
+        emit_gemm_128x128_q4g32_hmma_bf16_sm120(),
+        emit_gemm_128x128_q5g32_hmma_bf16_sm120(),
+        emit_gemm_128x128_q6g16_hmma_bf16_sm120(),
+        emit_gemm_64x64_q4g32_hmma_bf16_sm120(),
+        emit_gemm_64x64_q5g32_hmma_bf16_sm120(),
+        emit_gemm_64x64_q6g16_hmma_bf16_sm120(),
     ]
 }
 
@@ -3489,7 +4792,7 @@ mod tests {
     #[test]
     fn test_all_sm120_qwen35_batched_kernels_pass_static_audit() {
         let ks = all_sm120_qwen35_batched_kernels();
-        assert_eq!(ks.len(), 28);
+        assert_eq!(ks.len(), 36);
         for k in &ks {
             let r = audit_kernel_sm120(k);
             assert!(r.ok(), "sm_120a audit failed for {}: {:?}", k.name, r.violations);

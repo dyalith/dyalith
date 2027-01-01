@@ -2129,7 +2129,8 @@ fn main() {
                 "Dyalith {} — Bare-Metal, Bit-Exact AI Inference Engine (Pure Rust, 0 CUDA, 0 external crates)\n\n",
                 "Usage: dyalith [MODE] [OPTIONS]\n\n",
                 "Primary Modes:\n",
-                "  --serve                      Start OpenAI-compatible HTTP/SSE server & embedded WebUI\n",
+                "  --serve                      Start OpenAI-compatible HTTP/SSE server & embedded WebUI (auto-detects Volta / Blackwell GGUF)\n",
+                "  --serve-sm120 <GGUF>         Start Blackwell sm_120a OpenAI/SSE + WebUI + dyatop server for Qwen3.5 GGUF (0 CUDA)\n",
                 "  --ds4-gen                    Run single-prompt or interactive CLI generation\n",
                 "  --budget                     Print JSON VRAM/RAM budget plan for the given config\n",
                 "  --audit-sass                 Run static Volta sm_70 SASS verifier (zero CUDA/nvdisasm)\n",
@@ -2354,6 +2355,10 @@ fn main() {
                         bench_pp.push(s.parse().expect("invalid --bench-pp"));
                     }
                 }
+            }
+            "--serve-sm120" => {
+                mode = "serve-sm120".into();
+                dump_path = next_arg(&args, &mut i, "--serve-sm120");
             }
             "--pr6-prof" => mode = "pr6-prof".into(),
             "--pr7-live-bench" => mode = "pr7-live-bench".into(),
@@ -2692,6 +2697,14 @@ fn main() {
             println!("Engram RU last-tok hashes L1[0..4]={:?} L14[0..4]={:?}", &h_ru.last().unwrap()[0][..4], &h_ru.last().unwrap()[1][..4]);
             Ok(())
         })(),
+        "serve-sm120" => {
+            let max_seq = if maya.max_context > 0 && maya.max_context <= 32768 {
+                maya.max_context
+            } else {
+                4096
+            };
+            volta_tc_nocuda::sm120_server::run_sm120_http_server(maya, Path::new(&dump_path), gpu, max_seq)
+        }
         "serve" => volta_tc_nocuda::server::run_http_server(maya),
         "bench" => {
             let is_qwen35_model = matches!(
