@@ -5,5 +5,6 @@ pub mod qwen35_pascal_server;
 pub mod qwen35_server;
 pub mod qwen35moe_server;
 pub mod server;
+pub mod sm120_server;
 pub mod tool_stream_parser;
 pub mod webui;
