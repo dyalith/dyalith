@@ -1747,3 +1747,67 @@ fn test_pr57_iq2_static_prefill_hc_split_chunk_bound_never_exceeds_c_len() {
         }
     }
 }
+
+#[test]
+fn test_fp16_indexer_slice_m_prevents_ar_out_oob_and_preserves_control_slots() {
+    use dyalith_kv::kv_store::HEAD_DIM;
+    use super::constants::{MAX_BATCH_M, N_HEADS, ROUTER_SYSMEM_OFF};
+    use super::planners::plan_fp16_indexer_slice_m;
+
+    let safe_ar_elems = ROUTER_SYSMEM_OFF / 4; // 22 MiB = 5,767,168 f32s (strictly below 22..24 MiB control/router slots & 24 MiB ar_bytes!)
+    let tp4_q_cap = MAX_BATCH_M * (N_HEADS / 4) * HEAD_DIM; // 4,194,304 f32s (16 MiB)
+
+    // 1. Exact reproduction of the 3 live z8 IQ2_XXS + TurboQuant (256K direct VRAM) Layer-20 crashes:
+    //    Med-Delta M=32 at new_clen = 198,174 / 206,436 / 208,238 previously wrote 24.19..25.42 MiB into 24 MiB ar_out_va!
+    //    And 180,225..196,608 (req_id=86/87) silently overlapped ROUTER_SYSMEM_OFF (22..24 MiB)!
+    for &(label, clen, want_cm) in &[
+        ("z8_req87_22mib_overlap", 195_108usize, 20usize),
+        ("z8_crash1_198k", 198_174, 20),
+        ("z8_crash2_206k", 206_436, 20),
+        ("z8_crash3_208k", 208_238, 20),
+        ("z8_iq2_max_256k", 262_144, 16),
+    ] {
+        let cm = plan_fp16_indexer_slice_m(32, clen, tp4_q_cap, safe_ar_elems, true);
+        assert_eq!(cm, want_cm, "{label}: unexpected slice cm");
+        assert!(cm * clen <= tp4_q_cap, "{label}: must fit in HBM2 sc.q_f32 (16 MiB)");
+        assert!(cm * clen * 4 <= ROUTER_SYSMEM_OFF, "{label}: must stay strictly below ROUTER_SYSMEM_OFF (22 MiB)");
+        assert_eq!(cm % 4, 0, "{label}: non-final HMMA slice must align to 4 query rows");
+    }
+
+    // 2. Zero extra slices below 128K (M=32) or during decode (M<=8 up to 256K):
+    assert_eq!(plan_fp16_indexer_slice_m(32, 131_072, tp4_q_cap, safe_ar_elems, true), 32);
+    assert_eq!(plan_fp16_indexer_slice_m(8, 262_144, tp4_q_cap, safe_ar_elems, true), 8);
+    assert_eq!(plan_fp16_indexer_slice_m(1, 262_144, tp4_q_cap, safe_ar_elems, true), 1);
+
+    // 3. Exhaustive sweep across TP=1/2/4/8, M=1..128 (incl. ContBatch), and direct VRAM clen up to 262,144:
+    for &tp in &[1usize, 2, 4, 8] {
+        let q_cap = MAX_BATCH_M * (N_HEADS / tp) * HEAD_DIM;
+        let align4 = (32 / tp) == 8;
+        for &m in &[1usize, 2, 4, 6, 8, 16, 24, 32, 64, 128] {
+            for &clen in &[513usize, 16_384, 65_536, 131_072, 131_073, 180_225, 196_608, 196_609, 208_256, 262_144] {
+                let cm = plan_fp16_indexer_slice_m(m, clen, q_cap, safe_ar_elems, align4);
+                assert!((1..=m).contains(&cm), "tp={tp} m={m} clen={clen} cm={cm}");
+                assert!(cm * clen <= q_cap, "VRAM sc.q_f32 overflow: tp={tp} m={m} clen={clen} cm={cm}");
+                assert!(cm * clen * 4 <= ROUTER_SYSMEM_OFF, "ar_out control-slot/OOB overflow: tp={tp} m={m} clen={clen} cm={cm}");
+                if align4 && cm >= 4 && cm < m {
+                    assert_eq!(cm % 4, 0, "unaligned HMMA slice: tp={tp} m={m} clen={clen} cm={cm}");
+                }
+                // Verify slicing loop covers 0..m completely with exact final-slice boundary
+                let mut im0 = 0usize;
+                let mut n_slices = 0usize;
+                let mut saw_first = false;
+                let mut saw_last = false;
+                while im0 < m {
+                    let cur = (m - im0).min(cm);
+                    assert!(cur >= 1 && cur * clen <= q_cap && cur * clen * 4 <= ROUTER_SYSMEM_OFF);
+                    if im0 == 0 { saw_first = true; }
+                    if im0 + cur == m { saw_last = true; }
+                    im0 += cur;
+                    n_slices += 1;
+                }
+                assert_eq!(im0, m);
+                assert!(saw_first && saw_last && n_slices >= 1);
+            }
+        }
+    }
+}

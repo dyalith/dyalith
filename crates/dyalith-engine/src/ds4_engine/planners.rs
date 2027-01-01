@@ -727,6 +727,37 @@ pub fn plan_wayb_indexer_batch_cm(
     }
 }
 
+/// Bounded query-row slice size `cm <= m` for direct FP16 indexer scoring (`sass_indexer_score_fp16_hmma_sm70`
+/// and `sass_indexer_score_sm70`) in `block_fwd.rs` (both single-slot Med-Delta/decode and `ContBatch`).
+///
+/// Guarantees EVERY slice satisfies BOTH:
+/// 1. `cm * new_clen <= q_f32_cap_elems` (fits in HBM2 VRAM `sc.q_f32` -> 900 GB/s writes + fast DMA, never slow PCIe STG!)
+/// 2. `cm * new_clen * 4 <= safe_ar_elems * 4` (`<= ROUTER_SYSMEM_OFF = 22 MiB < 24 MiB ar_bytes`), preventing BOTH
+///    silent corruption of `22..24 MiB` coherent control/router slots (`ctx = 176K..192K` at `M = 32`) AND
+///    hard GPU MMU page faults / semaphore timeouts past `24 MiB` (`ctx > 196,608` at `M = 32`, e.g. IQ2_XXS `256K` direct VRAM)!
+///
+/// When `align4 == true` (`ih_loc == 8` `HMMA.884` 4-row tiles) and `4 <= raw < m`, rounds down to a multiple of `4`
+/// so all non-final slices run full 4-row Tensor Core tiles with zero wasted lanes.
+#[inline]
+pub fn plan_fp16_indexer_slice_m(
+    m: usize,
+    new_clen: usize,
+    q_f32_cap_elems: usize,
+    safe_ar_elems: usize,
+    align4: bool,
+) -> usize {
+    if m <= 1 || new_clen == 0 {
+        return m.max(1);
+    }
+    let budget = q_f32_cap_elems.min(safe_ar_elems);
+    let raw = (budget / new_clen).clamp(1, m);
+    if align4 && raw >= 4 && raw < m {
+        raw & !3
+    } else {
+        raw
+    }
+}
+
 /// PR #39 (`OBS-24`) + PR #40 (`OBS-27`): Fast O(N) CPU validation of MLA `topk_idxs` before GPU launch.
 /// Ensures every slot index is either `-1` (masked), `< ring_cap` (Bank 0), or strictly inside
 /// `[ring_cap, ring_cap + cmp_cap)` (Bank 1), making garbage-index `Xid 31` impossible on ANY live ring!

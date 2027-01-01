@@ -31,7 +31,7 @@ use super::super::constants::{
     ROUTER_RW_DELTA, ROUTER_SYSMEM_OFF, TOP_K,
 };
 use super::super::cont_batch::{CONT_CTRL_TOPK_SLOT_BYTES, CONT_TOPK_SLOT_BYTES, ContBatchAttnSpec};
-use super::super::planners::snap_cold_coop_div_k;
+use super::super::planners::{plan_fp16_indexer_slice_m, snap_cold_coop_div_k};
 use super::super::scratch::TqShardedIndexGpu;
 use super::super::spec_tree::SpecTreeMeta;
 use super::super::weight_loader::{i32_bytes, pf32, pu32, pu64, u32_bytes};
@@ -297,79 +297,101 @@ impl RankCtx {
                     } else {
                         let ik_base_va = self.kv.index_k_va(src_idx) + (base_c * INDEX_HEAD_DIM * 2) as u64;
                         let q_f32_cap_elems = MAX_BATCH_M * (N_HEADS / self.tp) * HEAD_DIM;
-                        let use_vram_idx_dma = m_b * new_clen <= q_f32_cap_elems;
-                        let idx_out_va = if use_vram_idx_dma { self.sc.q_f32 } else { self.ar_out_va };
-                        if ih_loc == 8 {
-                            let k_hm = self.kb.indexer_fp16_hmma.clone();
-                            let mut pi = Vec::with_capacity(40);
-                            pu64(&mut pi, self.sc.idx_q_f16);
-                            pu64(&mut pi, ik_base_va);
-                            pu64(&mut pi, self.sc.idx_w_f32);
-                            pu64(&mut pi, idx_out_va);
-                            pu32(&mut pi, new_clen as u32);
-                            pu32(&mut pi, m_b as u32);
-                            self.cmd.push(&k_hm, (((new_clen + 63) / 64) as u32, ((m_b + 3) / 4) as u16, 1), pi, true);
-                        } else {
-                            let k_isc = self.kb.indexer_score.clone();
-                            let mut pi = Vec::with_capacity(40);
-                            pu64(&mut pi, self.sc.idx_q_f16);
-                            pu64(&mut pi, ik_base_va);
-                            pu64(&mut pi, self.sc.idx_w_f32);
-                            pu64(&mut pi, idx_out_va);
-                            pu32(&mut pi, ih_loc);
-                            pu32(&mut pi, new_clen as u32);
-                            self.cmd.push(&k_isc, (((new_clen + 7) / 8) as u32, m_b as u16, 1), pi, true);
-                        }
-                        self.cmd.exec(&mut self.dev)?;
-                        if use_vram_idx_dma {
-                            self.dev.dma_copy(self.ar_out_va, self.sc.q_f32, m_b * new_clen * 4)?;
-                        }
-                        self.ar_sum(m_b * new_clen);
-                        let sc_ptr = self.dev.buf(self.ar_in_id).cpu_ptr as usize;
-                        if layer_id == CANDIDATE_SOURCE_LAYER {
-                            let last_reach = (sl.start_pos + m_b) / ratio;
-                            let last_row = unsafe {
-                                std::slice::from_raw_parts((sc_ptr as *const f32).add((m_b - 1) * new_clen), new_clen)
-                            };
-                            self.cont_slot_candidates[b] = select_candidate_blocks_cpu(
-                                last_row,
-                                last_reach,
-                                CANDIDATE_TOPK_BLOCKS * self.candidate_mult,
-                                CANDIDATE_BLOCK_SIZE,
-                            );
-                        }
+                        let safe_ar_elems = ROUTER_SYSMEM_OFF / 4; // 22 MiB strictly below 22..24 MiB control slots & 24 MiB ar_bytes!
+                        let slice_max_m = plan_fp16_indexer_slice_m(
+                            m_b,
+                            new_clen,
+                            q_f32_cap_elems,
+                            safe_ar_elems,
+                            ih_loc == 8,
+                        );
                         let apply_cand = layer_id > CANDIDATE_SOURCE_LAYER && self.cont_slot_candidates[b].len() == new_clen;
                         let recency_eps = self.dsa_recency_eps;
-                        for mi in 0..m_b {
-                            let reach = ((sl.start_pos + mi + 1) / ratio).min(new_clen);
-                            let row = unsafe {
-                                std::slice::from_raw_parts((sc_ptr as *const f32).add(mi * new_clen), reach)
-                            };
-                            let mut pairs: Vec<(usize, f32)> = if apply_cand {
-                                let cands = &self.cont_slot_candidates[b];
-                                row.iter()
-                                    .copied()
-                                    .enumerate()
-                                    .map(|(t, v)| (t, if cands[t] { apply_dsa_recency_bias(v, t, reach, recency_eps) } else { f32::NEG_INFINITY }))
-                                    .collect()
+                        let mut im0 = 0usize;
+                        while im0 < m_b {
+                            let cm = (m_b - im0).min(slice_max_m);
+                            let slice_elems = cm * new_clen;
+                            if slice_elems > safe_ar_elems {
+                                return Err(format!(
+                                    "ContBatch FP16 indexer slice overflow: cm={cm} * new_clen={new_clen} ({slice_elems} f32s) > safe_ar_elems={safe_ar_elems}"
+                                ));
+                            }
+                            let use_vram_idx_dma = slice_elems <= q_f32_cap_elems;
+                            let idx_out_va = if use_vram_idx_dma { self.sc.q_f32 } else { self.ar_out_va };
+                            let idx_q_va = self.sc.idx_q_f16 + (im0 * ih_loc as usize * INDEX_HEAD_DIM * 2) as u64;
+                            let idx_w_va = self.sc.idx_w_f32 + (im0 * ih_loc as usize * 4) as u64;
+                            if ih_loc == 8 {
+                                let k_hm = self.kb.indexer_fp16_hmma.clone();
+                                let mut pi = Vec::with_capacity(40);
+                                pu64(&mut pi, idx_q_va);
+                                pu64(&mut pi, ik_base_va);
+                                pu64(&mut pi, idx_w_va);
+                                pu64(&mut pi, idx_out_va);
+                                pu32(&mut pi, new_clen as u32);
+                                pu32(&mut pi, cm as u32);
+                                self.cmd.push(&k_hm, (((new_clen + 63) / 64) as u32, ((cm + 3) / 4) as u16, 1), pi, true);
                             } else {
-                                row.iter()
-                                    .copied()
-                                    .enumerate()
-                                    .map(|(t, v)| (t, apply_dsa_recency_bias(v, t, reach, recency_eps)))
-                                    .collect()
-                            };
-                            if pairs.len() > INDEX_TOPK {
-                                pairs.select_nth_unstable_by(INDEX_TOPK, |a, b| {
-                                    b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0))
-                                });
-                                pairs.truncate(INDEX_TOPK);
+                                let k_isc = self.kb.indexer_score.clone();
+                                let mut pi = Vec::with_capacity(40);
+                                pu64(&mut pi, idx_q_va);
+                                pu64(&mut pi, ik_base_va);
+                                pu64(&mut pi, idx_w_va);
+                                pu64(&mut pi, idx_out_va);
+                                pu32(&mut pi, ih_loc);
+                                pu32(&mut pi, new_clen as u32);
+                                self.cmd.push(&k_isc, (((new_clen + 7) / 8) as u32, cm as u16, 1), pi, true);
                             }
-                            let mut top: Vec<usize> = pairs.iter().map(|&(t, _)| t).collect();
-                            top.sort_unstable();
-                            for (slot_i, &t) in top.iter().enumerate() {
-                                combined[mi * total_cols + WINDOW_SIZE + slot_i] = (ring_cap + t) as i32;
+                            self.cmd.exec(&mut self.dev)?;
+                            if use_vram_idx_dma {
+                                self.dev.dma_copy(self.ar_out_va, self.sc.q_f32, slice_elems * 4)?;
                             }
+                            self.ar_sum(slice_elems);
+                            let sc_ptr = self.dev.buf(self.ar_in_id).cpu_ptr as usize;
+                            if layer_id == CANDIDATE_SOURCE_LAYER && im0 + cm == m_b {
+                                let last_reach = (sl.start_pos + m_b) / ratio;
+                                let last_row = unsafe {
+                                    std::slice::from_raw_parts((sc_ptr as *const f32).add((cm - 1) * new_clen), new_clen)
+                                };
+                                self.cont_slot_candidates[b] = select_candidate_blocks_cpu(
+                                    last_row,
+                                    last_reach,
+                                    CANDIDATE_TOPK_BLOCKS * self.candidate_mult,
+                                    CANDIDATE_BLOCK_SIZE,
+                                );
+                            }
+                            for ri in 0..cm {
+                                let mi = im0 + ri;
+                                let reach = ((sl.start_pos + mi + 1) / ratio).min(new_clen);
+                                let row = unsafe {
+                                    std::slice::from_raw_parts((sc_ptr as *const f32).add(ri * new_clen), reach)
+                                };
+                                let mut pairs: Vec<(usize, f32)> = if apply_cand {
+                                    let cands = &self.cont_slot_candidates[b];
+                                    row.iter()
+                                        .copied()
+                                        .enumerate()
+                                        .map(|(t, v)| (t, if cands[t] { apply_dsa_recency_bias(v, t, reach, recency_eps) } else { f32::NEG_INFINITY }))
+                                        .collect()
+                                } else {
+                                    row.iter()
+                                        .copied()
+                                        .enumerate()
+                                        .map(|(t, v)| (t, apply_dsa_recency_bias(v, t, reach, recency_eps)))
+                                        .collect()
+                                };
+                                if pairs.len() > INDEX_TOPK {
+                                    pairs.select_nth_unstable_by(INDEX_TOPK, |a, b| {
+                                        b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0))
+                                    });
+                                    pairs.truncate(INDEX_TOPK);
+                                }
+                                let mut top: Vec<usize> = pairs.iter().map(|&(t, _)| t).collect();
+                                top.sort_unstable();
+                                for (slot_i, &t) in top.iter().enumerate() {
+                                    combined[mi * total_cols + WINDOW_SIZE + slot_i] = (ring_cap + t) as i32;
+                                }
+                            }
+                            im0 += cm;
                         }
                     }
                 }
@@ -1052,52 +1074,16 @@ impl RankCtx {
                     self.push_rope(m, self.sc.idx_q_f16, cs_va, pos_ids_va, ih_loc, INDEX_HEAD_DIM as u32, 0, true);
 
                     let q_f32_cap_elems = MAX_BATCH_M * (N_HEADS / self.tp) * HEAD_DIM;
-                    let use_vram_idx_dma = m * new_clen <= q_f32_cap_elems;
-                    let idx_out_va = if use_vram_idx_dma { self.sc.q_f32 } else { self.ar_out_va };
-                    if ih_loc == 8 {
-                        // `HMMA.884` FP16 Tensor Core Indexer (~3× faster decode Attn at 16K+ FP16!)
-                        let k_hm = self.kb.indexer_fp16_hmma.clone();
-                        let mut pi = Vec::with_capacity(40);
-                        pu64(&mut pi, self.sc.idx_q_f16);
-                        pu64(&mut pi, self.kv.index_k_va(src_idx));
-                        pu64(&mut pi, self.sc.idx_w_f32);
-                        pu64(&mut pi, idx_out_va);
-                        pu32(&mut pi, new_clen as u32);
-                        pu32(&mut pi, m as u32);
-                        self.cmd.push(&k_hm, (((new_clen + 63) / 64) as u32, ((m + 3) / 4) as u16, 1), pi, true);
-                    } else {
-                        let k_isc = self.kb.indexer_score.clone();
-                        let mut pi = Vec::with_capacity(40);
-                        pu64(&mut pi, self.sc.idx_q_f16);
-                        pu64(&mut pi, self.kv.index_k_va(src_idx));
-                        pu64(&mut pi, self.sc.idx_w_f32);
-                        pu64(&mut pi, idx_out_va);
-                        pu32(&mut pi, ih_loc);
-                        pu32(&mut pi, new_clen as u32);
-                        self.cmd.push(&k_isc, (((new_clen + 7) / 8) as u32, m as u16, 1), pi, true);
-                    }
-                    self.cmd.exec(&mut self.dev)?;
-                    if use_vram_idx_dma {
-                        self.dev.dma_copy(self.ar_out_va, self.sc.q_f32, m * new_clen * 4)?;
-                    }
-
-                    self.ar_sum(m * new_clen);
-                    let sc_ptr = self.dev.buf(self.ar_in_id).cpu_ptr as usize;
-                    if layer_id == CANDIDATE_SOURCE_LAYER {
-                        if tree.is_some() {
-                            self.shared_candidates = vec![true; new_clen];
-                        } else {
-                            let last_reach = (start_pos + m) / ratio;
-                            let last_row = unsafe {
-                                std::slice::from_raw_parts((sc_ptr as *const f32).add((m - 1) * new_clen), new_clen)
-                            };
-                            self.shared_candidates = select_candidate_blocks_cpu(
-                                last_row,
-                                last_reach,
-                                CANDIDATE_TOPK_BLOCKS * self.candidate_mult,
-                                CANDIDATE_BLOCK_SIZE,
-                            );
-                        }
+                    let safe_ar_elems = ROUTER_SYSMEM_OFF / 4; // 22 MiB strictly below 22..24 MiB control slots & 24 MiB ar_bytes!
+                    let slice_max_m = plan_fp16_indexer_slice_m(
+                        m,
+                        new_clen,
+                        q_f32_cap_elems,
+                        safe_ar_elems,
+                        ih_loc == 8,
+                    );
+                    if layer_id == CANDIDATE_SOURCE_LAYER && tree.is_some() {
+                        self.shared_candidates = vec![true; new_clen];
                     }
                     let apply_cand = layer_id > CANDIDATE_SOURCE_LAYER && self.shared_candidates.len() == new_clen;
                     let cand_ptr = self.shared_candidates.as_ptr() as usize;
@@ -1126,104 +1112,164 @@ impl RankCtx {
                     let is_tree_idx = tree.is_some();
                     let recency_eps = self.dsa_recency_eps;
                     let cf_mask_opt = self.counterfactual_probe;
-                    let prov_ref = &self.slots[self.active_slot].provenance;
-                    self.cpu_pool.parallel_for(self.rank, m, 1, |lo, hi| {
-                        for mi in lo..hi {
-                            let eff_pos_mi = if is_tree_idx {
-                                start_pos + unsafe { *(tdep_ptr as *const usize).add(mi) }
-                            } else {
-                                start_pos + mi
-                            };
-                            let reach = ((eff_pos_mi + 1) / ratio).min(new_clen);
-                            let mut pairs: Vec<(usize, f32)> = if is_tree_idx {
-                                let row = unsafe {
-                                    std::slice::from_raw_parts((sc_ptr as *const f32).add(mi * new_clen), new_clen)
-                                };
-                                let anc_slots = unsafe { &*(anc_ptr as *const Vec<usize>).add(mi) };
-                                let mut p = Vec::with_capacity(base_cpos + anc_slots.len());
-                                if apply_cand {
-                                    let cands = unsafe { std::slice::from_raw_parts(cand_ptr as *const bool, new_clen) };
-                                    for t in 0..base_cpos {
-                                        p.push((t, if cands[t] { apply_dsa_recency_bias(row[t], t, reach, recency_eps) } else { f32::NEG_INFINITY }));
-                                    }
-                                    for &slot in anc_slots {
-                                        p.push((slot, if cands[slot] { apply_dsa_recency_bias(row[slot], slot, reach, recency_eps) } else { f32::NEG_INFINITY }));
-                                    }
-                                } else {
-                                    for t in 0..base_cpos {
-                                        p.push((t, apply_dsa_recency_bias(row[t], t, reach, recency_eps)));
-                                    }
-                                    for &slot in anc_slots {
-                                        p.push((slot, apply_dsa_recency_bias(row[slot], slot, reach, recency_eps)));
-                                    }
-                                }
-                                p
-                            } else {
-                                let row = unsafe {
-                                    std::slice::from_raw_parts((sc_ptr as *const f32).add(mi * new_clen), reach)
-                                };
-                                if apply_cand {
-                                    let cands = unsafe { std::slice::from_raw_parts(cand_ptr as *const bool, new_clen) };
-                                    row.iter()
-                                        .copied()
-                                        .enumerate()
-                                        .filter(|&(t, _)| !cf_mask_opt.is_some_and(|cm| cm.should_mask_compressed_slot(ratio, t, prov_ref)))
-                                        .map(|(t, v)| (t, if cands[t] { apply_dsa_recency_bias(v, t, reach, recency_eps) } else { f32::NEG_INFINITY }))
-                                        .collect()
-                                } else {
-                                    row.iter()
-                                        .copied()
-                                        .enumerate()
-                                        .filter(|&(t, _)| !cf_mask_opt.is_some_and(|cm| cm.should_mask_compressed_slot(ratio, t, prov_ref)))
-                                        .map(|(t, v)| (t, apply_dsa_recency_bias(v, t, reach, recency_eps)))
-                                        .collect()
-                                }
-                            };
-                            if pairs.len() > INDEX_TOPK {
-                                pairs.select_nth_unstable_by(INDEX_TOPK, |a, b| {
-                                    b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0))
-                                });
-                                pairs.truncate(INDEX_TOPK);
-                            }
-                            let mut top: Vec<usize> = pairs.iter().map(|&(t, _)| t).collect();
-                            top.sort_unstable();
-                            let dst = unsafe {
-                                std::slice::from_raw_parts_mut((cmb_ptr as *mut i32).add(mi * total_cols), total_cols)
-                            };
-                            for (slot_i, &t) in top.iter().enumerate() {
-                                dst[WINDOW_SIZE + slot_i] = (WINDOW_RING_CAP + t) as i32;
-                            }
+
+                    let mut im0 = 0usize;
+                    while im0 < m {
+                        let cm = (m - im0).min(slice_max_m);
+                        let slice_elems = cm * new_clen;
+                        if slice_elems > safe_ar_elems {
+                            return Err(format!(
+                                "FP16 indexer slice overflow: cm={cm} * new_clen={new_clen} ({slice_elems} f32s) > safe_ar_elems={safe_ar_elems}"
+                            ));
                         }
-                    });
-                    // PR #49: Observe-only Rank-0 DSA Top-512 attribution on FP16 non-TQ decode path (`0 ULP` read-only!).
-                    if self.rank == 0
-                        && m > 0
-                        && self.shield_telemetry_enabled
-                        && self.slots[self.active_slot].provenance.has_tool_tokens()
-                    {
-                        let reach0 = ((start_pos + 1) / ratio).min(new_clen);
-                        let row0 = unsafe {
-                            std::slice::from_raw_parts(sc_ptr as *const f32, reach0)
-                        };
-                        self.shield_dsa_scratch.clear();
-                        let row_cmb = &combined[WINDOW_SIZE..total_cols];
-                        for &enc_idx in row_cmb {
-                            if enc_idx < WINDOW_RING_CAP as i32 {
-                                continue;
-                            }
-                            let slot = (enc_idx as usize) - WINDOW_RING_CAP;
-                            if slot < reach0 {
-                                self.shield_dsa_scratch.push((slot, row0[slot]));
-                            }
+                        let use_vram_idx_dma = slice_elems <= q_f32_cap_elems;
+                        let idx_out_va = if use_vram_idx_dma { self.sc.q_f32 } else { self.ar_out_va };
+                        let idx_q_va = self.sc.idx_q_f16 + (im0 * ih_loc as usize * INDEX_HEAD_DIM * 2) as u64;
+                        let idx_w_va = self.sc.idx_w_f32 + (im0 * ih_loc as usize * 4) as u64;
+                        if ih_loc == 8 {
+                            // `HMMA.884` FP16 Tensor Core Indexer (~3× faster decode Attn at 16K+ FP16!)
+                            let k_hm = self.kb.indexer_fp16_hmma.clone();
+                            let mut pi = Vec::with_capacity(40);
+                            pu64(&mut pi, idx_q_va);
+                            pu64(&mut pi, self.kv.index_k_va(src_idx));
+                            pu64(&mut pi, idx_w_va);
+                            pu64(&mut pi, idx_out_va);
+                            pu32(&mut pi, new_clen as u32);
+                            pu32(&mut pi, cm as u32);
+                            self.cmd.push(&k_hm, (((new_clen + 63) / 64) as u32, ((cm + 3) / 4) as u16, 1), pi, true);
+                        } else {
+                            let k_isc = self.kb.indexer_score.clone();
+                            let mut pi = Vec::with_capacity(40);
+                            pu64(&mut pi, idx_q_va);
+                            pu64(&mut pi, self.kv.index_k_va(src_idx));
+                            pu64(&mut pi, idx_w_va);
+                            pu64(&mut pi, idx_out_va);
+                            pu32(&mut pi, ih_loc);
+                            pu32(&mut pi, new_clen as u32);
+                            self.cmd.push(&k_isc, (((new_clen + 7) / 8) as u32, cm as u16, 1), pi, true);
                         }
-                        let prov = &self.slots[self.active_slot].provenance;
-                        self.shield_telemetry.observe_dsa_topk(
-                            layer_id,
-                            ratio,
-                            reach0,
-                            &self.shield_dsa_scratch,
-                            prov,
-                        );
+                        self.cmd.exec(&mut self.dev)?;
+                        if use_vram_idx_dma {
+                            self.dev.dma_copy(self.ar_out_va, self.sc.q_f32, slice_elems * 4)?;
+                        }
+
+                        self.ar_sum(slice_elems);
+                        let sc_ptr = self.dev.buf(self.ar_in_id).cpu_ptr as usize;
+                        if layer_id == CANDIDATE_SOURCE_LAYER && !is_tree_idx && im0 + cm == m {
+                            let last_reach = (start_pos + m) / ratio;
+                            let last_row = unsafe {
+                                std::slice::from_raw_parts((sc_ptr as *const f32).add((cm - 1) * new_clen), new_clen)
+                            };
+                            self.shared_candidates = select_candidate_blocks_cpu(
+                                last_row,
+                                last_reach,
+                                CANDIDATE_TOPK_BLOCKS * self.candidate_mult,
+                                CANDIDATE_BLOCK_SIZE,
+                            );
+                        }
+                        let prov_ref = &self.slots[self.active_slot].provenance;
+                        self.cpu_pool.parallel_for(self.rank, cm, 1, |lo, hi| {
+                            for ri in lo..hi {
+                                let mi = im0 + ri;
+                                let eff_pos_mi = if is_tree_idx {
+                                    start_pos + unsafe { *(tdep_ptr as *const usize).add(mi) }
+                                } else {
+                                    start_pos + mi
+                                };
+                                let reach = ((eff_pos_mi + 1) / ratio).min(new_clen);
+                                let mut pairs: Vec<(usize, f32)> = if is_tree_idx {
+                                    let row = unsafe {
+                                        std::slice::from_raw_parts((sc_ptr as *const f32).add(ri * new_clen), new_clen)
+                                    };
+                                    let anc_slots = unsafe { &*(anc_ptr as *const Vec<usize>).add(mi) };
+                                    let mut p = Vec::with_capacity(base_cpos + anc_slots.len());
+                                    if apply_cand {
+                                        let cands = unsafe { std::slice::from_raw_parts(cand_ptr as *const bool, new_clen) };
+                                        for t in 0..base_cpos {
+                                            p.push((t, if cands[t] { apply_dsa_recency_bias(row[t], t, reach, recency_eps) } else { f32::NEG_INFINITY }));
+                                        }
+                                        for &slot in anc_slots {
+                                            p.push((slot, if cands[slot] { apply_dsa_recency_bias(row[slot], slot, reach, recency_eps) } else { f32::NEG_INFINITY }));
+                                        }
+                                    } else {
+                                        for t in 0..base_cpos {
+                                            p.push((t, apply_dsa_recency_bias(row[t], t, reach, recency_eps)));
+                                        }
+                                        for &slot in anc_slots {
+                                            p.push((slot, apply_dsa_recency_bias(row[slot], slot, reach, recency_eps)));
+                                        }
+                                    }
+                                    p
+                                } else {
+                                    let row = unsafe {
+                                        std::slice::from_raw_parts((sc_ptr as *const f32).add(ri * new_clen), reach)
+                                    };
+                                    if apply_cand {
+                                        let cands = unsafe { std::slice::from_raw_parts(cand_ptr as *const bool, new_clen) };
+                                        row.iter()
+                                            .copied()
+                                            .enumerate()
+                                            .filter(|&(t, _)| !cf_mask_opt.is_some_and(|cm| cm.should_mask_compressed_slot(ratio, t, prov_ref)))
+                                            .map(|(t, v)| (t, if cands[t] { apply_dsa_recency_bias(v, t, reach, recency_eps) } else { f32::NEG_INFINITY }))
+                                            .collect()
+                                    } else {
+                                        row.iter()
+                                            .copied()
+                                            .enumerate()
+                                            .filter(|&(t, _)| !cf_mask_opt.is_some_and(|cm| cm.should_mask_compressed_slot(ratio, t, prov_ref)))
+                                            .map(|(t, v)| (t, apply_dsa_recency_bias(v, t, reach, recency_eps)))
+                                            .collect()
+                                    }
+                                };
+                                if pairs.len() > INDEX_TOPK {
+                                    pairs.select_nth_unstable_by(INDEX_TOPK, |a, b| {
+                                        b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0))
+                                    });
+                                    pairs.truncate(INDEX_TOPK);
+                                }
+                                let mut top: Vec<usize> = pairs.iter().map(|&(t, _)| t).collect();
+                                top.sort_unstable();
+                                let dst = unsafe {
+                                    std::slice::from_raw_parts_mut((cmb_ptr as *mut i32).add(mi * total_cols), total_cols)
+                                };
+                                for (slot_i, &t) in top.iter().enumerate() {
+                                    dst[WINDOW_SIZE + slot_i] = (WINDOW_RING_CAP + t) as i32;
+                                }
+                            }
+                        });
+                        // PR #49: Observe-only Rank-0 DSA Top-512 attribution on FP16 non-TQ decode path (`0 ULP` read-only!).
+                        // Must run on slice `im0 == 0` while `sc_ptr` holds row 0!
+                        if im0 == 0
+                            && self.rank == 0
+                            && m > 0
+                            && self.shield_telemetry_enabled
+                            && self.slots[self.active_slot].provenance.has_tool_tokens()
+                        {
+                            let reach0 = ((start_pos + 1) / ratio).min(new_clen);
+                            let row0 = unsafe {
+                                std::slice::from_raw_parts(sc_ptr as *const f32, reach0)
+                            };
+                            self.shield_dsa_scratch.clear();
+                            let row_cmb = &combined[WINDOW_SIZE..total_cols];
+                            for &enc_idx in row_cmb {
+                                if enc_idx < WINDOW_RING_CAP as i32 {
+                                    continue;
+                                }
+                                let slot = (enc_idx as usize) - WINDOW_RING_CAP;
+                                if slot < reach0 {
+                                    self.shield_dsa_scratch.push((slot, row0[slot]));
+                                }
+                            }
+                            let prov = &self.slots[self.active_slot].provenance;
+                            self.shield_telemetry.observe_dsa_topk(
+                                layer_id,
+                                ratio,
+                                reach0,
+                                &self.shield_dsa_scratch,
+                                prov,
+                            );
+                        }
+                        im0 += cm;
                     }
                 }
                 // When `new_clen <= INDEX_TOPK`, layers 2/8/14 (r=2) share IDENTICAL topk_idxs (upload only on L2!),
