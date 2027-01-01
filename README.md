@@ -240,27 +240,27 @@ The table below shows the highest-impact scientific works behind Dyalith in sequ
 
 | Rank | Country | Author | Year | Work | Effect on Dyalith |
 | --- | --- | --- | --- | --- | --- |
-| 1 | China | DeepSeek-AI | 2026 | *DeepSeek-V4.1-Flash* (`arXiv:2609.19969`) | 40-layer MoE backbone, CED skip, CSA2 index, 288-byte FP4 KV, DSpark, and Engram |
-| 2 | USA | Z. Jia, M. Maggioni, B. Staiger, and D. P. Scarpazza | 2018 | *Dissecting the NVIDIA Volta GPU Architecture* (`arXiv:1804.06826`) | Volta `sm_70` latencies, `.reuse` rules, and `HMMA.884` layouts for 229 SASS kernels |
-| 3 | UK | M. Fasi, N. J. Higham, M. Mikaitis, and S. Pranesh | 2021 | *Numerical behavior of NVIDIA tensor cores* (*PeerJ CS* 7:e330) | Exact `HMMA.884` integer bounds for `0 ULP` math |
-| 4 | USA | P. Ahrens, J. Demmel, and H. D. Nguyen | 2020 | *Algorithms for Efficient Reproducible Floating Point Summation* (*ACM TOMS* 46(3)) | Fixed-grid binned `i64` exact summation (`BinnedAcc16`, `BinnedAcc24`) |
-| 5 | USSR | N. P. Brusentsov, S. L. Sobolev, and E. A. Zhogolev | 1958–1965 | *Small digital computing machine "Setun"* (*Setun*, 1958) | Balanced ternary `{-1, 0, +1}` 2-bit SASS GEMM and signed-digit `MXFP4` planes |
-| 6 | USSR | I. Ya. Akushskii and D. I. Yuditskii | 1960–1968 | *Machine Arithmetic in Residue Classes* (*T-340A*, 1960–1963; Moscow, 1968) | Carry-free integer superaccumulators and Ozaki-II RNS limb contracts |
-| 7 | Japan / Germany | K. Ozaki, T. Ogita, S. Oishi, and S. M. Rump | 2012 | *Error-free transformations of matrix multiplication* (*Numerical Algorithms* 59(1)) | Error-free matrix splits onto hardware MMA units |
-| 8 | Germany | U. Kulisch | 2013 | *Computer Arithmetic and Validity* (De Gruyter) | Exact superaccumulators for order-independent dot products |
-| 9 | France | S. Collange, D. Defour, S. Graillat, and R. Iakymchuk | 2015 | *ExBLAS* (*Parallel Computing* 49:83–97) | Parallel CPU and GPU superaccumulator reductions |
-| 10 | USSR | M. A. Kartsev | 1967–1984 | *Computational Systems and Synchronous Arithmetic* (*M-10*, 1973; *M-13*, 1984) | Variable-width multi-format execution (`2-bit`, `IQ2_XXS`, `MXFP4`, `FP8`, `BF16`) |
-| 11 | USSR | A. P. Ershov and V. M. Glushkov | 1958–1962 | *Programming Program for the BESM* (1958) and *Synthesis of Digital Automata* (1962) | Static 128-bit SASS verifier (`--audit-sass`) and finite-state grammar guard |
-| 12 | USA | G. Hotz and tinygrad contributors | 2023–2026 | *tinygrad (`NV=1` direct `/dev/nvidia*` runtime)* | Direct Linux NVRM and UVM `ioctl` HAL without `libcuda.so` |
-| 13 | USA | A. Zandieh, M. Daliri, M. Hadian, and V. Mirrokni | 2025 | *TurboQuant* (`arXiv:2504.19874`) | 3-bit Lloyd-Max and 1-bit WHT-QJL KV compression up to `10.5M` tokens |
-| 14 | China | Y. Sun, L. Dong, F. Wei et al. | 2024 | *You Only Cache Once* (`YOCO`, `arXiv:2405.05254`) | Cross-decoder shared 4-source KV cache layout |
-| 15 | USSR | G. V. Sheleikhovskii and L. M. Bregman | 1930s / 1967 | *Convergence of Sheleikhovskii's method* and *Bregman relaxation* (*Zh. Vychisl. Mat. Mat. Fiz.* 7(1), 7(3)) | Iterative matrix scaling (~30 years before Sinkhorn–Knopp) for Hyper-Connections SASS |
-| 18 | USSR | G. A. Kabatyanskii and V. I. Levenshtein | 1978 | *Bounds for packings on a sphere and in space* (*Probl. Peredachi Inf.* 14(1)) | High-dimensional sphere-packing bounds for `IQ2_XXS` E8 and spherical KV vectors |
-| 19 | Russian Empire | G. F. Voronoy | 1908 | *Nouvelles applications des paramètres continus* (*J. Reine Angew. Math.*) | `n`-dimensional lattice Voronoi cells for E8 and vector quantization |
-| 22 | Japan | Y. Weng, Q. Hu, and T. Yairi | 2026 | *UniVer* (`arXiv:2605.04543`) | Exact rational (`BigRat`) lossless speculative tree verifier |
-| 25 | Russian Empire | A. A. Markov | 1906 | *Extension of the law of large numbers to dependent quantities* (*Kazan*, 1906) | Parent-conditioned Markov transitions in DSpark and PCTree draft heads |
-| 29 | USSR | L. V. Kantorovich | 1939 / 1948 | *Mathematical Methods of Organizing and Planning Production* (Leningrad, 1939) | Linear programming (8 years before Dantzig) behind CPU/GPU makespan scheduling |
-| 40–45 | USSR / UK / Russia | V. S. Burtsev, B. A. Babayan, V. Vovk, A. N. Tikhonov, V. N. Vapnik, A. Ya. Chervonenkis, and A. N. Shiryaev | 1943–2005 | *Elbrus-1/2*, *Algorithmic Randomness*, *Regularization*, *Generalized Portrait*, and *Quickest Detection* | Hardware-tagged KV provenance, Split Conformal bounds, `L2` covariance shrinkage, `SHP1` probes, and drift checks (`dyalith-shield`) |
+| 1 | 🇨🇳 China | DeepSeek-AI | 2026 | *DeepSeek-V4.1-Flash* (`arXiv:2609.19969`) | 40-layer MoE backbone, CED skip, CSA2 index, 288-byte FP4 KV, DSpark, and Engram |
+| 2 | 🇺🇸 USA | Z. Jia, M. Maggioni, B. Staiger, and D. P. Scarpazza | 2018 | *Dissecting the NVIDIA Volta GPU Architecture* (`arXiv:1804.06826`) | Volta `sm_70` latencies, `.reuse` rules, and `HMMA.884` layouts for 229 SASS kernels |
+| 3 | 🇬🇧 UK | M. Fasi, N. J. Higham, M. Mikaitis, and S. Pranesh | 2021 | *Numerical behavior of NVIDIA tensor cores* (*PeerJ CS* 7:e330) | Exact `HMMA.884` integer bounds for `0 ULP` math |
+| 4 | 🇺🇸 USA | P. Ahrens, J. Demmel, and H. D. Nguyen | 2020 | *Algorithms for Efficient Reproducible Floating Point Summation* (*ACM TOMS* 46(3)) | Fixed-grid binned `i64` exact summation (`BinnedAcc16`, `BinnedAcc24`) |
+| 5 | ☭ USSR | N. P. Brusentsov, S. L. Sobolev, and E. A. Zhogolev | 1958–1965 | *Small digital computing machine "Setun"* (*Setun*, 1958) | Balanced ternary `{-1, 0, +1}` 2-bit SASS GEMM and signed-digit `MXFP4` planes |
+| 6 | ☭ USSR | I. Ya. Akushskii and D. I. Yuditskii | 1960–1968 | *Machine Arithmetic in Residue Classes* (*T-340A*, 1960–1963; Moscow, 1968) | Carry-free integer superaccumulators and Ozaki-II RNS limb contracts |
+| 7 | 🇯🇵 Japan / 🇩🇪 Germany | K. Ozaki, T. Ogita, S. Oishi, and S. M. Rump | 2012 | *Error-free transformations of matrix multiplication* (*Numerical Algorithms* 59(1)) | Error-free matrix splits onto hardware MMA units |
+| 8 | 🇩🇪 Germany | U. Kulisch | 2013 | *Computer Arithmetic and Validity* (De Gruyter) | Exact superaccumulators for order-independent dot products |
+| 9 | 🇫🇷 France | S. Collange, D. Defour, S. Graillat, and R. Iakymchuk | 2015 | *ExBLAS* (*Parallel Computing* 49:83–97) | Parallel CPU and GPU superaccumulator reductions |
+| 10 | ☭ USSR | M. A. Kartsev | 1967–1984 | *Computational Systems and Synchronous Arithmetic* (*M-10*, 1973; *M-13*, 1984) | Variable-width multi-format execution (`2-bit`, `IQ2_XXS`, `MXFP4`, `FP8`, `BF16`) |
+| 11 | ☭ USSR | A. P. Ershov and V. M. Glushkov | 1958–1962 | *Programming Program for the BESM* (1958) and *Synthesis of Digital Automata* (1962) | Static 128-bit SASS verifier (`--audit-sass`) and finite-state grammar guard |
+| 12 | 🇺🇸 USA | G. Hotz and tinygrad contributors | 2023–2026 | *tinygrad (`NV=1` direct `/dev/nvidia*` runtime)* | Direct Linux NVRM and UVM `ioctl` HAL without `libcuda.so` |
+| 13 | 🇺🇸 USA | A. Zandieh, M. Daliri, M. Hadian, and V. Mirrokni | 2025 | *TurboQuant* (`arXiv:2504.19874`) | 3-bit Lloyd-Max and 1-bit WHT-QJL KV compression up to `10.5M` tokens |
+| 14 | 🇨🇳 China | Y. Sun, L. Dong, F. Wei et al. | 2024 | *You Only Cache Once* (`YOCO`, `arXiv:2405.05254`) | Cross-decoder shared 4-source KV cache layout |
+| 15 | ☭ USSR | G. V. Sheleikhovskii and L. M. Bregman | 1930s / 1967 | *Convergence of Sheleikhovskii's method* and *Bregman relaxation* (*Zh. Vychisl. Mat. Mat. Fiz.* 7(1), 7(3)) | Iterative matrix scaling (~30 years before Sinkhorn–Knopp) for Hyper-Connections SASS |
+| 18 | ☭ USSR | G. A. Kabatyanskii and V. I. Levenshtein | 1978 | *Bounds for packings on a sphere and in space* (*Probl. Peredachi Inf.* 14(1)) | High-dimensional sphere-packing bounds for `IQ2_XXS` E8 and spherical KV vectors |
+| 19 | 🇷🇺 Russian Empire | G. F. Voronoy | 1908 | *Nouvelles applications des paramètres continus* (*J. Reine Angew. Math.*) | `n`-dimensional lattice Voronoi cells for E8 and vector quantization |
+| 22 | 🇯🇵 Japan | Y. Weng, Q. Hu, and T. Yairi | 2026 | *UniVer* (`arXiv:2605.04543`) | Exact rational (`BigRat`) lossless speculative tree verifier |
+| 25 | 🇷🇺 Russian Empire | A. A. Markov | 1906 | *Extension of the law of large numbers to dependent quantities* (*Kazan*, 1906) | Parent-conditioned Markov transitions in DSpark and PCTree draft heads |
+| 29 | ☭ USSR | L. V. Kantorovich | 1939 / 1948 | *Mathematical Methods of Organizing and Planning Production* (Leningrad, 1939) | Linear programming (8 years before Dantzig) behind CPU/GPU makespan scheduling |
+| 40–45 | ☭ USSR / 🇬🇧 UK / 🇷🇺 Russia | V. S. Burtsev, B. A. Babayan, V. Vovk, A. N. Tikhonov, V. N. Vapnik, A. Ya. Chervonenkis, and A. N. Shiryaev | 1943–2005 | *Elbrus-1/2*, *Algorithmic Randomness*, *Regularization*, *Generalized Portrait*, and *Quickest Detection* | Hardware-tagged KV provenance, Split Conformal bounds, `L2` covariance shrinkage, `SHP1` probes, and drift checks (`dyalith-shield`) |
 
 Full ranked bibliography (Ranks 1–47): **[FOUNDATIONS.md](FOUNDATIONS.md)** — also at **[dyalith.ai/foundations](https://dyalith.ai/foundations)**.
 
