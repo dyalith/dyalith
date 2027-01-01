@@ -12,7 +12,26 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use crate::nv_abi::*;
+use crate::qmd_blackwell::{
+    sm_version_to_qmd_sass_version, QmdV05_00, BLACKWELL_SM120_SASS_VERSION,
+};
 use crate::qmd_volta::QmdV02_02;
+
+/// Target GPU architecture family driven by `VoltaDevice`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GpuArchKind {
+    /// Volta GV100 (`sm_70`, `QMDV02_02`, proprietary RM).
+    VoltaSm70,
+    /// Consumer / workstation Blackwell GB20x (`sm_120a`, `QMDV05_00`, open GSP RM).
+    BlackwellSm120,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DeviceOpenFilter {
+    VoltaOnly,
+    BlackwellOnly,
+    AnySupported,
+}
 
 /// Process-wide shared NVIDIA RM client + UVM session enabling Zero-CUDA UVA & PCIe BAR1 P2P
 /// across all simultaneously open `VoltaDevice`s, while automatically closing cleanly when the
@@ -489,6 +508,14 @@ const CBUF_AREA_OFFSET: usize = 0x30000;
 const BATCH_MAX_OPS: usize = 1024;
 const BATCH_QMD_OFFSET: usize = 0x24_0000; // 1024 * 256B = 256 KiB
 const BATCH_CBUF_OFFSET: usize = 0x28_0000; // 1024 * 512B = 512 KiB (256B-aligned per slot!)
+/// Blackwell `QmdV05_00` (384 B in 512 B aligned slots) + `cbuf0` (`0x380+` params, 2048 B slots)
+/// inside 6 MiB `gpfifo_buf` (`0x30_0000..0x60_0000`, leaving Volta offsets 100% unchanged).
+const BW_QMD_AREA_OFFSET: usize = 0x30_0000; // 256 * 512B = 128 KiB
+const BW_CBUF_AREA_OFFSET: usize = 0x32_0000; // 64 KiB
+const BW_BATCH_QMD_OFFSET: usize = 0x38_0000; // 1024 * 512B = 512 KiB
+const BW_BATCH_CBUF_OFFSET: usize = 0x40_0000; // 1024 * 2048B = 2 MiB (256B-aligned per slot!)
+const BW_BATCH_CBUF_STRIDE: usize = 2048;
+const BW_REPLAY_CBUF_STRIDE: usize = 1280; // 0x500 (256B-aligned, 384B param headroom after 0x380)
 
 /// Single compute dispatch inside a zero-sync `launch_batch` hardware command stream.
 #[derive(Clone, Copy)]
@@ -523,6 +550,34 @@ impl CardSummary {
     pub fn is_volta(&self) -> bool {
         matches!(self.device_id, 0x1DB1 | 0x1DB4 | 0x1DB5 | 0x1DB6 | 0x1DB8 | 0x1DF0 | 0x1DF2 | 0x1DF5 | 0x1DF6 | 0x1D81)
     }
+    pub fn is_blackwell(&self) -> bool {
+        matches!(
+            self.device_id,
+            0x2B85 // GeForce RTX 5090 (GB202)
+                | 0x2B87 // GeForce RTX 5090 D (GB202)
+                | 0x2BB1 // RTX PRO 6000 Blackwell Workstation (GB202)
+                | 0x2BB3 // RTX PRO 6000 Blackwell Max-Q (GB202)
+                | 0x2BB4 // RTX PRO 6000 Blackwell Server (GB202)
+                | 0x2BB5 // RTX PRO 5000 Blackwell (GB202)
+                | 0x2C02 // GeForce RTX 5080 (GB203)
+                | 0x2C05 // GeForce RTX 5070 Ti (GB203)
+                | 0x2C18 // GeForce RTX 5090 Laptop (GB203)
+                | 0x2C19 // GeForce RTX 5080 Laptop (GB203)
+                | 0x2F04 // GeForce RTX 5070 (GB205)
+                | 0x2D04 // GeForce RTX 5060 Ti (GB206)
+                | 0x2D05 // GeForce RTX 5060 (GB206)
+                | 0x2900..=0x29FF // Datacenter Blackwell (B100/B200/GB200)
+        )
+    }
+    pub fn arch_kind(&self) -> Option<GpuArchKind> {
+        if self.is_volta() {
+            Some(GpuArchKind::VoltaSm70)
+        } else if self.is_blackwell() {
+            Some(GpuArchKind::BlackwellSm120)
+        } else {
+            None
+        }
+    }
     pub fn arch_label(&self) -> &'static str {
         match self.device_id {
             0x1DF6 => "Volta GV100 (Tesla V100S-PCIE-32GB)",
@@ -532,9 +587,20 @@ impl CardSummary {
             0x1DB5 => "Volta GV100 (Tesla V100-SXM2-16GB)",
             0x1DB8 => "Volta GV100 (Tesla V100-SXM3-32GB)",
             0x1D81 => "Volta GV100 (TITAN V)",
+            0x2B85 => "Blackwell GB202 (GeForce RTX 5090)",
+            0x2B87 => "Blackwell GB202 (GeForce RTX 5090 D)",
+            0x2BB1 => "Blackwell GB202 (RTX PRO 6000 Workstation)",
+            0x2BB3 | 0x2BB4 => "Blackwell GB202 (RTX PRO 6000)",
+            0x2BB5 => "Blackwell GB202 (RTX PRO 5000)",
+            0x2C02 => "Blackwell GB203 (GeForce RTX 5080)",
+            0x2C05 => "Blackwell GB203 (GeForce RTX 5070 Ti)",
+            0x2F04 => "Blackwell GB205 (GeForce RTX 5070)",
+            0x2D04 => "Blackwell GB206 (GeForce RTX 5060 Ti)",
+            0x2D05 => "Blackwell GB206 (GeForce RTX 5060)",
             0x1CB3 => "Pascal GP107 (Quadro P400)",
             _ if self.is_volta() => "Volta GV100",
-            _ => "Non-Volta NVIDIA GPU",
+            _ if self.is_blackwell() => "Blackwell GB20x",
+            _ => "Unsupported NVIDIA GPU",
         }
     }
 
@@ -602,6 +668,16 @@ pub struct VoltaDevice {
     fd_dev: i32,
     fd_uvm: i32,
     pub card: CardSummary,
+    arch: GpuArchKind,
+    driver_major: u32,
+    r615_abi: bool,
+    sm_version: u32,
+    sass_version: u8,
+    sm_count: u32,
+    usermode_class: u32,
+    gpfifo_class: u32,
+    compute_class: u32,
+    dma_class: u32,
     root: u32,
     h_device: u32,
     h_subdevice: u32,
@@ -726,6 +802,55 @@ pub fn enumerate_cards() -> Result<Vec<CardSummary>, String> {
 
 impl VoltaDevice {
     pub fn open(requested_gpu: Option<usize>) -> Result<Self, String> {
+        Self::open_with_filter(requested_gpu, DeviceOpenFilter::VoltaOnly)
+    }
+
+    /// Open a consumer / workstation Blackwell (`sm_120a`) GPU directly via open RM/UVM (`QMDV05_00`).
+    pub fn open_blackwell(requested_gpu: Option<usize>) -> Result<Self, String> {
+        Self::open_with_filter(requested_gpu, DeviceOpenFilter::BlackwellOnly)
+    }
+
+    /// Open any supported bare-metal GPU (Volta `sm_70` or Blackwell `sm_120a`).
+    pub fn open_any(requested_gpu: Option<usize>) -> Result<Self, String> {
+        Self::open_with_filter(requested_gpu, DeviceOpenFilter::AnySupported)
+    }
+
+    #[inline]
+    pub fn arch(&self) -> GpuArchKind {
+        self.arch
+    }
+
+    #[inline]
+    pub fn is_blackwell(&self) -> bool {
+        self.arch == GpuArchKind::BlackwellSm120
+    }
+
+    #[inline]
+    pub fn driver_major(&self) -> u32 {
+        self.driver_major
+    }
+
+    #[inline]
+    pub fn sm_version(&self) -> u32 {
+        self.sm_version
+    }
+
+    #[inline]
+    pub fn sass_version(&self) -> u8 {
+        self.sass_version
+    }
+
+    #[inline]
+    pub fn sm_count(&self) -> u32 {
+        self.sm_count
+    }
+
+    #[inline]
+    pub fn rm_classes(&self) -> (u32, u32, u32, u32) {
+        (self.usermode_class, self.gpfifo_class, self.compute_class, self.dma_class)
+    }
+
+    fn open_with_filter(requested_gpu: Option<usize>, filter: DeviceOpenFilter) -> Result<Self, String> {
         let cards = enumerate_cards()?;
         if cards.is_empty() {
             return Err("no valid NVIDIA GPUs reported by /dev/nvidiactl".into());
@@ -737,18 +862,55 @@ impl VoltaDevice {
                 .find(|c| c.minor as usize == i || c.index == i)
                 .cloned()
                 .ok_or_else(|| format!("GPU {i} not found"))?,
-            None => cards
-                .iter()
-                .find(|c| c.is_volta())
-                .cloned()
-                .ok_or_else(|| "no Volta GV100 GPU found (specify --gpu explicitly)".to_string())?,
+            None => match filter {
+                DeviceOpenFilter::VoltaOnly => cards
+                    .iter()
+                    .find(|c| c.is_volta())
+                    .cloned()
+                    .ok_or_else(|| "no Volta GV100 GPU found (specify --gpu explicitly)".to_string())?,
+                DeviceOpenFilter::BlackwellOnly => cards
+                    .iter()
+                    .find(|c| c.is_blackwell())
+                    .cloned()
+                    .ok_or_else(|| "no Blackwell GPU found (specify --gpu explicitly)".to_string())?,
+                DeviceOpenFilter::AnySupported => cards
+                    .iter()
+                    .find(|c| c.is_volta() || c.is_blackwell())
+                    .cloned()
+                    .ok_or_else(|| "no Volta GV100 or Blackwell GPU found".to_string())?,
+            },
         };
-        if !card.is_volta() {
-            return Err(format!(
-                "GPU {} (0x{:04x}) is not Volta GV100; refusing to run sm_70 QMDV02_02 on it",
-                card.minor, card.device_id
-            ));
-        }
+        let arch = match filter {
+            DeviceOpenFilter::VoltaOnly => {
+                if !card.is_volta() {
+                    return Err(format!(
+                        "GPU {} (0x{:04x}) is not Volta GV100; refusing to run sm_70 QMDV02_02 on it",
+                        card.minor, card.device_id
+                    ));
+                }
+                GpuArchKind::VoltaSm70
+            }
+            DeviceOpenFilter::BlackwellOnly => {
+                if !card.is_blackwell() {
+                    return Err(format!(
+                        "GPU {} (0x{:04x}) is not Blackwell; refusing to run sm_120 QMDV05_00 on it",
+                        card.minor, card.device_id
+                    ));
+                }
+                GpuArchKind::BlackwellSm120
+            }
+            DeviceOpenFilter::AnySupported => card.arch_kind().ok_or_else(|| {
+                format!(
+                    "GPU {} (0x{:04x}, {}) is neither Volta GV100 nor Blackwell",
+                    card.minor,
+                    card.device_id,
+                    card.arch_label()
+                )
+            })?,
+        };
+
+        let driver_major = detect_nv_driver_major().unwrap_or(580);
+        let r615_abi = driver_major >= 600;
 
         // 1-2. Acquire shared process-wide RM client + UVM session (enables UVA & PCIe BAR1 P2P across GPUs!)
         let session = NvSession::get_or_init()?;
@@ -786,21 +948,56 @@ impl VoltaDevice {
         };
         let h_virtmem = Self::rm_alloc_typed(fd_ctl, root, h_device, NV01_MEMORY_VIRTUAL, &mut vm_p)?;
 
-        // 6. Verify Volta hardware classes are supported on this GPU
+        // 6. Select and verify hardware classes for this GPU architecture
         let classes = Self::query_classlist(fd_ctl, root, h_device)?;
-        for &(cls, name) in &[
-            (VOLTA_USERMODE_A, "VOLTA_USERMODE_A (0xC361)"),
-            (VOLTA_CHANNEL_GPFIFO_A, "VOLTA_CHANNEL_GPFIFO_A (0xC36F)"),
-            (VOLTA_COMPUTE_A, "VOLTA_COMPUTE_A (0xC3C0)"),
-            (VOLTA_DMA_COPY_A, "VOLTA_DMA_COPY_A (0xC3B5)"),
-        ] {
-            if !classes.contains(&cls) {
-                return Err(format!("required Volta class {name} missing on GPU {}", card.minor));
-            }
-        }
+        let pick_class = |candidates: &[u32], label: &str| -> Result<u32, String> {
+            candidates
+                .iter()
+                .copied()
+                .find(|c| classes.contains(c))
+                .ok_or_else(|| {
+                    format!(
+                        "required {label} class (candidates {:x?}) missing on GPU {}",
+                        candidates, card.minor
+                    )
+                })
+        };
+        let (usermode_class, gpfifo_class, compute_class, dma_class) = match arch {
+            GpuArchKind::VoltaSm70 => (
+                pick_class(&[VOLTA_USERMODE_A], "VOLTA_USERMODE")?,
+                pick_class(&[VOLTA_CHANNEL_GPFIFO_A], "VOLTA_CHANNEL_GPFIFO")?,
+                pick_class(&[VOLTA_COMPUTE_A], "VOLTA_COMPUTE")?,
+                pick_class(&[VOLTA_DMA_COPY_A], "VOLTA_DMA_COPY")?,
+            ),
+            GpuArchKind::BlackwellSm120 => (
+                pick_class(
+                    &[HOPPER_USERMODE_A, BLACKWELL_USERMODE_A, TURING_USERMODE_A],
+                    "BLACKWELL_USERMODE",
+                )?,
+                pick_class(
+                    &[BLACKWELL_CHANNEL_GPFIFO_B, BLACKWELL_CHANNEL_GPFIFO_A],
+                    "BLACKWELL_CHANNEL_GPFIFO",
+                )?,
+                pick_class(&[BLACKWELL_COMPUTE_B, BLACKWELL_COMPUTE_A], "BLACKWELL_COMPUTE")?,
+                pick_class(&[BLACKWELL_DMA_COPY_B, BLACKWELL_DMA_COPY_A], "BLACKWELL_DMA_COPY")?,
+            ),
+        };
 
-        // 7. Allocate VOLTA_USERMODE_A (0xC361) and CPU-mmap 64 KiB MMIO doorbell page
-        let h_usermode = Self::rm_alloc_raw(fd_ctl, root, h_subdevice, VOLTA_USERMODE_A, 0, 0)?;
+        // 6b. Query SM version & SM count via NV2080_CTRL_CMD_GR_GET_INFO (non-fatal fallback)
+        let (sm_version, sm_count) = Self::query_gr_sm_info(fd_ctl, root, h_subdevice, arch);
+        let sass_version = match arch {
+            GpuArchKind::VoltaSm70 => 0x70,
+            GpuArchKind::BlackwellSm120 => {
+                if sm_version >= 0xA00 {
+                    sm_version_to_qmd_sass_version(sm_version)
+                } else {
+                    BLACKWELL_SM120_SASS_VERSION
+                }
+            }
+        };
+
+        // 7. Allocate USERMODE class and CPU-mmap 64 KiB MMIO doorbell page
+        let h_usermode = Self::rm_alloc_raw(fd_ctl, root, h_subdevice, usermode_class, 0, 0)?;
         let usermode_mmio = Self::map_to_cpu_raw(fd_ctl, root, h_device, card.minor, h_usermode, 0x10000, 0, false)?;
 
         // 7b. Request CUDA P0 max clock boost (identical to libcuda.so / Tinygrad)
@@ -854,12 +1051,20 @@ impl VoltaDevice {
             return Err(format!("UVM_REGISTER_GPU_VASPACE rmStatus=0x{:x}", reg_va.rmStatus));
         }
 
-        // 9. Allocate channel group (TSG) + async context share
-        let mut cg_p = NvChannelGroupAllocationParameters {
-            engineType: NV2080_ENGINE_TYPE_GRAPHICS,
-            ..Default::default()
+        // 9. Allocate channel group (TSG) + async context share (R615+ 28B struct on driver >= 600, R580 20B otherwise)
+        let h_chan_grp = if r615_abi {
+            let mut cg_p = NvChannelGroupAllocationParametersR615 {
+                engineType: NV2080_ENGINE_TYPE_GRAPHICS,
+                ..Default::default()
+            };
+            Self::rm_alloc_typed(fd_ctl, root, h_device, KEPLER_CHANNEL_GROUP_A, &mut cg_p)?
+        } else {
+            let mut cg_p = NvChannelGroupAllocationParameters {
+                engineType: NV2080_ENGINE_TYPE_GRAPHICS,
+                ..Default::default()
+            };
+            Self::rm_alloc_typed(fd_ctl, root, h_device, KEPLER_CHANNEL_GROUP_A, &mut cg_p)?
         };
-        let h_chan_grp = Self::rm_alloc_typed(fd_ctl, root, h_device, KEPLER_CHANNEL_GROUP_A, &mut cg_p)?;
 
         let mut cs_p = NvCtxshareAllocationParameters {
             hVASpace: h_vaspace,
@@ -890,6 +1095,16 @@ impl VoltaDevice {
             fd_dev,
             fd_uvm,
             card,
+            arch,
+            driver_major,
+            r615_abi,
+            sm_version,
+            sass_version,
+            sm_count,
+            usermode_class,
+            gpfifo_class,
+            compute_class,
+            dma_class,
             root,
             h_device,
             h_subdevice,
@@ -923,9 +1138,14 @@ impl VoltaDevice {
         };
         drop(_reg_guard);
 
-        // 10. Allocate infrastructure buffers (`4 MiB` GPFIFO holds Compute + CE_TX + CE_RX + 1024-op Batch Arena!)
+        // 10. Allocate infrastructure buffers (4 MiB on Volta; 6 MiB on Blackwell for 512B QMDs + 2 KiB cbuf0 slots)
+        let gpfifo_bytes = if arch == GpuArchKind::BlackwellSm120 {
+            6 * 1024 * 1024
+        } else {
+            4 * 1024 * 1024
+        };
         this.gpfifo_buf = this.alloc_internal(
-            4 * 1024 * 1024,
+            gpfifo_bytes,
             false, // VRAM
             false, // cpu_cached (BAR1 WC below)
             true,  // contiguous
@@ -937,9 +1157,10 @@ impl VoltaDevice {
         this.sem_buf = this.alloc_internal(4096, true, false, false, true, 0)?;
         this.sem_buf.as_mut_slice().fill(0);
 
-        // 11. Create Compute (0xC3C0) + Dual Dedicated Async Copy Engine channels (COPY2 TX & COPY3 RX!)
-        // Dedicated Async CE channels overlap 100% with VOLTA_COMPUTE_A AND unlock 23 GB/s bidirectional PCIe Gen3 x16!
-        this.compute_ch = this.create_channel(0, VOLTA_COMPUTE_A)?;
+        // 11. Create Compute + Dual Dedicated Async Copy Engine channels (COPY2 TX & COPY3 RX!)
+        let comp_cls = this.compute_class;
+        let dma_cls = this.dma_class;
+        this.compute_ch = this.create_channel(0, comp_cls)?;
         let debug_ce = std::env::var("VOLTA_DEBUG_CE").is_ok();
         let mut ce_chs: Vec<ChannelState> = Vec::with_capacity(2);
         for &eng in &[
@@ -973,17 +1194,82 @@ impl VoltaDevice {
             }
         } else {
             // Graceful fallback to GRCE inside GR TSG on GPUs without dedicated async CE
-            this.copy_ch = this.create_channel(0x10_0000, VOLTA_DMA_COPY_A)?;
+            this.copy_ch = this.create_channel(0x10_0000, dma_cls)?;
         }
 
         // 12. Schedule GR TSG in hardware
         let mut sched = Nva06fCtrlGpfifoScheduleParams { bEnable: 1, bSkipSubmit: 0, bSkipEnable: 0 };
         Self::rm_control_raw(this.fd_ctl, this.root, this.h_chan_grp, NVA06C_CTRL_CMD_GPFIFO_SCHEDULE, &mut sched)?;
 
-        // 13. Initialize subchannel 1 (VOLTA_COMPUTE_A) and subchannel 4 (VOLTA_DMA_COPY_A on CE1/CE2)
+        // 13. Initialize subchannel 1 (compute class) and subchannel 4 (DMA copy class)
         this.init_engines()?;
 
         Ok(this)
+    }
+
+    fn query_gr_sm_info(fd_ctl: i32, root: u32, h_subdevice: u32, arch: GpuArchKind) -> (u32, u32) {
+        let fallback_sm_ver = match arch {
+            GpuArchKind::VoltaSm70 => 0x700,
+            GpuArchKind::BlackwellSm120 => 0xA04,
+        };
+        let fallback_sms = match arch {
+            GpuArchKind::VoltaSm70 => 80,
+            GpuArchKind::BlackwellSm120 => 84,
+        };
+        let mut infos = [
+            Nv2080CtrlGrInfo { index: NV0080_CTRL_GR_INFO_INDEX_SM_VERSION, data: 0 },
+            Nv2080CtrlGrInfo { index: NV0080_CTRL_GR_INFO_INDEX_SHADER_PIPE_COUNT, data: 0 },
+            Nv2080CtrlGrInfo { index: NV0080_CTRL_GR_INFO_INDEX_SHADER_PIPE_SUB_COUNT, data: 0 },
+            Nv2080CtrlGrInfo { index: NV0080_CTRL_GR_INFO_INDEX_LITTER_NUM_SM_PER_TPC, data: 0 },
+        ];
+        let mut p = Nv2080CtrlGrGetInfoParams {
+            grInfoListSize: infos.len() as u32,
+            _pad: 0,
+            grInfoList: infos.as_mut_ptr() as u64,
+            grRouteInfo: Nv0080CtrlGrRouteInfo::default(),
+        };
+        if Self::rm_control_raw(fd_ctl, root, h_subdevice, NV2080_CTRL_CMD_GR_GET_INFO, &mut p).is_err() {
+            return (fallback_sm_ver, fallback_sms);
+        }
+        let sm_ver = if infos[0].data != 0 { infos[0].data } else { fallback_sm_ver };
+        let tpcs = infos[2].data;
+        let sm_per_tpc = infos[3].data.max(2);
+        let sms = if tpcs != 0 {
+            tpcs.saturating_mul(sm_per_tpc)
+        } else if infos[1].data != 0 {
+            infos[1].data
+        } else {
+            fallback_sms
+        };
+        (sm_ver, sms)
+    }
+
+    /// Query live GPU VRAM capacity and free heap bytes directly via RM `NV2080_CTRL_CMD_FB_GET_INFO`
+    /// (`0x20801301`, ZERO `libcuda.so` / ZERO `nvidia-smi`).
+    /// Returns `(total_bytes, free_bytes)`.
+    pub fn query_vram_bytes(&self) -> Result<(u64, u64), String> {
+        let mut infos = [
+            Nv2080CtrlGrInfo { index: NV2080_CTRL_FB_INFO_INDEX_HEAP_SIZE, data: 0 },
+            Nv2080CtrlGrInfo { index: NV2080_CTRL_FB_INFO_INDEX_HEAP_FREE, data: 0 },
+            Nv2080CtrlGrInfo { index: NV2080_CTRL_FB_INFO_INDEX_RAM_SIZE, data: 0 },
+        ];
+        let mut p = Nv2080CtrlFbGetInfoParams {
+            fbInfoListSize: infos.len() as u32,
+            _pad: 0,
+            fbInfoList: infos.as_mut_ptr() as u64,
+        };
+        Self::rm_control_raw(
+            self.fd_ctl,
+            self.root,
+            self.h_subdevice,
+            NV2080_CTRL_CMD_FB_GET_INFO,
+            &mut p,
+        )?;
+        let heap_total = (infos[0].data as u64) * 1024;
+        let heap_free = (infos[1].data as u64) * 1024;
+        let ram_total = (infos[2].data as u64) * 1024;
+        let total = if heap_total > 0 { heap_total } else { ram_total.max(self.card.fb_mib * 1024 * 1024) };
+        Ok((total, heap_free.min(total)))
     }
 
     fn new_gpu_fd(fd_ctl: i32, minor: u32) -> Result<i32, String> {
@@ -1568,29 +1854,64 @@ impl VoltaDevice {
         self.copy_ch2.is_some()
     }
 
+    fn alloc_gpfifo_channel(
+        &self,
+        parent: u32,
+        offset: usize,
+        userd_off: usize,
+        h_ctxshare: u32,
+        h_vaspace: u32,
+        engine_type: u32,
+    ) -> Result<u32, String> {
+        if self.r615_abi {
+            let mut cp = NvChannelAllocParamsR615 {
+                hObjectError: self.notifier_buf.handle,
+                hObjectBuffer: self.gpfifo_buf.handle,
+                gpFifoOffset: self.gpfifo_buf.gpu_va + (offset as u64),
+                gpFifoEntries: GPFIFO_ENTRIES,
+                hContextShare: h_ctxshare,
+                hVASpace: h_vaspace,
+                engineType: engine_type,
+                ..Default::default()
+            };
+            cp.hUserdMemory[0] = self.gpfifo_buf.handle;
+            cp.userdOffset[0] = userd_off as u64;
+            Self::rm_alloc_typed(self.fd_ctl, self.root, parent, self.gpfifo_class, &mut cp)
+        } else {
+            let mut cp = NvChannelAllocParams {
+                hObjectError: self.notifier_buf.handle,
+                hObjectBuffer: self.gpfifo_buf.handle,
+                gpFifoOffset: self.gpfifo_buf.gpu_va + (offset as u64),
+                gpFifoEntries: GPFIFO_ENTRIES,
+                hContextShare: h_ctxshare,
+                hVASpace: h_vaspace,
+                engineType: engine_type,
+                ..Default::default()
+            };
+            cp.hUserdMemory[0] = self.gpfifo_buf.handle;
+            cp.userdOffset[0] = userd_off as u64;
+            Self::rm_alloc_typed(self.fd_ctl, self.root, parent, self.gpfifo_class, &mut cp)
+        }
+    }
+
     /// Create an independent hardware Async Copy Engine channel (`NV2080_ENGINE_TYPE_COPY2..COPY5`).
-    /// Per NVIDIA RM `kernel_channel.c`, allocating `VOLTA_CHANNEL_GPFIFO_A` directly under `h_device`
+    /// Per NVIDIA RM `kernel_channel.c`, allocating the GPFIFO channel directly under `h_device`
     /// with `hVASpace` + `engineType` automatically creates an isolated internal CE TSG!
     fn create_async_ce_channel(&mut self, offset: usize, engine_type: u32) -> Result<ChannelState, String> {
         let ring_bytes = (GPFIFO_ENTRIES as usize) * 8;
         let userd_off = offset + ring_bytes;
         let pb_off = offset + 0x10000;
 
-        let mut cp = NvChannelAllocParams {
-            hObjectError: self.notifier_buf.handle,
-            hObjectBuffer: self.gpfifo_buf.handle,
-            gpFifoOffset: self.gpfifo_buf.gpu_va + (offset as u64),
-            gpFifoEntries: GPFIFO_ENTRIES,
-            hVASpace: self.h_vaspace,
-            engineType: engine_type,
-            ..Default::default()
-        };
-        cp.hUserdMemory[0] = self.gpfifo_buf.handle;
-        cp.userdOffset[0] = userd_off as u64;
-
-        let h_chan = Self::rm_alloc_typed(self.fd_ctl, self.root, self.h_device, VOLTA_CHANNEL_GPFIFO_A, &mut cp)?;
+        let h_chan = self.alloc_gpfifo_channel(
+            self.h_device,
+            offset,
+            userd_off,
+            0,
+            self.h_vaspace,
+            engine_type,
+        )?;
         let mut ce_p = Nvb0b5AllocationParameters { version: 1, engineType: engine_type };
-        let h_obj = Self::rm_alloc_typed(self.fd_ctl, self.root, h_chan, VOLTA_DMA_COPY_A, &mut ce_p)?;
+        let h_obj = Self::rm_alloc_typed(self.fd_ctl, self.root, h_chan, self.dma_class, &mut ce_p)?;
 
         let mut tok = Nvc36fCtrlGpfifoGetWorkSubmitTokenParams { workSubmitToken: u32::MAX };
         Self::rm_control_raw(
@@ -1640,18 +1961,14 @@ impl VoltaDevice {
         let userd_off = offset + ring_bytes;
         let pb_off = offset + 0x10000;
 
-        let mut cp = NvChannelAllocParams {
-            hObjectError: self.notifier_buf.handle,
-            hObjectBuffer: self.gpfifo_buf.handle,
-            gpFifoOffset: self.gpfifo_buf.gpu_va + (offset as u64),
-            gpFifoEntries: GPFIFO_ENTRIES,
-            hContextShare: self.h_ctxshare,
-            ..Default::default()
-        };
-        cp.hUserdMemory[0] = self.gpfifo_buf.handle;
-        cp.userdOffset[0] = userd_off as u64;
-
-        let h_chan = Self::rm_alloc_typed(self.fd_ctl, self.root, self.h_chan_grp, VOLTA_CHANNEL_GPFIFO_A, &mut cp)?;
+        let h_chan = self.alloc_gpfifo_channel(
+            self.h_chan_grp,
+            offset,
+            userd_off,
+            self.h_ctxshare,
+            0,
+            0,
+        )?;
         let h_obj = Self::rm_alloc_raw(self.fd_ctl, self.root, h_chan, engine_class, 0, 0)?;
 
         let mut tok = Nvc36fCtrlGpfifoGetWorkSubmitTokenParams { workSubmitToken: u32::MAX };
@@ -1768,12 +2085,13 @@ impl VoltaDevice {
     }
 
     fn init_engines(&mut self) -> Result<(), String> {
-        // Compute engine (subchannel 1 = VOLTA_COMPUTE_A)
+        // Compute engine (subchannel 1 = VOLTA_COMPUTE_A / BLACKWELL_COMPUTE_B)
         let seq = self.next_sem_val();
         let lmem_va = self.local_mem.gpu_va;
-        let lmem_per_tpc: u64 = 0x40000; // 256 KiB per TPC (40 TPCs -> 10 MiB < 16 MiB)
+        // 128 KiB per TPC fits up to 128 TPCs inside the 16 MiB local_mem backing buffer (256 KiB on Volta 40 TPCs)
+        let lmem_per_tpc: u64 = if self.is_blackwell() { 0x20000 } else { 0x40000 };
         let mut pb = Vec::with_capacity(64);
-        push_mthd(&mut pb, 1, NVC3C0_SET_OBJECT, &[VOLTA_COMPUTE_A]);
+        push_mthd(&mut pb, 1, NVC3C0_SET_OBJECT, &[self.compute_class]);
         push_mthd(
             &mut pb,
             1,
@@ -1803,10 +2121,10 @@ impl VoltaDevice {
         Self::submit_pushbuffer(self.usermode_mmio, &mut self.compute_ch, &pb);
         self.wait_sem(0, seq, &self.compute_ch)?;
 
-        // DMA Copy engine 1 (subchannel 4 = VOLTA_DMA_COPY_A)
+        // DMA Copy engine 1 (subchannel 4 = VOLTA_DMA_COPY_A / BLACKWELL_DMA_COPY_B)
         let seq2 = self.next_sem_val();
         let mut pb2 = Vec::with_capacity(32);
-        push_mthd(&mut pb2, 4, NVC3B5_SET_OBJECT, &[VOLTA_DMA_COPY_A]);
+        push_mthd(&mut pb2, 4, NVC3B5_SET_OBJECT, &[self.dma_class]);
         push_host_sem_release(&mut pb2, self.sem_buf.gpu_va + 32, seq2, true);
         Self::submit_pushbuffer(self.usermode_mmio, &mut self.copy_ch, &pb2);
         self.wait_sem(32, seq2, &self.copy_ch)?;
@@ -1815,7 +2133,7 @@ impl VoltaDevice {
         if self.copy_ch2.is_some() {
             let seq3 = self.next_sem_val();
             let mut pb3 = Vec::with_capacity(32);
-            push_mthd(&mut pb3, 4, NVC3B5_SET_OBJECT, &[VOLTA_DMA_COPY_A]);
+            push_mthd(&mut pb3, 4, NVC3B5_SET_OBJECT, &[self.dma_class]);
             push_host_sem_release(&mut pb3, self.sem_buf.gpu_va + 96, seq3, true);
             if let Some(ref mut ch2) = self.copy_ch2 {
                 Self::submit_pushbuffer(self.usermode_mmio, ch2, &pb3);
@@ -2053,74 +2371,245 @@ impl VoltaDevice {
         self.launch_batch_fast_async_noreplay(ops)
     }
 
-    /// Direct rotating ring-buffer `launch_batch_fast_async` (every QMD dispatched via `SEND_SIGNALING_PCAS_B(0x3)`).
+    /// Architecture-aware QMD/cbuf0 stride & arena offsets inside `gpfifo_buf`.
+    #[inline]
+    fn qmd_stride(&self) -> usize {
+        if self.is_blackwell() { 512 } else { 256 }
+    }
+
+    #[inline]
+    fn batch_qmd_base(&self) -> usize {
+        if self.is_blackwell() { BW_BATCH_QMD_OFFSET } else { BATCH_QMD_OFFSET }
+    }
+
+    #[inline]
+    fn batch_cbuf_base(&self) -> usize {
+        if self.is_blackwell() { BW_BATCH_CBUF_OFFSET } else { BATCH_CBUF_OFFSET }
+    }
+
+    #[inline]
+    fn batch_cbuf_stride(&self) -> usize {
+        if self.is_blackwell() { BW_BATCH_CBUF_STRIDE } else { 512 }
+    }
+
+    #[inline]
+    fn cbuf_param_offset(&self) -> usize {
+        if self.is_blackwell() { 0x380 } else { 0x160 }
+    }
+
+    /// Write architecture-specific Constant Buffer 0 header + kernel parameters into WC VRAM.
+    /// Returns the 256-byte-aligned constant buffer size to program into the QMD.
+    fn write_cbuf0_slot(
+        &self,
+        dst_ptr: *mut u8,
+        slot_cap: usize,
+        grid: (u32, u16, u16),
+        block: (u16, u16, u16),
+        params: &[u8],
+    ) -> u32 {
+        let param_off = self.cbuf_param_offset();
+        let cbuf_size = (param_off + params.len() + 0xFF) & !0xFF;
+        assert!(
+            cbuf_size <= slot_cap,
+            "cbuf0 size {cbuf_size} exceeds slot capacity {slot_cap} (params len={})",
+            params.len()
+        );
+        let mut buf = [0u8; BW_BATCH_CBUF_STRIDE];
+        debug_assert!(cbuf_size <= buf.len());
+        if self.is_blackwell() {
+            // Blackwell sm_120 cbuf0 driver header:
+            //   0x2F0..0x2F8: SHARED_MEM_WINDOW
+            //   0x2F8..0x300: LOCAL_MEM_WINDOW
+            //   0x360..0x378: block_x/y/z, grid_x/y/z
+            //   0x37C..0x380: stack pointer 0x00FF_FDC0
+            //   0x380+      : kernel parameters
+            buf[0x2F0..0x2F8].copy_from_slice(&SHARED_MEM_WINDOW.to_le_bytes());
+            buf[0x2F8..0x300].copy_from_slice(&LOCAL_MEM_WINDOW.to_le_bytes());
+            buf[0x360..0x364].copy_from_slice(&(block.0 as u32).to_le_bytes());
+            buf[0x364..0x368].copy_from_slice(&(block.1 as u32).to_le_bytes());
+            buf[0x368..0x36C].copy_from_slice(&(block.2 as u32).to_le_bytes());
+            buf[0x36C..0x370].copy_from_slice(&grid.0.to_le_bytes());
+            buf[0x370..0x374].copy_from_slice(&(grid.1 as u32).to_le_bytes());
+            buf[0x374..0x378].copy_from_slice(&(grid.2 as u32).to_le_bytes());
+            buf[0x37C..0x380].copy_from_slice(&0x00FF_FDC0u32.to_le_bytes());
+        } else {
+            // Volta sm_70 cbuf0 driver header (0x00..0x30), kernel params at 0x160+
+            buf[0x00..0x04].copy_from_slice(&(block.0 as u32).to_le_bytes());
+            buf[0x04..0x08].copy_from_slice(&(block.1 as u32).to_le_bytes());
+            buf[0x08..0x0C].copy_from_slice(&(block.2 as u32).to_le_bytes());
+            buf[0x0C..0x10].copy_from_slice(&grid.0.to_le_bytes());
+            buf[0x10..0x14].copy_from_slice(&(grid.1 as u32).to_le_bytes());
+            buf[0x14..0x18].copy_from_slice(&(grid.2 as u32).to_le_bytes());
+            buf[0x18..0x20].copy_from_slice(&SHARED_MEM_WINDOW.to_le_bytes());
+            buf[0x20..0x28].copy_from_slice(&LOCAL_MEM_WINDOW.to_le_bytes());
+            buf[0x28..0x30].copy_from_slice(&0x0000_0000_00FF_FDC0u64.to_le_bytes());
+        }
+        buf[param_off..param_off + params.len()].copy_from_slice(params);
+        unsafe {
+            ptr::copy_nonoverlapping(buf.as_ptr(), dst_ptr, cbuf_size);
+        }
+        cbuf_size as u32
+    }
+
+    /// Write architecture-specific QMD (`QmdV02_02` on Volta or `QmdV05_00` on Blackwell) into WC VRAM.
+    #[allow(clippy::too_many_arguments)]
+    fn write_qmd_slot(
+        &self,
+        dst_ptr: *mut u8,
+        prog_va: u64,
+        const2_va: Option<(u64, u32)>,
+        regs: u32,
+        barriers: u32,
+        smem_bytes: u32,
+        slm_bytes: u32,
+        grid: (u32, u16, u16),
+        block: (u16, u16, u16),
+        cbuf0_va: u64,
+        cbuf0_size: u32,
+        clear_cache_inv: bool,
+        inv_data_only: bool,
+        dep_qmd_va: Option<u64>,
+    ) {
+        let threads = (block.0 as u32) * (block.1 as u32) * (block.2 as u32);
+        if self.is_blackwell() {
+            let mut qmd = QmdV05_00::new(self.sass_version);
+            qmd.set_grid(grid.0, grid.1, grid.2);
+            qmd.set_block(block.0, block.1, block.2);
+            qmd.set_program_addr(prog_va, 4096);
+            qmd.set_resources(regs, barriers, smem_bytes, slm_bytes, threads);
+            qmd.set_cbuf(0, cbuf0_va, cbuf0_size);
+            if let Some((c2_va, c2_sz)) = const2_va {
+                qmd.set_cbuf(2, c2_va, c2_sz);
+            }
+            if clear_cache_inv {
+                qmd.clear_cache_invalidates();
+            }
+            if inv_data_only {
+                qmd.set_invalidate_shader_data_cache(true);
+            }
+            if let Some(next_va) = dep_qmd_va {
+                qmd.set_dependent_qmd(next_va);
+            }
+            unsafe {
+                ptr::copy_nonoverlapping(qmd.as_bytes().as_ptr(), dst_ptr, 384);
+            }
+        } else {
+            let mut qmd = QmdV02_02::new();
+            qmd.set_grid(grid.0, grid.1, grid.2);
+            qmd.set_block(block.0, block.1, block.2);
+            qmd.set_program_addr(prog_va);
+            qmd.set_resources(regs, barriers, smem_bytes, slm_bytes, threads);
+            qmd.set_cbuf(0, cbuf0_va, cbuf0_size);
+            if let Some((c2_va, c2_sz)) = const2_va {
+                qmd.set_cbuf(2, c2_va, c2_sz);
+            }
+            if clear_cache_inv {
+                qmd.clear_cache_invalidates();
+            }
+            if inv_data_only {
+                qmd.set_invalidate_shader_data_cache(true);
+            }
+            if let Some(next_va) = dep_qmd_va {
+                qmd.set_dependent_qmd(next_va);
+            }
+            unsafe {
+                ptr::copy_nonoverlapping(qmd.as_bytes().as_ptr(), dst_ptr, 256);
+            }
+        }
+    }
+
+    /// Emit `SEND_PCAS_A` + architecture-appropriate `SEND_SIGNALING_PCAS[2]_B`.
+    #[inline]
+    fn emit_pcas(&self, pb: &mut Vec<u32>, qmd_va: u64, _invalidate: bool) {
+        assert!(qmd_va < (1u64 << 40), "QMD VA must fit in 40 bits (SEND_PCAS_A is 32-bit >>8)");
+        push_mthd(pb, 1, NVC3C0_SEND_PCAS_A, &[(qmd_va >> 8) as u32]);
+        if self.is_blackwell() {
+            push_mthd(
+                pb,
+                1,
+                NVC6C0_SEND_SIGNALING_PCAS2_B,
+                &[NVC6C0_SEND_SIGNALING_PCAS2_B_PREFETCH_SCHEDULE],
+            );
+        } else {
+            push_mthd(pb, 1, NVC3C0_SEND_SIGNALING_PCAS_B, &[0x3]);
+        }
+    }
+
+    /// Emit host-channel `SYS_MEMBAR` (`MEM_OP_D = 5<<27` on Volta `0xC36F`; on Blackwell `0xCA6F`
+    /// `OPERATION_MEMBAR=5` was removed and `QmdV05_00::CWD_MEMBAR_TYPE=L1_SYSMEMBAR` + `SEM_EXECUTE(RELEASE_WFI)`
+    /// already orders global/sysmem visibility).
+    #[inline]
+    fn emit_sys_membar(&self, pb: &mut Vec<u32>) {
+        if !self.is_blackwell() {
+            push_mthd(pb, 0, NVC36F_MEM_OP_A, &[0, 0, 0, 5u32 << 27]);
+        }
+    }
+
+    /// Direct rotating ring-buffer `launch_batch_fast_async` (every QMD dispatched via `SEND_SIGNALING_PCAS[2]_B`).
     pub fn launch_batch_fast_async_noreplay(&mut self, ops: &[BatchOp<'_>]) -> u32 {
         let n_ops = ops.len();
         assert!(n_ops > 0 && n_ops <= BATCH_MAX_OPS, "batch len must be 1..=1024");
-        if self.batch_slot_cursor + n_ops > BATCH_MAX_OPS {
+        let wrapped = self.batch_slot_cursor + n_ops > BATCH_MAX_OPS;
+        if wrapped {
             self.batch_slot_cursor = 0;
         }
         let base_slot = self.batch_slot_cursor;
         self.batch_slot_cursor += n_ops;
 
-        let mut cbuf0 = [0u8; 512];
-        cbuf0[0x18..0x20].copy_from_slice(&SHARED_MEM_WINDOW.to_le_bytes());
-        cbuf0[0x20..0x28].copy_from_slice(&LOCAL_MEM_WINDOW.to_le_bytes());
-        cbuf0[0x28..0x30].copy_from_slice(&0x0000_0000_00FF_FDC0u64.to_le_bytes());
+        let qmd_stride = self.qmd_stride();
+        let qmd_base = self.batch_qmd_base();
+        let cbuf_base = self.batch_cbuf_base();
+        let cbuf_stride = self.batch_cbuf_stride();
 
         for (i, op) in ops.iter().enumerate() {
-            assert!(op.params.len() <= 0xA0, "batch kernel params > 160 B");
             let slot = base_slot + i;
-            let cbuf_off = BATCH_CBUF_OFFSET + slot * 512;
+            let cbuf_off = cbuf_base + slot * cbuf_stride;
             let cbuf_va = self.gpfifo_buf.gpu_va + cbuf_off as u64;
-            let cbuf_size = ((0x160 + op.params.len() + 0xFF) & !0xFF) as u32;
-            cbuf0[0x00..0x04].copy_from_slice(&(op.block.0 as u32).to_le_bytes());
-            cbuf0[0x04..0x08].copy_from_slice(&(op.block.1 as u32).to_le_bytes());
-            cbuf0[0x08..0x0C].copy_from_slice(&(op.block.2 as u32).to_le_bytes());
-            cbuf0[0x0C..0x10].copy_from_slice(&op.grid.0.to_le_bytes());
-            cbuf0[0x10..0x14].copy_from_slice(&(op.grid.1 as u32).to_le_bytes());
-            cbuf0[0x14..0x18].copy_from_slice(&(op.grid.2 as u32).to_le_bytes());
-            cbuf0[0x160..0x160 + op.params.len()].copy_from_slice(op.params);
-            unsafe {
-                ptr::copy_nonoverlapping(
-                    cbuf0.as_ptr(),
-                    self.gpfifo_buf.cpu_ptr.add(cbuf_off),
-                    cbuf_size as usize,
-                );
-            }
-
-            let threads = (op.block.0 as u32) * (op.block.1 as u32) * (op.block.2 as u32);
-            let mut qmd = QmdV02_02::new();
-            qmd.set_grid(op.grid.0, op.grid.1, op.grid.2);
-            qmd.set_block(op.block.0, op.block.1, op.block.2);
-            qmd.set_program_addr(op.prog_va);
-            qmd.set_resources(op.regs, op.barriers, op.smem_bytes, op.slm_bytes, threads);
-            qmd.set_cbuf(0, cbuf_va, cbuf_size);
-            if let Some((c2_va, c2_sz)) = op.const2_va {
-                qmd.set_cbuf(2, c2_va, c2_sz);
-            }
-            qmd.clear_cache_invalidates();
-            let qmd_off = BATCH_QMD_OFFSET + slot * 256;
-            unsafe {
-                ptr::copy_nonoverlapping(qmd.as_bytes().as_ptr(), self.gpfifo_buf.cpu_ptr.add(qmd_off), 256);
-            }
+            let cbuf_size = self.write_cbuf0_slot(
+                unsafe { self.gpfifo_buf.cpu_ptr.add(cbuf_off) },
+                cbuf_stride,
+                op.grid,
+                op.block,
+                op.params,
+            );
+            let qmd_off = qmd_base + slot * qmd_stride;
+            self.write_qmd_slot(
+                unsafe { self.gpfifo_buf.cpu_ptr.add(qmd_off) },
+                op.prog_va,
+                op.const2_va,
+                op.regs,
+                op.barriers,
+                op.smem_bytes,
+                op.slm_bytes,
+                op.grid,
+                op.block,
+                cbuf_va,
+                cbuf_size,
+                true,
+                false,
+                None,
+            );
         }
 
         let seq_end = self.next_sem_val();
         let sem_end_off = 160usize;
         let mut pb = Vec::with_capacity(32 + ops.len() * 8);
-        push_mthd(&mut pb, 1, NVC3C0_INVALIDATE_SHADER_CACHES_NO_WFI, &[1u32 << 4]);
+        let inv_mask = if wrapped || self.is_blackwell() {
+            (1u32 << 4) | (1u32 << 12)
+        } else {
+            1u32 << 4
+        };
+        push_mthd(&mut pb, 1, NVC3C0_INVALIDATE_SHADER_CACHES_NO_WFI, &[inv_mask]);
         for (i, op) in ops.iter().enumerate() {
             if i > 0 && op.wait_before {
                 push_mthd(&mut pb, 1, NVC3C0_WAIT_FOR_IDLE, &[0]);
                 push_mthd(&mut pb, 1, NVC3C0_INVALIDATE_SHADER_CACHES_NO_WFI, &[1u32 << 4]);
             }
-            let qmd_va = self.gpfifo_buf.gpu_va + (BATCH_QMD_OFFSET + (base_slot + i) * 256) as u64;
-            push_mthd(&mut pb, 1, NVC3C0_SEND_PCAS_A, &[(qmd_va >> 8) as u32]);
-            push_mthd(&mut pb, 1, NVC3C0_SEND_SIGNALING_PCAS_B, &[0x3]);
+            let qmd_va = self.gpfifo_buf.gpu_va + (qmd_base + (base_slot + i) * qmd_stride) as u64;
+            self.emit_pcas(&mut pb, qmd_va, true);
         }
         push_mthd(&mut pb, 1, NVC3C0_WAIT_FOR_IDLE, &[0]);
-        push_mthd(&mut pb, 0, NVC36F_MEM_OP_A, &[0, 0, 0, 5u32 << 27]);
+        self.emit_sys_membar(&mut pb);
         let sem_va = self.sem_buf.gpu_va + sem_end_off as u64;
         push_mthd(
             &mut pb,
@@ -2157,78 +2646,72 @@ impl VoltaDevice {
         self.launch_steps_fast_async_noreplay(steps)
     }
 
-    /// Direct rotating ring-buffer `launch_steps_fast_async` (every QMD dispatched via `SEND_SIGNALING_PCAS_B(0x3)`).
+    /// Direct rotating ring-buffer `launch_steps_fast_async` (every QMD dispatched via `SEND_SIGNALING_PCAS[2]_B`).
     pub fn launch_steps_fast_async_noreplay(&mut self, steps: &[BatchStep<'_>]) -> u32 {
         assert!(!steps.is_empty(), "BatchStep stream cannot be empty");
         let n_ops = steps.iter().filter(|s| matches!(s, BatchStep::Op(_))).count();
         assert!(n_ops <= BATCH_MAX_OPS, "BatchStep op count > 1024");
-        if self.batch_slot_cursor + n_ops > BATCH_MAX_OPS {
+        let wrapped = self.batch_slot_cursor + n_ops > BATCH_MAX_OPS;
+        if wrapped {
             self.batch_slot_cursor = 0;
         }
         let base_slot = self.batch_slot_cursor;
         self.batch_slot_cursor += n_ops;
 
-        let mut cbuf0 = [0u8; 512];
-        cbuf0[0x18..0x20].copy_from_slice(&SHARED_MEM_WINDOW.to_le_bytes());
-        cbuf0[0x20..0x28].copy_from_slice(&LOCAL_MEM_WINDOW.to_le_bytes());
-        cbuf0[0x28..0x30].copy_from_slice(&0x0000_0000_00FF_FDC0u64.to_le_bytes());
+        let qmd_stride = self.qmd_stride();
+        let qmd_base = self.batch_qmd_base();
+        let cbuf_base = self.batch_cbuf_base();
+        let cbuf_stride = self.batch_cbuf_stride();
 
         let mut pb = Vec::with_capacity(48 + steps.len() * 10);
-        push_mthd(&mut pb, 1, NVC3C0_INVALIDATE_SHADER_CACHES_NO_WFI, &[1u32 << 4]);
+        let inv_mask = if wrapped || self.is_blackwell() {
+            (1u32 << 4) | (1u32 << 12)
+        } else {
+            1u32 << 4
+        };
+        push_mthd(&mut pb, 1, NVC3C0_INVALIDATE_SHADER_CACHES_NO_WFI, &[inv_mask]);
         let mut op_idx = 0usize;
         for step in steps {
             match step {
                 BatchStep::Op(op) => {
-                    assert!(op.params.len() <= 0xA0, "batch kernel params > 160 B");
                     let slot = base_slot + op_idx;
-                    let cbuf_off = BATCH_CBUF_OFFSET + slot * 512;
+                    let cbuf_off = cbuf_base + slot * cbuf_stride;
                     let cbuf_va = self.gpfifo_buf.gpu_va + cbuf_off as u64;
-                    let cbuf_size = ((0x160 + op.params.len() + 0xFF) & !0xFF) as u32;
-                    cbuf0[0x00..0x04].copy_from_slice(&(op.block.0 as u32).to_le_bytes());
-                    cbuf0[0x04..0x08].copy_from_slice(&(op.block.1 as u32).to_le_bytes());
-                    cbuf0[0x08..0x0C].copy_from_slice(&(op.block.2 as u32).to_le_bytes());
-                    cbuf0[0x0C..0x10].copy_from_slice(&op.grid.0.to_le_bytes());
-                    cbuf0[0x10..0x14].copy_from_slice(&(op.grid.1 as u32).to_le_bytes());
-                    cbuf0[0x14..0x18].copy_from_slice(&(op.grid.2 as u32).to_le_bytes());
-                    cbuf0[0x160..0x160 + op.params.len()].copy_from_slice(op.params);
-                    unsafe {
-                        ptr::copy_nonoverlapping(
-                            cbuf0.as_ptr(),
-                            self.gpfifo_buf.cpu_ptr.add(cbuf_off),
-                            cbuf_size as usize,
-                        );
-                    }
-                    let threads = (op.block.0 as u32) * (op.block.1 as u32) * (op.block.2 as u32);
-                    let mut qmd = QmdV02_02::new();
-                    qmd.set_grid(op.grid.0, op.grid.1, op.grid.2);
-                    qmd.set_block(op.block.0, op.block.1, op.block.2);
-                    qmd.set_program_addr(op.prog_va);
-                    qmd.set_resources(op.regs, op.barriers, op.smem_bytes, op.slm_bytes, threads);
-                    qmd.set_cbuf(0, cbuf_va, cbuf_size);
-                    if let Some((c2_va, c2_sz)) = op.const2_va {
-                        qmd.set_cbuf(2, c2_va, c2_sz);
-                    }
-                    qmd.clear_cache_invalidates();
-                    let qmd_off = BATCH_QMD_OFFSET + slot * 256;
-                    unsafe {
-                        ptr::copy_nonoverlapping(
-                            qmd.as_bytes().as_ptr(),
-                            self.gpfifo_buf.cpu_ptr.add(qmd_off),
-                            256,
-                        );
-                    }
+                    let cbuf_size = self.write_cbuf0_slot(
+                        unsafe { self.gpfifo_buf.cpu_ptr.add(cbuf_off) },
+                        cbuf_stride,
+                        op.grid,
+                        op.block,
+                        op.params,
+                    );
+                    let qmd_off = qmd_base + slot * qmd_stride;
+                    self.write_qmd_slot(
+                        unsafe { self.gpfifo_buf.cpu_ptr.add(qmd_off) },
+                        op.prog_va,
+                        op.const2_va,
+                        op.regs,
+                        op.barriers,
+                        op.smem_bytes,
+                        op.slm_bytes,
+                        op.grid,
+                        op.block,
+                        cbuf_va,
+                        cbuf_size,
+                        true,
+                        false,
+                        None,
+                    );
                     if op_idx > 0 && op.wait_before {
                         push_mthd(&mut pb, 1, NVC3C0_WAIT_FOR_IDLE, &[0]);
                         push_mthd(&mut pb, 1, NVC3C0_INVALIDATE_SHADER_CACHES_NO_WFI, &[1u32 << 4]);
                     }
                     let qmd_va = self.gpfifo_buf.gpu_va + qmd_off as u64;
-                    push_mthd(&mut pb, 1, NVC3C0_SEND_PCAS_A, &[(qmd_va >> 8) as u32]);
-                    push_mthd(&mut pb, 1, NVC3C0_SEND_SIGNALING_PCAS_B, &[0x3]);
+                    self.emit_pcas(&mut pb, qmd_va, true);
                     op_idx += 1;
                 }
                 BatchStep::SysMembar => {
                     push_mthd(&mut pb, 1, NVC3C0_WAIT_FOR_IDLE, &[0]);
-                    push_mthd(&mut pb, 0, NVC36F_MEM_OP_A, &[0, 0, 0, 5u32 << 27]);
+                    self.emit_sys_membar(&mut pb);
                 }
                 BatchStep::SemRelease { va, val } => {
                     assert!(*va < (1u64 << 40), "Volta PBDMA SemRelease VA must be < 40 bits");
@@ -2268,7 +2751,7 @@ impl VoltaDevice {
         let seq_end = self.next_sem_val();
         let sem_end_off = 160usize;
         push_mthd(&mut pb, 1, NVC3C0_WAIT_FOR_IDLE, &[0]);
-        push_mthd(&mut pb, 0, NVC36F_MEM_OP_A, &[0, 0, 0, 5u32 << 27]);
+        self.emit_sys_membar(&mut pb);
         let sem_va = self.sem_buf.gpu_va + sem_end_off as u64;
         push_mthd(
             &mut pb,
@@ -2447,9 +2930,11 @@ impl VoltaDevice {
             }
 
             // Reserve space in WC `replay_buf` for 2 parity banks:
-            //   Per bank: `[n_ops * 256 B QMDs | n_ops * 512 B cbuf0 | pushbuffer aligned to 256 B]`
-            let qmd_bytes = n_ops * 256;
-            let cbuf_bytes = n_ops * 512;
+            //   Per bank: `[n_ops * qmd_stride QMDs | n_ops * cbuf_stride cbuf0 | pushbuffer aligned to 256 B]`
+            let qmd_stride = self.qmd_stride();
+            let replay_cbuf_stride = if self.is_blackwell() { BW_REPLAY_CBUF_STRIDE } else { 512 };
+            let qmd_bytes = n_ops * qmd_stride;
+            let cbuf_bytes = n_ops * replay_cbuf_stride;
             let max_pb_dwords = 64 + steps.len() * 12;
             let pb_bytes_aligned = ((max_pb_dwords * 4) + 255) & !255;
             let per_bank_bytes = qmd_bytes + cbuf_bytes + pb_bytes_aligned;
@@ -2460,18 +2945,16 @@ impl VoltaDevice {
             }
             self.replay_cursor = base_off + total_bytes;
 
-            let rb = self.replay_buf.as_ref().unwrap();
+            let (rb_gpu_va, rb_cpu_ptr) = {
+                let rb = self.replay_buf.as_ref().unwrap();
+                (rb.gpu_va, rb.cpu_ptr)
+            };
             let mut cbuf_base_off = [0usize; 2];
             let mut pb_base_off = [0usize; 2];
             let mut op_param_lens = Vec::with_capacity(n_ops);
             let mut sem_patch_dwords = Vec::new();
             let mut end_seq_dword = 0usize;
             let mut pb_dwords = 0usize;
-
-            let mut cbuf0 = [0u8; 512];
-            cbuf0[0x18..0x20].copy_from_slice(&SHARED_MEM_WINDOW.to_le_bytes());
-            cbuf0[0x20..0x28].copy_from_slice(&LOCAL_MEM_WINDOW.to_le_bytes());
-            cbuf0[0x28..0x30].copy_from_slice(&0x0000_0000_00FF_FDC0u64.to_le_bytes());
 
             for bank in 0..2usize {
                 let bank_off = base_off + bank * per_bank_bytes;
@@ -2498,53 +2981,42 @@ impl VoltaDevice {
                 for step in steps {
                     match step {
                         BatchStep::Op(op) => {
-                            assert!(op.params.len() <= 0xA0, "replay kernel params > 160 B");
-                            let cbuf_off = cbuf_off0 + op_idx * 512;
-                            let cbuf_va = rb.gpu_va + cbuf_off as u64;
-                            let cbuf_size = ((0x160 + op.params.len() + 0xFF) & !0xFF) as u32;
-                            cbuf0[0x00..0x04].copy_from_slice(&(op.block.0 as u32).to_le_bytes());
-                            cbuf0[0x04..0x08].copy_from_slice(&(op.block.1 as u32).to_le_bytes());
-                            cbuf0[0x08..0x0C].copy_from_slice(&(op.block.2 as u32).to_le_bytes());
-                            cbuf0[0x0C..0x10].copy_from_slice(&op.grid.0.to_le_bytes());
-                            cbuf0[0x10..0x14].copy_from_slice(&(op.grid.1 as u32).to_le_bytes());
-                            cbuf0[0x14..0x18].copy_from_slice(&(op.grid.2 as u32).to_le_bytes());
-                            cbuf0[0x160..0x160 + op.params.len()].copy_from_slice(op.params);
-                            unsafe {
-                                ptr::copy_nonoverlapping(cbuf0.as_ptr(), rb.cpu_ptr.add(cbuf_off), cbuf_size as usize);
-                            }
-
-                            let threads = (op.block.0 as u32) * (op.block.1 as u32) * (op.block.2 as u32);
-                            let mut qmd = QmdV02_02::new();
-                            qmd.set_grid(op.grid.0, op.grid.1, op.grid.2);
-                            qmd.set_block(op.block.0, op.block.1, op.block.2);
-                            qmd.set_program_addr(op.prog_va);
-                            qmd.set_resources(op.regs, op.barriers, op.smem_bytes, op.slm_bytes, threads);
-                            qmd.set_cbuf(0, cbuf_va, cbuf_size);
-                            if let Some((c2_va, c2_sz)) = op.const2_va {
-                                qmd.set_cbuf(2, c2_va, c2_sz);
-                            }
-                            qmd.clear_cache_invalidates();
-                            if is_dep_target[op_idx] {
-                                // Chained consumer invalidates SM L1 global data cache on grid start without PBDMA WFI!
-                                qmd.set_invalidate_shader_data_cache(true);
-                            }
-                            if let Some(next_i) = dep_links[op_idx] {
-                                let next_qmd_va = rb.gpu_va + (qmd_off0 + next_i * 256) as u64;
-                                qmd.set_dependent_qmd(next_qmd_va);
-                            }
-                            let qmd_off = qmd_off0 + op_idx * 256;
-                            unsafe {
-                                ptr::copy_nonoverlapping(qmd.as_bytes().as_ptr(), rb.cpu_ptr.add(qmd_off), 256);
-                            }
+                            let cbuf_off = cbuf_off0 + op_idx * replay_cbuf_stride;
+                            let cbuf_va = rb_gpu_va + cbuf_off as u64;
+                            let cbuf_size = self.write_cbuf0_slot(
+                                unsafe { rb_cpu_ptr.add(cbuf_off) },
+                                replay_cbuf_stride,
+                                op.grid,
+                                op.block,
+                                op.params,
+                            );
+                            let next_qmd_va = dep_links[op_idx]
+                                .map(|next_i| rb_gpu_va + (qmd_off0 + next_i * qmd_stride) as u64);
+                            let qmd_off = qmd_off0 + op_idx * qmd_stride;
+                            self.write_qmd_slot(
+                                unsafe { rb_cpu_ptr.add(qmd_off) },
+                                op.prog_va,
+                                op.const2_va,
+                                op.regs,
+                                op.barriers,
+                                op.smem_bytes,
+                                op.slm_bytes,
+                                op.grid,
+                                op.block,
+                                cbuf_va,
+                                cbuf_size,
+                                true,
+                                is_dep_target[op_idx],
+                                next_qmd_va,
+                            );
 
                             if !is_dep_target[op_idx] {
                                 if op_idx > 0 && op.wait_before {
                                     push_mthd(&mut pb, 1, NVC3C0_WAIT_FOR_IDLE, &[0]);
                                     push_mthd(&mut pb, 1, NVC3C0_INVALIDATE_SHADER_CACHES_NO_WFI, &[1u32 << 4]);
                                 }
-                                let qmd_va = rb.gpu_va + qmd_off as u64;
-                                push_mthd(&mut pb, 1, NVC3C0_SEND_PCAS_A, &[(qmd_va >> 8) as u32]);
-                                push_mthd(&mut pb, 1, NVC3C0_SEND_SIGNALING_PCAS_B, &[0x3]);
+                                let qmd_va = rb_gpu_va + qmd_off as u64;
+                                self.emit_pcas(&mut pb, qmd_va, false);
                             }
                             if bank == 0 {
                                 op_param_lens.push(op.params.len());
@@ -2553,7 +3025,7 @@ impl VoltaDevice {
                         }
                         BatchStep::SysMembar => {
                             push_mthd(&mut pb, 1, NVC3C0_WAIT_FOR_IDLE, &[0]);
-                            push_mthd(&mut pb, 0, NVC36F_MEM_OP_A, &[0, 0, 0, 5u32 << 27]);
+                            self.emit_sys_membar(&mut pb);
                         }
                         BatchStep::SemRelease { va, val } => {
                             assert!(*va < (1u64 << 40), "Volta PBDMA SemRelease VA must be < 40 bits");
@@ -2602,7 +3074,7 @@ impl VoltaDevice {
                 // Final compute WFI + SYS_MEMBAR + single monotonic completion sem (`sem_buf+160`)
                 // (reused directly for per-bank parity completion -> 0 redundant PCIe semaphore release!)
                 push_mthd(&mut pb, 1, NVC3C0_WAIT_FOR_IDLE, &[0]);
-                push_mthd(&mut pb, 0, NVC36F_MEM_OP_A, &[0, 0, 0, 5u32 << 27]);
+                self.emit_sys_membar(&mut pb);
                 let sem_end_va = self.sem_buf.gpu_va + 160u64;
                 let end_word = pb.len() + 3; // payload_lo offset inside push_mthd
                 push_mthd(
@@ -2623,7 +3095,7 @@ impl VoltaDevice {
                     pb_dwords = pb.len();
                 }
                 unsafe {
-                    ptr::copy_nonoverlapping(pb.as_ptr(), rb.cpu_ptr.add(pb_off0) as *mut u32, pb.len());
+                    ptr::copy_nonoverlapping(pb.as_ptr(), rb_cpu_ptr.add(pb_off0) as *mut u32, pb.len());
                 }
             }
 
@@ -2653,7 +3125,9 @@ impl VoltaDevice {
 
         let seq_end = self.next_sem_val();
 
-        // Patch ONLY dynamic param slices (`cbuf0[0x160..]`) + dynamic semaphore `(va, val)` + final seq into `bank`!
+        // Patch ONLY dynamic param slices + dynamic semaphore `(va, val)` + final seq into `bank`!
+        let replay_cbuf_stride = if self.is_blackwell() { BW_REPLAY_CBUF_STRIDE } else { 512 };
+        let param_off = self.cbuf_param_offset();
         let (bank_pb_va, pb_dwords, dep_links) = {
             let rb = self.replay_buf.as_ref().unwrap();
             let tpl = &mut self.replay_templates[tpl_idx];
@@ -2666,7 +3140,7 @@ impl VoltaDevice {
             for step in steps {
                 match step {
                     BatchStep::Op(op) => {
-                        let dst_off = cbuf_base + op_i * 512 + 0x160;
+                        let dst_off = cbuf_base + op_i * replay_cbuf_stride + param_off;
                         debug_assert_eq!(op.params.len(), tpl.op_param_lens[op_i]);
                         unsafe {
                             ptr::copy_nonoverlapping(op.params.as_ptr(), rb.cpu_ptr.add(dst_off), op.params.len());
@@ -2796,54 +3270,43 @@ impl VoltaDevice {
         self.compute_wait(seq)
     }
 
-    /// Submit an entire batch of compute kernels (`1..=256`) in ONE pushbuffer, ONE MMIO doorbell,
+    /// Submit an entire batch of compute kernels (`1..=1024`) in ONE pushbuffer, ONE MMIO doorbell,
     /// and ONE host semaphore wait! Returns hardware GPU execution time in nanoseconds.
     pub fn launch_batch(&mut self, ops: &[BatchOp<'_>]) -> Result<u64, String> {
         assert!(!ops.is_empty() && ops.len() <= BATCH_MAX_OPS, "batch len must be 1..=1024");
 
-        let mut cbuf0 = [0u8; 512];
-        cbuf0[0x18..0x20].copy_from_slice(&SHARED_MEM_WINDOW.to_le_bytes());
-        cbuf0[0x20..0x28].copy_from_slice(&LOCAL_MEM_WINDOW.to_le_bytes());
-        cbuf0[0x28..0x30].copy_from_slice(&0x0000_0000_00FF_FDC0u64.to_le_bytes());
+        let qmd_stride = self.qmd_stride();
+        let qmd_base = self.batch_qmd_base();
+        let cbuf_base = self.batch_cbuf_base();
+        let cbuf_stride = self.batch_cbuf_stride();
 
         for (i, op) in ops.iter().enumerate() {
-            assert!(op.params.len() <= 0xA0, "batch kernel params > 160 B");
-            let cbuf_off = BATCH_CBUF_OFFSET + i * 512;
+            let cbuf_off = cbuf_base + i * cbuf_stride;
             let cbuf_va = self.gpfifo_buf.gpu_va + cbuf_off as u64;
-            let cbuf_size = ((0x160 + op.params.len() + 0xFF) & !0xFF) as u32;
-            cbuf0[0x00..0x04].copy_from_slice(&(op.block.0 as u32).to_le_bytes());
-            cbuf0[0x04..0x08].copy_from_slice(&(op.block.1 as u32).to_le_bytes());
-            cbuf0[0x08..0x0C].copy_from_slice(&(op.block.2 as u32).to_le_bytes());
-            cbuf0[0x0C..0x10].copy_from_slice(&op.grid.0.to_le_bytes());
-            cbuf0[0x10..0x14].copy_from_slice(&(op.grid.1 as u32).to_le_bytes());
-            cbuf0[0x14..0x18].copy_from_slice(&(op.grid.2 as u32).to_le_bytes());
-            cbuf0[0x160..0x160 + op.params.len()].copy_from_slice(op.params);
-            unsafe {
-                ptr::copy_nonoverlapping(
-                    cbuf0.as_ptr(),
-                    self.gpfifo_buf.cpu_ptr.add(cbuf_off),
-                    cbuf_size as usize,
-                );
-            }
-
-            let threads = (op.block.0 as u32) * (op.block.1 as u32) * (op.block.2 as u32);
-            let mut qmd = QmdV02_02::new();
-            qmd.set_grid(op.grid.0, op.grid.1, op.grid.2);
-            qmd.set_block(op.block.0, op.block.1, op.block.2);
-            qmd.set_program_addr(op.prog_va);
-            qmd.set_resources(op.regs, op.barriers, op.smem_bytes, op.slm_bytes, threads);
-            qmd.set_cbuf(0, cbuf_va, cbuf_size);
-            if let Some((c2_va, c2_sz)) = op.const2_va {
-                qmd.set_cbuf(2, c2_va, c2_sz);
-            }
-            if i > 0 {
-                // Keep constant/global caches hot between consecutive kernels in a stream
-                qmd.clear_cache_invalidates();
-            }
-            let qmd_off = BATCH_QMD_OFFSET + i * 256;
-            unsafe {
-                ptr::copy_nonoverlapping(qmd.as_bytes().as_ptr(), self.gpfifo_buf.cpu_ptr.add(qmd_off), 256);
-            }
+            let cbuf_size = self.write_cbuf0_slot(
+                unsafe { self.gpfifo_buf.cpu_ptr.add(cbuf_off) },
+                cbuf_stride,
+                op.grid,
+                op.block,
+                op.params,
+            );
+            let qmd_off = qmd_base + i * qmd_stride;
+            self.write_qmd_slot(
+                unsafe { self.gpfifo_buf.cpu_ptr.add(qmd_off) },
+                op.prog_va,
+                op.const2_va,
+                op.regs,
+                op.barriers,
+                op.smem_bytes,
+                op.slm_bytes,
+                op.grid,
+                op.block,
+                cbuf_va,
+                cbuf_size,
+                i > 0,
+                false,
+                None,
+            );
         }
 
         let seq_start = self.next_sem_val();
@@ -2863,16 +3326,13 @@ impl VoltaDevice {
         for (i, op) in ops.iter().enumerate() {
             if i > 0 && op.wait_before {
                 push_mthd(&mut pb, 1, NVC3C0_WAIT_FOR_IDLE, &[0]);
-                // Invalidate SM L1 data/texture cache (GLOBAL_DATA = 1<<4) so subsequent
-                // LDG.E.CONSTANT.GPU reads see fresh outputs written by prior kernels!
                 push_mthd(&mut pb, 1, NVC3C0_INVALIDATE_SHADER_CACHES_NO_WFI, &[1u32 << 4]);
             }
-            let qmd_va = self.gpfifo_buf.gpu_va + (BATCH_QMD_OFFSET + i * 256) as u64;
-            push_mthd(&mut pb, 1, NVC3C0_SEND_PCAS_A, &[(qmd_va >> 8) as u32]);
-            push_mthd(&mut pb, 1, NVC3C0_SEND_SIGNALING_PCAS_B, &[0x3]);
+            let qmd_va = self.gpfifo_buf.gpu_va + (qmd_base + i * qmd_stride) as u64;
+            self.emit_pcas(&mut pb, qmd_va, true);
         }
         push_mthd(&mut pb, 1, NVC3C0_WAIT_FOR_IDLE, &[0]);
-        push_mthd(&mut pb, 0, NVC36F_MEM_OP_A, &[0, 0, 0, 5u32 << 27]);
+        self.emit_sys_membar(&mut pb);
         push_host_sem_release(&mut pb, self.sem_buf.gpu_va + sem_end_off as u64, seq_end, true);
 
         Self::submit_pushbuffer(self.usermode_mmio, &mut self.compute_ch, &pb);
@@ -2893,45 +3353,38 @@ impl VoltaDevice {
         per_op_wfi: bool,
     ) -> Result<(u64, Vec<u64>), String> {
         assert!(!ops.is_empty() && ops.len() <= 200, "timeline batch len must be 1..=200");
-        let mut cbuf0 = [0u8; 512];
-        cbuf0[0x18..0x20].copy_from_slice(&SHARED_MEM_WINDOW.to_le_bytes());
-        cbuf0[0x20..0x28].copy_from_slice(&LOCAL_MEM_WINDOW.to_le_bytes());
-        cbuf0[0x28..0x30].copy_from_slice(&0x0000_0000_00FF_FDC0u64.to_le_bytes());
+        let qmd_stride = self.qmd_stride();
+        let qmd_base = self.batch_qmd_base();
+        let cbuf_base = self.batch_cbuf_base();
+        let cbuf_stride = self.batch_cbuf_stride();
 
         for (i, op) in ops.iter().enumerate() {
-            assert!(op.params.len() <= 0xA0, "batch kernel params > 160 B");
-            let cbuf_off = BATCH_CBUF_OFFSET + i * 512;
+            let cbuf_off = cbuf_base + i * cbuf_stride;
             let cbuf_va = self.gpfifo_buf.gpu_va + cbuf_off as u64;
-            let cbuf_size = ((0x160 + op.params.len() + 0xFF) & !0xFF) as u32;
-            cbuf0[0x00..0x04].copy_from_slice(&(op.block.0 as u32).to_le_bytes());
-            cbuf0[0x04..0x08].copy_from_slice(&(op.block.1 as u32).to_le_bytes());
-            cbuf0[0x08..0x0C].copy_from_slice(&(op.block.2 as u32).to_le_bytes());
-            cbuf0[0x0C..0x10].copy_from_slice(&op.grid.0.to_le_bytes());
-            cbuf0[0x10..0x14].copy_from_slice(&(op.grid.1 as u32).to_le_bytes());
-            cbuf0[0x14..0x18].copy_from_slice(&(op.grid.2 as u32).to_le_bytes());
-            cbuf0[0x160..0x160 + op.params.len()].copy_from_slice(op.params);
-            unsafe {
-                ptr::copy_nonoverlapping(
-                    cbuf0.as_ptr(),
-                    self.gpfifo_buf.cpu_ptr.add(cbuf_off),
-                    cbuf_size as usize,
-                );
-            }
-            let threads = (op.block.0 as u32) * (op.block.1 as u32) * (op.block.2 as u32);
-            let mut qmd = QmdV02_02::new();
-            qmd.set_grid(op.grid.0, op.grid.1, op.grid.2);
-            qmd.set_block(op.block.0, op.block.1, op.block.2);
-            qmd.set_program_addr(op.prog_va);
-            qmd.set_resources(op.regs, op.barriers, op.smem_bytes, op.slm_bytes, threads);
-            qmd.set_cbuf(0, cbuf_va, cbuf_size);
-            if let Some((c2_va, c2_sz)) = op.const2_va {
-                qmd.set_cbuf(2, c2_va, c2_sz);
-            }
-            qmd.clear_cache_invalidates();
-            let qmd_off = BATCH_QMD_OFFSET + i * 256;
-            unsafe {
-                ptr::copy_nonoverlapping(qmd.as_bytes().as_ptr(), self.gpfifo_buf.cpu_ptr.add(qmd_off), 256);
-            }
+            let cbuf_size = self.write_cbuf0_slot(
+                unsafe { self.gpfifo_buf.cpu_ptr.add(cbuf_off) },
+                cbuf_stride,
+                op.grid,
+                op.block,
+                op.params,
+            );
+            let qmd_off = qmd_base + i * qmd_stride;
+            self.write_qmd_slot(
+                unsafe { self.gpfifo_buf.cpu_ptr.add(qmd_off) },
+                op.prog_va,
+                op.const2_va,
+                op.regs,
+                op.barriers,
+                op.smem_bytes,
+                op.slm_bytes,
+                op.grid,
+                op.block,
+                cbuf_va,
+                cbuf_size,
+                true,
+                false,
+                None,
+            );
         }
 
         let mut ts_slots: Vec<(usize, u32)> = Vec::with_capacity(ops.len() + 2);
@@ -2957,12 +3410,11 @@ impl VoltaDevice {
                 push_host_sem_release(&mut pb, self.sem_buf.gpu_va + off as u64, seq, true);
                 push_mthd(&mut pb, 1, NVC3C0_INVALIDATE_SHADER_CACHES_NO_WFI, &[1u32 << 4]);
             }
-            let qmd_va = self.gpfifo_buf.gpu_va + (BATCH_QMD_OFFSET + i * 256) as u64;
-            push_mthd(&mut pb, 1, NVC3C0_SEND_PCAS_A, &[(qmd_va >> 8) as u32]);
-            push_mthd(&mut pb, 1, NVC3C0_SEND_SIGNALING_PCAS_B, &[0x3]);
+            let qmd_va = self.gpfifo_buf.gpu_va + (qmd_base + i * qmd_stride) as u64;
+            self.emit_pcas(&mut pb, qmd_va, true);
         }
         push_mthd(&mut pb, 1, NVC3C0_WAIT_FOR_IDLE, &[0]);
-        push_mthd(&mut pb, 0, NVC36F_MEM_OP_A, &[0, 0, 0, 5u32 << 27]);
+        self.emit_sys_membar(&mut pb);
         let (off_end, seq_end) = next_slot(self);
         push_host_sem_release(&mut pb, self.sem_buf.gpu_va + off_end as u64, seq_end, true);
 
@@ -2978,7 +3430,7 @@ impl VoltaDevice {
         Ok((total, segs))
     }
 
-    /// Launch a Volta compute kernel directly via `VOLTA_COMPUTE_A (0xC3C0)` + `QMDV02_02`
+    /// Launch a compute kernel directly (`VOLTA_COMPUTE_A + QMDV02_02` on Volta, or `BLACKWELL_COMPUTE_B + QMDV05_00` on Blackwell)
     /// and return the **hardware GPU execution time in nanoseconds** (measured by GPU timestamps).
     #[allow(clippy::too_many_arguments)]
     pub fn launch_compute(
@@ -2994,59 +3446,39 @@ impl VoltaDevice {
         kern_params: &[u8],
         iters: usize,
     ) -> Result<u64, String> {
-        // 1. Build Constant Buffer 0 at CBUF_AREA_OFFSET (256-byte aligned)
-        let cbuf0_off = CBUF_AREA_OFFSET;
+        // 1. Build Constant Buffer 0 (256-byte aligned)
+        let cbuf0_off = if self.is_blackwell() { BW_CBUF_AREA_OFFSET } else { CBUF_AREA_OFFSET };
         let cbuf0_va = self.gpfifo_buf.gpu_va + cbuf0_off as u64;
-        let cbuf0_size = ((0x160 + kern_params.len() + 0xFF) & !0xFF) as u32;
-        assert!(cbuf0_size <= 0x4000);
-        let mut cbuf0 = vec![0u8; cbuf0_size as usize];
-        // Driver params in cbuf0[0..0x30]:
-        //   0x00..0x17: block_x/y/z, grid_x/y/z (standard pre-Hopper cbuf0 header)
-        //   0x18..0x1f: SHARED_MEM_WINDOW
-        //   0x20..0x27: LOCAL_MEM_WINDOW
-        //   0x28..0x2f: stack top 0xfffdc0 (read by SASS `IMAD.MOV.U32 R1, RZ, RZ, c[0x0][0x28]`)
-        cbuf0[0x00..0x04].copy_from_slice(&(block.0 as u32).to_le_bytes());
-        cbuf0[0x04..0x08].copy_from_slice(&(block.1 as u32).to_le_bytes());
-        cbuf0[0x08..0x0C].copy_from_slice(&(block.2 as u32).to_le_bytes());
-        cbuf0[0x0C..0x10].copy_from_slice(&grid.0.to_le_bytes());
-        cbuf0[0x10..0x14].copy_from_slice(&(grid.1 as u32).to_le_bytes());
-        cbuf0[0x14..0x18].copy_from_slice(&(grid.2 as u32).to_le_bytes());
-        cbuf0[0x18..0x20].copy_from_slice(&SHARED_MEM_WINDOW.to_le_bytes());
-        cbuf0[0x20..0x28].copy_from_slice(&LOCAL_MEM_WINDOW.to_le_bytes());
-        cbuf0[0x28..0x30].copy_from_slice(&0x0000_0000_00FF_FDC0u64.to_le_bytes());
-        // Kernel parameters start at c[0x0][0x160]
-        cbuf0[0x160..0x160 + kern_params.len()].copy_from_slice(kern_params);
+        let cbuf0_size = self.write_cbuf0_slot(
+            unsafe { self.gpfifo_buf.cpu_ptr.add(cbuf0_off) },
+            BW_BATCH_CBUF_STRIDE,
+            grid,
+            block,
+            kern_params,
+        );
 
-        unsafe {
-            ptr::copy_nonoverlapping(
-                cbuf0.as_ptr(),
-                self.gpfifo_buf.cpu_ptr.add(cbuf0_off),
-                cbuf0.len(),
-            );
-        }
-
-        // 2. Build clean 256-byte Volta QMDV02_02 copies at QMD_AREA_OFFSET (up to 256 slots in 64 KiB)
+        // 2. Build clean QMD copies (up to 256 slots: 256B stride on Volta, 512B stride on Blackwell)
         assert!(iters >= 1 && iters <= 256, "iters must be in 1..=256");
-        let threads = (block.0 as u32) * (block.1 as u32) * (block.2 as u32);
-        let mut qmd = QmdV02_02::new();
-        qmd.set_grid(grid.0, grid.1, grid.2);
-        qmd.set_block(block.0, block.1, block.2);
-        qmd.set_program_addr(prog_va);
-        qmd.set_resources(regs, barriers, smem_bytes, slm_bytes, threads);
-        qmd.set_cbuf(0, cbuf0_va, cbuf0_size);
-        if let Some((c2_va, c2_sz)) = const2_va {
-            qmd.set_cbuf(2, c2_va, c2_sz);
-        }
-
-        let mut qmd_repeat = qmd;
-        qmd_repeat.clear_cache_invalidates();
-
+        let qmd_area = if self.is_blackwell() { BW_QMD_AREA_OFFSET } else { QMD_AREA_OFFSET };
+        let qmd_stride = self.qmd_stride();
         for i in 0..iters {
-            let off = QMD_AREA_OFFSET + i * 256;
-            let src = if i == 0 { &qmd } else { &qmd_repeat };
-            unsafe {
-                ptr::copy_nonoverlapping(src.as_bytes().as_ptr(), self.gpfifo_buf.cpu_ptr.add(off), 256);
-            }
+            let off = qmd_area + i * qmd_stride;
+            self.write_qmd_slot(
+                unsafe { self.gpfifo_buf.cpu_ptr.add(off) },
+                prog_va,
+                const2_va,
+                regs,
+                barriers,
+                smem_bytes,
+                slm_bytes,
+                grid,
+                block,
+                cbuf0_va,
+                cbuf0_size,
+                i > 0,
+                false,
+                None,
+            );
         }
 
         // 3. Submit pushbuffer:
@@ -3067,17 +3499,13 @@ impl VoltaDevice {
         push_mthd(&mut pb, 1, NVC3C0_WAIT_FOR_IDLE, &[0]);
         push_host_sem_release(&mut pb, self.sem_buf.gpu_va + sem_start_off as u64, seq_start, true);
         for i in 0..iters {
-            let qmd_va = self.gpfifo_buf.gpu_va + (QMD_AREA_OFFSET + i * 256) as u64;
-            assert!(qmd_va < (1u64 << 40), "QMD VA must fit in 40 bits (SEND_PCAS_A is 32-bit >>8)");
-            push_mthd(&mut pb, 1, NVC3C0_SEND_PCAS_A, &[(qmd_va >> 8) as u32]);
-            // NVC3C0_SEND_SIGNALING_PCAS_B: INVALIDATE_TRUE (1) | SCHEDULE_TRUE (2) = 3
-            push_mthd(&mut pb, 1, NVC3C0_SEND_SIGNALING_PCAS_B, &[0x3]);
-            // Compute-engine WFI (0x0110 on subchannel 1 = VOLTA_COMPUTE_A)
+            let qmd_va = self.gpfifo_buf.gpu_va + (qmd_area + i * qmd_stride) as u64;
+            self.emit_pcas(&mut pb, qmd_va, i == 0);
+            // Compute-engine WFI (0x0110 on subchannel 1)
             push_mthd(&mut pb, 1, NVC3C0_WAIT_FOR_IDLE, &[0]);
         }
-        // Full SYS_MEMBAR (NVC36F_MEM_OP_A..D: MEMBAR_TYPE_SYS_MEMBAR=0, OPERATION_MEMBAR=5<<27)
-        // so all SM L1/L2 stores are globally visible to copy_ch (0xC3B5) before completion semaphore!
-        push_mthd(&mut pb, 0, NVC36F_MEM_OP_A, &[0, 0, 0, 5u32 << 27]);
+        // Full SYS_MEMBAR (Volta 0xC36F) + WFI semaphore release so all SM L1/L2 stores are globally visible
+        self.emit_sys_membar(&mut pb);
         push_host_sem_release(&mut pb, self.sem_buf.gpu_va + sem_end_off as u64, seq_end, true);
 
         Self::submit_pushbuffer(self.usermode_mmio, &mut self.compute_ch, &pb);
@@ -3094,8 +3522,13 @@ impl VoltaDevice {
             unsafe { munmap(b.cpu_ptr, b.size) };
         }
         // Unmap UVM external range BEFORE RM_FREE so peer UVM mappings release hMemory cleanly!
-        let mut uf = UvmFreeParams { base: b.gpu_va, length: b.size as u64, rmStatus: 0, _pad: 0 };
-        let _ = uvm_ioctl(self.fd_uvm, UVM_FREE, &mut uf);
+        if self.r615_abi {
+            let mut uf = UvmFreeParamsR615 { base: b.gpu_va, rmStatus: 0, _pad: 0 };
+            let _ = uvm_ioctl(self.fd_uvm, UVM_FREE, &mut uf);
+        } else {
+            let mut uf = UvmFreeParams { base: b.gpu_va, length: b.size as u64, rmStatus: 0, _pad: 0 };
+            let _ = uvm_ioctl(self.fd_uvm, UVM_FREE, &mut uf);
+        }
         let mut f = Nvos00Parameters {
             hRoot: self.root,
             hObjectParent: self.h_device,
@@ -3328,5 +3761,37 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn test_blackwell_card_and_driver_detection() {
+        let rtx5080 = CardSummary {
+            index: 0,
+            minor: 0,
+            gpu_id: 0x100,
+            vendor_id: 0x10DE,
+            device_id: 0x2C02,
+            pci_bus: 1,
+            pci_slot: 0,
+            fb_mib: 16384,
+        };
+        assert!(rtx5080.is_blackwell());
+        assert!(!rtx5080.is_volta());
+        assert_eq!(rtx5080.arch_kind(), Some(GpuArchKind::BlackwellSm120));
+        assert!(rtx5080.arch_label().contains("RTX 5080"));
+
+        let v100 = CardSummary { device_id: 0x1DF6, ..rtx5080.clone() };
+        assert!(v100.is_volta());
+        assert!(!v100.is_blackwell());
+        assert_eq!(v100.arch_kind(), Some(GpuArchKind::VoltaSm70));
+
+        assert_eq!(
+            parse_nv_driver_major("NVRM version: NVIDIA UNIX Open Kernel Module for x86_64  620.85.02  Release Build"),
+            Some(620)
+        );
+        assert_eq!(
+            parse_nv_driver_major("NVRM version: NVIDIA UNIX x86_64 Kernel Module  580.95.05  Tue Sep 23"),
+            Some(580)
+        );
     }
 }

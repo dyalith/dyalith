@@ -10,3 +10,4 @@ pub mod pr44_verify;
 pub mod pr45_verify;
 pub mod pr46_verify;
 pub mod pr52_verify;
+pub mod sm120_bench;

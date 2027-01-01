@@ -48,14 +48,25 @@ fn run_probe(gpu: Option<usize>) -> Result<(), String> {
             c.arch_label()
         );
     }
-    let mut dev = VoltaDevice::open(gpu)?;
+    let mut dev = VoltaDevice::open_any(gpu)?;
+    let (u_cls, g_cls, c_cls, d_cls) = dev.rm_classes();
     println!(
-        "[OK] Opened /dev/nvidia{} ({}) — VOLTA_USERMODE_A (0xC361), VOLTA_CHANNEL_GPFIFO_A (0xC36F), VOLTA_COMPUTE_A (0xC3C0), VOLTA_DMA_COPY_A (0xC3B5) all online!",
+        "[OK] Opened /dev/nvidia{} ({}) | driver=R{} | arch={:?} | sm_version=0x{:x} sass=0x{:02x} SMs={} | dual_ce={} | classes: usermode=0x{:04X} gpfifo=0x{:04X} compute=0x{:04X} dma=0x{:04X}",
         dev.card.minor,
-        dev.card.arch_label()
+        dev.card.arch_label(),
+        dev.driver_major(),
+        dev.arch(),
+        dev.sm_version(),
+        dev.sass_version(),
+        dev.sm_count(),
+        dev.has_dual_ce(),
+        u_cls,
+        g_cls,
+        c_cls,
+        d_cls,
     );
 
-    // DMA H2D -> D2H roundtrip check via 0xC3B5
+    // 1. 4 KiB DMA H2D -> D2H roundtrip check
     let n = 4096usize;
     let h_src = dev.alloc_sysmem(n)?;
     let d_buf = dev.alloc_vram(n)?;
@@ -67,9 +78,49 @@ fn run_probe(gpu: Option<usize>) -> Result<(), String> {
     dev.dma_copy(d_va, s_va, n)?;
     dev.dma_copy(dst_va, d_va, n)?;
     let ok = dev.buf(h_src).as_slice() == dev.buf(h_dst).as_slice();
-    println!("[{}] VOLTA_DMA_COPY_A (0xC3B5) 4 KiB Sysmem -> VRAM -> Sysmem roundtrip", if ok { "PASS" } else { "FAIL" });
+    println!(
+        "[{}] DMA (0x{:04X}) 4 KiB Sysmem -> VRAM -> Sysmem roundtrip",
+        if ok { "PASS" } else { "FAIL" },
+        d_cls
+    );
     if !ok {
         return Err("DMA copy mismatch".into());
+    }
+
+    // 2. 16 MiB PCIe H2D & D2H bandwidth check
+    let big = 16 * 1024 * 1024usize;
+    let hb_src = dev.alloc_sysmem(big)?;
+    let db_buf = dev.alloc_vram(big)?;
+    let hb_dst = dev.alloc_sysmem(big)?;
+    for (i, chunk) in dev.buf_mut(hb_src).as_mut_slice().chunks_exact_mut(4).enumerate() {
+        let v = (i as u32).wrapping_mul(0x9E37_79B1) ^ 0xA5A5_5A5A;
+        chunk.copy_from_slice(&v.to_le_bytes());
+    }
+    let (bs_va, bd_va, bdst_va) = (dev.buf(hb_src).gpu_va, dev.buf(db_buf).gpu_va, dev.buf(hb_dst).gpu_va);
+    dev.dma_copy(bd_va, bs_va, big)?;
+    dev.dma_copy(bdst_va, bd_va, big)?;
+    let big_ok = dev.buf(hb_src).as_slice() == dev.buf(hb_dst).as_slice();
+    let iters = 16usize;
+    let t0 = std::time::Instant::now();
+    for _ in 0..iters {
+        dev.dma_copy(bd_va, bs_va, big)?;
+    }
+    let h2d_gbs = (big as f64 * iters as f64) / t0.elapsed().as_secs_f64() / 1e9;
+    let t1 = std::time::Instant::now();
+    for _ in 0..iters {
+        dev.dma_copy(bdst_va, bd_va, big)?;
+    }
+    let d2h_gbs = (big as f64 * iters as f64) / t1.elapsed().as_secs_f64() / 1e9;
+    println!(
+        "[{}] DMA (0x{:04X}) 16 MiB PCIe H2D={:.2} GB/s | D2H={:.2} GB/s | bit-exact={}",
+        if big_ok { "PASS" } else { "FAIL" },
+        d_cls,
+        h2d_gbs,
+        d2h_gbs,
+        big_ok
+    );
+    if !big_ok {
+        return Err("16 MiB DMA copy mismatch".into());
     }
     Ok(())
 }
@@ -2082,6 +2133,10 @@ fn main() {
                 "  --ds4-gen                    Run single-prompt or interactive CLI generation\n",
                 "  --budget                     Print JSON VRAM/RAM budget plan for the given config\n",
                 "  --audit-sass                 Run static Volta sm_70 SASS verifier (zero CUDA/nvdisasm)\n",
+                "  --audit-sass-sm120           Run static Blackwell sm_120a SASS verifier (zero CUDA/nvdisasm)\n",
+                "  --sm120-suite                Run live Blackwell sm_120a Tensor Core suite (IMMA/HMMA/OMMA MXFP4)\n",
+                "  --sm120-ops                  Run live Blackwell sm_120a inference primitives & GDDR7 bandwidth suite\n",
+                "  --sm120-infer-bench          Run live Blackwell sm_120a GQA Transformer verify & 32L Llama-3-8B bench\n",
                 "  --probe                      Enumerate GPUs directly via /dev/nvidiactl\n",
                 "  --print-systemd-unit         Print a ready-to-install systemd --user unit\n",
                 "  --export-cubin <PATH>        Emit standalone sm_70 ELF64 .cubin (zero ptxas)\n",
@@ -2220,6 +2275,10 @@ fn main() {
                 dump_path = next_arg(&args, &mut i, "--replay-tree");
             }
             "--audit-sass" => mode = "audit-sass".into(),
+            "--audit-sass-sm120" => mode = "audit-sass-sm120".into(),
+            "--sm120-suite" => mode = "sm120-suite".into(),
+            "--sm120-ops" => mode = "sm120-ops".into(),
+            "--sm120-infer-bench" => mode = "sm120-infer-bench".into(),
             "--pr6-prof" => mode = "pr6-prof".into(),
             "--pr7-live-bench" => mode = "pr7-live-bench".into(),
             "--pr7-numa-bench" => mode = "pr7-numa-bench".into(),
@@ -2397,6 +2456,10 @@ fn main() {
         },
         "replay-tree" => volta_tc_nocuda::pr42_verify::run_replay_tree(&dump_path),
         "audit-sass" => volta_tc_nocuda::audit_sass::run_audit_sass_cli(),
+        "audit-sass-sm120" => volta_tc_nocuda::sm120_bench::run_audit_sass_sm120_cli(),
+        "sm120-suite" => volta_tc_nocuda::sm120_bench::run_sm120_suite(gpu, iters),
+        "sm120-ops" => volta_tc_nocuda::sm120_bench::run_sm120_ops_suite(gpu, iters),
+        "sm120-infer-bench" => volta_tc_nocuda::sm120_bench::run_sm120_infer_bench(gpu, iters),
         "pr6-prof" => volta_tc_nocuda::ds4_bench::run_pr6_prof(gpu),
         "pr7-live-bench" => volta_tc_nocuda::ds4_bench::run_pr7_live_bench(&maya),
         "pr7-numa-bench" => volta_tc_nocuda::ds4_bench::run_pr7_numa_bench(),

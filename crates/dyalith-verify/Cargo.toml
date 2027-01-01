@@ -13,6 +13,7 @@ dyalith-spec.workspace = true
 dyalith-hal-nvrm.workspace = true
 dyalith-formats.workspace = true
 dyalith-isa-sm70.workspace = true
+dyalith-isa-sm120.workspace = true
 dyalith-config.workspace = true
 dyalith-exact-moe.workspace = true
 dyalith-cpu.workspace = true
