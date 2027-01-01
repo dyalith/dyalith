@@ -3,6 +3,13 @@
 //! `arXiv:2610.05774`), Offline Exact Tree Replay Estimator (`--replay-tree`, Gate `G0`), and Exact Rational
 //! (`G3`, `>= 10,000` random trees, `TVD = 0/1`) + Monte Carlo (`G4`, `>= 10^7` draws) Verification Proofs.
 //!
+//! ## Scientific Lineage
+//! - **L. V. Kantorovich** (Leningrad State Univ., 1939; *Uspekhi Mat. Nauk*, 1948) — convex
+//!   resource allocation under token/latency budgets (`CaDDTree` / `TETRIS`).
+//! - **TreeSpark** (`arXiv:2609.22098`), **UniVer** (`arXiv:2605.04543`), **Traversal Verification**
+//!   (`arXiv:2505.12398`), **PCTree** (`arXiv:2608.02123`), **AdaSpark** (`arXiv:2610.05774`),
+//!   **CalTree-LR** (`arXiv:2612.31111`), and **TETRIS** (`arXiv:2502.15197`). See `FOUNDATIONS.md`.
+//!
 //! 100% pure `std` Rust — ZERO external crates, ZERO CUDA, ZERO float drift in `UniVer` decisions!
 
 use crate::sampling::{

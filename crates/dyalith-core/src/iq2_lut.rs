@@ -1,4 +1,10 @@
 //! Pure `IQ2_XXS` E8-lattice magnitude grid and parity-sign LUT helper (`std`-only, zero deps).
+//!
+//! ## Scientific Lineage
+//! - **G. F. Voronoy** (*J. Reine Angew. Math.*, 1907–1908) — `n`-dimensional lattice Voronoi cells.
+//! - **G. A. Kabatyanskii & V. I. Levenshtein** (*Bounds for packings on a sphere and in space*,
+//!   *Problemy Peredachi Informatsii* 14(1):3–25, 1978) — high-dimensional sphere-packing and
+//!   `E_8` lattice codebook bounds (optimality proved by M. Viazovska, 2016). See `FOUNDATIONS.md`.
 
 /// Standard GGML 256-entry `IQ2_XXS` E8-lattice 8-weight magnitude grid (`u64` little-endian bytes ∈ {8, 25, 43}).
 pub const IQ2XXS_GRID: [u64; 256] = [

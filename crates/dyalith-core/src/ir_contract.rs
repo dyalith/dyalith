@@ -1,5 +1,12 @@
 //! Multi-architecture IR, exactness obligation, and backend contract types.
 //!
+//! ## Scientific Lineage
+//! - **I. Ya. Akushskii & D. I. Yuditskii** (*Mashinnaya arifmetika v ostatochnykh klassakh*,
+//!   Sovetskoe Radio, Moscow, 1968; T-340A (1960–1963), 5E53) alongside A. Svoboda & M. Valach
+//!   (1955–1957) and H. L. Garner (1959) — carry-free modular/RNS integer accumulation.
+//! - **K. Ozaki et al.** (*Numerical Algorithms* 59(1):95–118, 2012), **FP4 Radix-13**
+//!   (`arXiv:2608.06812`), and **Khattak & Mikaitis** (`arXiv:2512.07004`). See `FOUNDATIONS.md`.
+//!
 //! Defines three zero-cost layers shared across target backends in this engine:
 //! - **Layer 1 (Exact-Integer Tensor IR metadata):** value-range anchors,
 //!   integer accumulator exactness proofs, floating-point characterization

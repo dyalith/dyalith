@@ -1,5 +1,15 @@
 //! PR #51 Pillar 3: Split-Conformal Session-Max Calibration, CUSUM Drift, & Escalate-Only Fusion.
 //!
+//! ## Scientific Lineage
+//! - **A. N. Shiryaev** (*Doklady AN SSSR* 138(5):1039–1042, 1961; *Theory Probab. Appl.*
+//!   8(1):22–46, 1963) & **E. S. Page** (1954) — quickest change-point ("disorder") and CUSUM
+//!   sequential drift detection.
+//! - **V. Vovk, A. Gammerman, & C. Saunders** (ICML 1999) and **V. Vovk, A. Gammerman, & G. Shafer**
+//!   (*Algorithmic Learning in a Random World*, Springer, 2005; 2nd ed. 2022) — Split Conformal
+//!   Prediction rooted in **A. N. Kolmogorov's** algorithmic randomness theory.
+//! - **Influence Is Not Authority** (`arXiv:2608.29942`) & **Abe & Lee** (`arXiv:2612.34443`).
+//!   See `FOUNDATIONS.md`.
+//!
 //! Combines Tier-0 white-box signals (`SHP1` linear probe, benign Ledoit–Wolf Mahalanobis `D^2`,
 //! DSA span concentration) and Tier-1 counterfactual `delta_logp` (`O2`) into one finite-sample
 //! calibrated escalation decision obeying two hard guarantees:

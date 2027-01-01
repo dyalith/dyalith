@@ -1,5 +1,11 @@
 //! Token- and Compressed-Slot-Level KV Provenance Table (`KvProvenanceTable`).
 //!
+//! ## Scientific Lineage
+//! - **V. S. Burtsev & B. A. Babayan** (*Elbrus-1* (1978–1979) & *Elbrus-2* (1984–1985), ITMiVT,
+//!   Moscow) — hardware-tagged multiprocessor integrity (extending the Burroughs B5000 (1961)
+//!   descriptor/tag lineage).
+//! - **CaMeL & FIDES** — integrity non-interference provenance lattices. See `FOUNDATIONS.md`.
+//!
 //! Tracks the exact origin of every token in a `DeepSeek-V4.1-Flash-1214` KV slot across both:
 //! - `ratio = 1` storage (`tok_taint`: bank 3 `L20..39` + sliding window `L0..39`; `1 MiB` @ `1M` ctx)
 //! - `ratio = 2` compressed banks (`r2_taint`: banks `0..3` `L2..19`, where

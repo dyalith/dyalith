@@ -36,6 +36,10 @@ cargo build --release -p dyatop
 - `t`: Change theme (`classic`, `gruvbox`, `mono`).
 - `+` / `-`: Increase or decrease refresh rate.
 
+## Scientific Foundations
+
+The Dyalith engine uses verified scientific methods from global and Soviet computing research. See [`FOUNDATIONS.md`](../../FOUNDATIONS.md) for the ranked list of 47 primary works.
+
 ## License
 
 Licensed under the **MIT + No Claude or OpenAI License (`MIT-NoClaude-OpenAI-1.0`)** (`SPDX-License-Identifier: LicenseRef-MIT-NoClaude-OpenAI-1.0`). See [`LICENSE`](../../LICENSE).

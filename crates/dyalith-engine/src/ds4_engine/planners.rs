@@ -1,3 +1,10 @@
+//! Makespan-balanced heterogeneous GPU/PCIe/AVX-512 execution & Top-512 slicing planners.
+//!
+//! ## Scientific Lineage
+//! - **L. V. Kantorovich** (*Mathematical Methods of Organizing and Planning Production*,
+//!   Leningrad State Univ., 1939; *Uspekhi Mat. Nauk*, 1948) — optimal heterogeneous resource
+//!   allocation and makespan-balanced scheduling under capacity constraints. See `FOUNDATIONS.md`.
+
 use dyalith_runtime::multi_volta::{EXP_S1_BYTES, EXP_S2_BYTES, EXP_W1_BYTES, EXP_W2_BYTES};
 use dyalith_kv::kv_store::{
     CED_DECODER_START_LAYER, CED_DECODER_TAIL_MIN, INDEX_TOPK, WINDOW_RING_CAP, WINDOW_SIZE,

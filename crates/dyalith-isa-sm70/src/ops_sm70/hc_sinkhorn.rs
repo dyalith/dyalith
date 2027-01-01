@@ -1,3 +1,14 @@
+//! Native Volta (`sm_70`) SASS Hyper-Connections Sheleikhovskii–Bregman / Sinkhorn projection kernels.
+//!
+//! ## Scientific Lineage
+//! - **G. V. Sheleikhovskii** (Leningrad, 1930s) & **L. M. Bregman** (*Proof of the convergence of
+//!   Sheleikhovskii's method*, *Zh. Vychisl. Mat. Mat. Fiz.* 7(1):147–156 [Eng. 191–204], 1967;
+//!   *Relaxation method of finding the common point of convex sets*, *ibid.* 7(3):620–631, 1967) —
+//!   iterative matrix scaling and KL/Bregman convex projections (predating Sinkhorn–Knopp by ~30 years;
+//!   alongside J. Kruithof 1937 & Deming–Stephan 1940).
+//! - **R. Sinkhorn & P. Knopp** (*Pacific J. Math.* 21(2):343–348, 1967) & **mHC** (`arXiv:2512.24880`).
+//!   See `FOUNDATIONS.md`.
+
 use crate::gemm_sm70::GeneratedKernel;
 use crate::sass_sm70::{
     Ctrl, IntCmp, MemSize, Pred, PredOp, Sm70Asm, Src, RZ, SR_CTAID_X, SR_CTAID_Y, SR_CTAID_Z,

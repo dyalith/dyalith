@@ -1,3 +1,12 @@
+//! Backbone forward pass and `DSpark` parent-conditioned Markov speculative draft heads.
+//!
+//! ## Scientific Lineage
+//! - **A. A. Markov** (*Extension of the law of large numbers to quantities depending on each
+//!   other*, *Izv. Fiz.-Mat. Obshch. Kazan. Univ.*, 2nd ser., 15(4):135–156, 1906) — discrete
+//!   Markov chains and parent-conditioned transition distributions `q_d(. | x_p)`.
+//! - **DeepSeek-V4.1-Flash** (`arXiv:2609.19969`), **PCTree** (`arXiv:2608.02123`), **UniVer**
+//!   (`arXiv:2605.04543`), and **SwiftSpec** (`arXiv:2506.11309`). See `FOUNDATIONS.md`.
+
 use std::time::Instant;
 use dyalith_runtime::multi_volta::upload_vram_chunked;
 use dyalith_config::maya_config::SamplingParams;

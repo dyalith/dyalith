@@ -1,5 +1,12 @@
 //! PR #33 Pillar 1: Static Volta (`GV100` / `sm_70`) SASS Bytecode Verifier (`audit-sass`).
 //!
+//! ## Scientific Lineage
+//! - **V. M. Glushkov** (*Sintez tsifrovykh avtomatov* / Synthesis of Digital Automata, Moscow, 1962)
+//!   & **A. P. Ershov** (*Programming Program for the BESM Computer*, Moscow, 1958) — formal automata
+//!   and static machine-code verification invariants prior to execution.
+//! - **Z. Jia, M. Maggioni, B. Staiger, & D. P. Scarpazza** (`arXiv:1804.06826`, 2018) — Volta
+//!   `sm_70` microarchitecture characterization. See `FOUNDATIONS.md`.
+//!
 //! Decodes EVERY 128-bit Volta `sm_70` SASS instruction across ALL emitted kernels in the crate
 //! (ZERO external crates, ZERO `nvdisasm`, ZERO CUDA) and statically enforces hardware invariants:
 //!

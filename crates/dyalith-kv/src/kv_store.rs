@@ -1,5 +1,11 @@
 //! Clean 8-Token Block `KvStore` Abstraction for `DeepSeek-V4.1-Flash-1214` + `DSpark` (`mtp.0..2`).
 //!
+//! ## Scientific Lineage
+//! - **G. A. Kabatyanskii & V. I. Levenshtein** (*Problemy Peredachi Informatsii* 14(1):3–25,
+//!   1978) — spherical-code bounds underlying high-dimensional orthogonal KV quantization.
+//! - **DeepSeek-V4.1-Flash** (`arXiv:2609.19969`), **YOCO** (`arXiv:2405.05254`), and
+//!   **TurboQuant** (`arXiv:2504.19874`). See `FOUNDATIONS.md`.
+//!
 //! Designed explicitly around:
 //! 1. **Exact `DeepSeek-V4.1-Flash` Sparse Latent KV Architecture:**
 //!    - Per-layer sliding-window ring buffer (`WINDOW_SIZE = 128`, `HEAD_DIM = 512` FP16) for all

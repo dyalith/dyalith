@@ -2,6 +2,14 @@
 //! on `NORM_SYSMEM_OFF` + Benign-Only Ledoit–Wolf Regularized Mahalanobis Scorer (`std`-only,
 //! zero external crates, zero Python).
 //!
+//! ## Scientific Lineage
+//! - **A. N. Tikhonov** (*Doklady AN SSSR* 1943 & 151(3):501–504, 1963) — `L2` regularization of
+//!   ill-conditioned inverse problems (predating Hoerl & Kennard's 1970 Ridge Regression by 7 years).
+//! - **V. N. Vapnik & A. Ya. Chervonenkis** (*Avtomatika i Telemekhanika*, 1963) — Generalized
+//!   Portrait maximum-margin separating hyperplane (`SHP1` linear probes).
+//! - **O. Ledoit & M. Wolf** (*Journal of Multivariate Analysis* 88(2):365–411, 2004) — analytical
+//!   shrinkage intensity for large-dimensional sample covariance matrices. See `FOUNDATIONS.md`.
+//!
 //! # Design & Architectural Constraints
 //! - Evaluates `K <= 4` linear probe directions (`[K, 5120]` FP32) over `norm_f16` already
 //!   mirrored in `ar_out_id + NORM_SYSMEM_OFF` across selected mid-late layers (e.g. `16..=30`)

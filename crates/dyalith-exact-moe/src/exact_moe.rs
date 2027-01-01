@@ -1,5 +1,16 @@
 //! PR #23: **Exact Associative MoE (`CPU == GPU` Bit-Exact & `M`-Invariant)** for Volta `sm_70` + Cascade Lake AVX-512!
 //!
+//! ## Scientific Lineage
+//! - **N. P. Brusentsov, S. L. Sobolev, & E. A. Zhogolev** (*Setun*, MSU 1958–1965) — symmetric
+//!   balanced signed-digit representation (`[-2048, +2048]`, `P = 4` planes).
+//! - **I. Ya. Akushskii & D. I. Yuditskii** (*Mashinnaya arifmetika v ostatochnykh klassakh* /
+//!   Machine Arithmetic in Residue Classes, Sovetskoe Radio, Moscow, 1968) — carry-free exact
+//!   integer accumulation.
+//! - **U. Kulisch** (De Gruyter, 2013), **P. Ahrens, J. Demmel, & H. D. Nguyen** (*ACM TOMS*
+//!   46(3), 2020), **S. Collange et al.** (*ExBLAS*, *Parallel Computing* 49:83–97, 2015),
+//!   **K. Ozaki et al.** (*Numerical Algorithms* 59(1):95–118, 2012), and **M. Fasi, N. J. Higham,
+//!   M. Mikaitis, & S. Pranesh** (*PeerJ CS* 7:e330, 2021). See `FOUNDATIONS.md`.
+//!
 //! Eliminates ALL cache-state / batch-size / CPU-vs-GPU numerical drift in `DeepSeek-V4.1-Flash` MXFP4 MoE
 //! (fixing cold-vs-warm greedy divergence and unlocking lossless PR #24 Lookahead Prefetch & PR #27 Continuous Batching!):
 //!

@@ -1,6 +1,12 @@
 //! Pure-Rust Volta (`GV100` / `sm_70`) Fused 2-Bit Ternary (`{-1, 0, +1}` BitNet b1.58)
 //! Register Unpack -> `HMMA.884.F32.F32` Tensor Core GEMM Generator (Step 2).
 //!
+//! ## Scientific Lineage
+//! - **N. P. Brusentsov, S. L. Sobolev, & E. A. Zhogolev** (*Setun*, Moscow State University,
+//!   1958–1965: *Computing machine "Setun" of MSU*, Kiev 1960; *Small digital computing machine
+//!   "Setun"*, MSU Press 1965) — balanced ternary `{-1, 0, +1}` arithmetic.
+//! - **BitNet b1.58** — `{-1, 0, +1}` ternary weight parameterization. See `FOUNDATIONS.md`.
+//!
 //! Zero `libcuda.so`, zero `libcublas.so`, zero `ptxas`, zero FP16 weight dequant round-trip in HBM2!
 //!
 //! ## Exact 2-Instruction Volta Bit-Plane Unpack (Zero Leakage, Zero Precision Loss)
