@@ -20,7 +20,7 @@ cargo build --release -p dyatop
 
 ## Options
 
-- `--url URL`: Server endpoint (default: `http://127.0.0.1:8090`).
+- `--url URL`: Server endpoint (default: `http://127.0.0.1:8091`).
 - `--config PATH`: Path to `config.json` for Bearer authentication.
 - `--interval MS`: Poll interval in milliseconds (default: `500`).
 - `--theme NAME`: Color theme (`classic`, `gruvbox`, or `mono`).
@@ -38,4 +38,4 @@ cargo build --release -p dyatop
 
 ## License
 
-Licensed under the **MIT + NO CLAUDE License (MITNC-1.0)** (`SPDX-License-Identifier: LicenseRef-MITNC-1.0`). See [`LICENSE`](../../LICENSE).
+Licensed under the **MIT + No Claude or OpenAI License (`MIT-NoClaude-OpenAI-1.0`)** (`SPDX-License-Identifier: LicenseRef-MIT-NoClaude-OpenAI-1.0`). See [`LICENSE`](../../LICENSE).

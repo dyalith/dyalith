@@ -6776,6 +6776,10 @@ mod tests {
             (num.sqrt() / den.sqrt().max(1e-12)) as f32
         };
 
+        // Q15 activation quantization (`iq2_mode > 0` on AVX-512BW/VNNI) introduces ~1.3e-4 L2
+        // rounding across two matmuls + FP16 SwiGLU intermediate; FP32 (`iq2_mode == 0`) stays < 1e-4.
+        let iq2_l2_tol: f32 = if shared.iq2_mode > 0 { 2.5e-4 } else { 1e-4 };
+
         // g = 1
         let mut out1 = vec![0.0f32; m * hidden];
         shared.exec_cold_iq2_experts_dims_numa(
@@ -6790,7 +6794,7 @@ mod tests {
         );
         let r0 = ref_iq2_tok(0, 0.73);
         let rel1 = l2_rel(&out1[..hidden], &r0);
-        assert!(rel1 < 1e-4, "IQ2 g=1 l2_rel={rel1}");
+        assert!(rel1 < iq2_l2_tol, "IQ2 g=1 l2_rel={rel1} (tol={iq2_l2_tol}, iq2_mode={})", shared.iq2_mode);
 
         // g = 6, 8, 16 (exercises L1D K-tiled x2 & x1 zero-spill VNNI/BW paths!)
         let x16_f16: Vec<u16> = (0..16 * hidden).map(|_| f32_to_f16(((next_u8() as i32 - 128) as f32) * 0.01)).collect();
@@ -6836,7 +6840,7 @@ mod tests {
             for &(ti, rw) in &occs {
                 let rf = ref_iq2_tok16(ti, rw);
                 let rel = l2_rel(&out_g[ti * hidden..(ti + 1) * hidden], &rf);
-                assert!(rel < 1e-4, "IQ2 g={g} tok {ti} l2_rel={rel}");
+                assert!(rel < iq2_l2_tol, "IQ2 g={g} tok {ti} l2_rel={rel} (tol={iq2_l2_tol}, iq2_mode={})", shared.iq2_mode);
             }
         }
     }

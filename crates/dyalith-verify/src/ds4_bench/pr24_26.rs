@@ -25,7 +25,8 @@ use dyalith_formats::safetensors::{f16_to_f32, f32_to_f16};
 pub fn run_pr24_cpu_bench() -> Result<(), String> {
     use std::time::Instant;
     println!("=== PR #24 Wave 0 Pure-CPU Exact MoE & BinnedAcc16 Microbench (ZERO GPU touch!) ===");
-    let pool = SharedCpuMoePool::new(40);
+    // Pure-CPU microbench reserves 0 GPU driver threads so non-96T hosts use all available CPU cores.
+    let pool = SharedCpuMoePool::new(0);
     println!("  CPU Pool: {} physical threads ({:?})", pool.n_workers, pool.simd);
 
     let hidden = 5120usize;
