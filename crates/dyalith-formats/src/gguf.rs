@@ -569,44 +569,123 @@ impl GgufBpeTokenizer {
                 Some((pos, len, id)) => (&rest[..pos], &rest[pos + len..], Some(id)),
                 None => (rest, "", None),
             };
-            // Pre-tokenize `plain` into Qwen/GPT-2 style pieces (optional leading space + letters, digits, or punctuation/newlines)
-            let bytes = plain.as_bytes();
+            // Exact Qwen2 / Qwen3 / Qwen3.5 pre-tokenizer (pure-std implementation of tiktoken/cl100k regex):
+            //   (?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+
             let mut i = 0usize;
-            while i < bytes.len() {
-                let start = i;
-                let b = bytes[i];
-                if b == b'\n' || b == b'\r' {
-                    i += 1;
-                    while i < bytes.len() && (bytes[i] == b'\n' || bytes[i] == b'\r') {
-                        i += 1;
+            while i < plain.len() {
+                let s = &plain[i..];
+                let mut chars = s.char_indices();
+                let (_, c0) = chars.next().unwrap();
+                let c0_len = c0.len_utf8();
+
+                // Alt 1: (?i:'s|'t|'re|'ve|'m|'ll|'d)
+                let contraction_len = if c0 == '\'' {
+                    let b = s.as_bytes();
+                    if b.len() >= 3
+                        && matches!(
+                            [b[1].to_ascii_lowercase(), b[2].to_ascii_lowercase()],
+                            [b'r', b'e'] | [b'v', b'e'] | [b'l', b'l']
+                        )
+                    {
+                        3
+                    } else if b.len() >= 2
+                        && matches!(b[1].to_ascii_lowercase(), b's' | b't' | b'm' | b'd')
+                    {
+                        2
+                    } else {
+                        0
                     }
-                } else if b == b' ' {
-                    i += 1;
-                    if i < bytes.len() && bytes[i].is_ascii_alphabetic() {
-                        while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
-                            i += 1;
-                        }
-                    } else if i < bytes.len() && bytes[i] == b' ' {
-                        while i < bytes.len() && bytes[i] == b' ' {
-                            i += 1;
-                        }
-                    } else if i < bytes.len() && !bytes[i].is_ascii_whitespace() {
-                        // Advance one UTF-8 char
-                        let ch_len = plain[i..].chars().next().map_or(1, |c| c.len_utf8());
-                        i += ch_len;
-                    }
-                } else if b.is_ascii_alphabetic() {
-                    while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
-                        i += 1;
-                    }
-                } else if b.is_ascii_digit() {
-                    // Qwen2/3 splits digits individually
-                    i += 1;
                 } else {
-                    let ch_len = plain[i..].chars().next().map_or(1, |c| c.len_utf8());
-                    i += ch_len;
-                }
-                self.bpe_encode_chunk(&plain[start..i], &mut out);
+                    0
+                };
+
+                let adv = if contraction_len > 0 {
+                    contraction_len
+                } else if c0.is_alphabetic() {
+                    // Alt 2a: \p{L}+
+                    let mut end = c0_len;
+                    for (off, ch) in s[c0_len..].char_indices() {
+                        if ch.is_alphabetic() {
+                            end = c0_len + off + ch.len_utf8();
+                        } else {
+                            break;
+                        }
+                    }
+                    end
+                } else if c0 != '\r'
+                    && c0 != '\n'
+                    && !c0.is_numeric()
+                    && s[c0_len..].chars().next().is_some_and(|c1| c1.is_alphabetic())
+                {
+                    // Alt 2b: [^\r\n\p{L}\p{N}]\p{L}+
+                    let mut end = c0_len;
+                    for (off, ch) in s[c0_len..].char_indices() {
+                        if ch.is_alphabetic() {
+                            end = c0_len + off + ch.len_utf8();
+                        } else {
+                            break;
+                        }
+                    }
+                    end
+                } else if c0.is_numeric() {
+                    // Alt 3: \p{N} (single digit)
+                    c0_len
+                } else if (!c0.is_whitespace())
+                    || (c0 == ' '
+                        && s[c0_len..]
+                            .chars()
+                            .next()
+                            .is_some_and(|c1| !c1.is_whitespace() && !c1.is_alphabetic() && !c1.is_numeric()))
+                {
+                    // Alt 4:  ?[^\s\p{L}\p{N}]+[\r\n]*
+                    let p_start = if c0 == ' ' { c0_len } else { 0 };
+                    let mut p_end = p_start;
+                    for (off, ch) in s[p_start..].char_indices() {
+                        if !ch.is_whitespace() && !ch.is_alphabetic() && !ch.is_numeric() {
+                            p_end = p_start + off + ch.len_utf8();
+                        } else {
+                            break;
+                        }
+                    }
+                    let mut nl_end = p_end;
+                    for (off, ch) in s[p_end..].char_indices() {
+                        if ch == '\r' || ch == '\n' {
+                            nl_end = p_end + off + ch.len_utf8();
+                        } else {
+                            break;
+                        }
+                    }
+                    nl_end.max(c0_len)
+                } else {
+                    // Whitespace run: Alt 5 (\s*[\r\n]+), Alt 6 (\s+(?!\S)), or Alt 7 (\s+)
+                    let mut ws_end = 0usize;
+                    let mut last_nl_end = 0usize;
+                    let mut prev_ws_end = 0usize;
+                    for (off, ch) in s.char_indices() {
+                        if ch.is_whitespace() {
+                            prev_ws_end = ws_end;
+                            ws_end = off + ch.len_utf8();
+                            if ch == '\r' || ch == '\n' {
+                                last_nl_end = ws_end;
+                            }
+                        } else {
+                            break;
+                        }
+                    }
+                    if last_nl_end > 0 {
+                        // Alt 5: \s*[\r\n]+
+                        last_nl_end
+                    } else if ws_end < s.len() && prev_ws_end > 0 {
+                        // Alt 6: \s+(?!\S) — leave final space for the following word/punct!
+                        prev_ws_end
+                    } else {
+                        // Alt 7: \s+
+                        ws_end.max(c0_len)
+                    }
+                };
+
+                self.bpe_encode_chunk(&plain[i..i + adv], &mut out);
+                i += adv;
             }
             if let Some(id) = sp_id {
                 out.push(id);

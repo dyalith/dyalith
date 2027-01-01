@@ -1590,7 +1590,7 @@ pub fn emit_argmax_f32_stage2_sm120() -> GeneratedKernelSm120 {
 
 /// List every Blackwell `sm_120a` Qwen3.5 hybrid DeltaNet/GQA kernel for static auditing.
 pub fn all_sm120_qwen35_kernels() -> Vec<GeneratedKernelSm120> {
-    vec![
+    let mut ks = vec![
         emit_gemv_q4g32_bf16_f32_sm120(),
         emit_gemv_q5g32_bf16_f32_sm120(),
         emit_gemv_q6g16_bf16_f32_sm120(),
@@ -1602,7 +1602,9 @@ pub fn all_sm120_qwen35_kernels() -> Vec<GeneratedKernelSm120> {
         emit_attention_decode_d256_gated_f32_sm120(),
         emit_argmax_f32_stage1_sm120(),
         emit_argmax_f32_stage2_sm120(),
-    ]
+    ];
+    ks.extend(crate::qwen35_batched_sm120::all_sm120_qwen35_batched_kernels());
+    ks
 }
 
 #[cfg(test)]
