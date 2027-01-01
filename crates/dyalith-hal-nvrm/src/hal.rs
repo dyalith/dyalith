@@ -127,7 +127,11 @@ impl GpuHal for VoltaDevice {
 
     #[inline]
     fn control_plane(&self) -> ControlPlaneKind {
-        ControlPlaneKind::ProprietaryRmVolta
+        if self.is_blackwell() {
+            ControlPlaneKind::OpenRmGsp
+        } else {
+            ControlPlaneKind::ProprietaryRmVolta
+        }
     }
 
     #[inline]
@@ -222,7 +226,14 @@ impl GpuHal for VoltaDevice {
 
     #[inline]
     fn telemetry(&self) -> Result<GpuHwTelemetry, String> {
-        Err("native RM telemetry ioctl not wired on this backend".to_string())
+        let (total, free) = VoltaDevice::query_vram_bytes(self)?;
+        Ok(GpuHwTelemetry {
+            vram_total_bytes: Some(total),
+            vram_used_bytes: Some(total.saturating_sub(free)),
+            power_draw_w: None,
+            power_limit_w: None,
+            temp_c: None,
+        })
     }
 }
 

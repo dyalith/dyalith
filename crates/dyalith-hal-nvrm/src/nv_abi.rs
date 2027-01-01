@@ -101,15 +101,38 @@ pub const VOLTA_CHANNEL_GPFIFO_A: u32 = 0x0000_C36F;
 pub const VOLTA_DMA_COPY_A: u32 = 0x0000_C3B5;
 pub const VOLTA_COMPUTE_A: u32 = 0x0000_C3C0;
 
+// NVIDIA RM Classes (Turing/Hopper/Blackwell sm_100 / sm_120)
+pub const TURING_USERMODE_A: u32 = 0x0000_C461;
+pub const HOPPER_USERMODE_A: u32 = 0x0000_C661;
+pub const BLACKWELL_USERMODE_A: u32 = 0x0000_C761;
+pub const BLACKWELL_CHANNEL_GPFIFO_A: u32 = 0x0000_C96F;
+pub const BLACKWELL_CHANNEL_GPFIFO_B: u32 = 0x0000_CA6F;
+pub const BLACKWELL_DMA_COPY_A: u32 = 0x0000_C9B5;
+pub const BLACKWELL_DMA_COPY_B: u32 = 0x0000_CAB5;
+pub const BLACKWELL_COMPUTE_A: u32 = 0x0000_CDC0;
+pub const BLACKWELL_COMPUTE_B: u32 = 0x0000_CEC0;
+
 // RM Control Commands
 pub const NV0000_CTRL_CMD_SYSTEM_GET_P2P_CAPS_V2: u32 = 0x0000_012B;
 pub const NV0000_CTRL_CMD_GPU_GET_ID_INFO_V2: u32 = 0x0000_0205;
 pub const NV0080_CTRL_CMD_GPU_GET_CLASSLIST: u32 = 0x0080_0201;
 pub const NV2080_CTRL_CMD_GPU_GET_GID_INFO: u32 = 0x2080_014A;
+pub const NV2080_CTRL_CMD_GR_GET_INFO: u32 = 0x2080_1201;
+pub const NV2080_CTRL_CMD_FB_GET_INFO: u32 = 0x2080_1301;
+pub const NV2080_CTRL_FB_INFO_INDEX_RAM_SIZE: u32 = 0x0000_0007;
+pub const NV2080_CTRL_FB_INFO_INDEX_HEAP_SIZE: u32 = 0x0000_0009;
+pub const NV2080_CTRL_FB_INFO_INDEX_HEAP_FREE: u32 = 0x0000_0016;
 pub const NV2080_CTRL_CMD_PERF_BOOST: u32 = 0x2080_200A;
 pub const NVA06C_CTRL_CMD_GPFIFO_SCHEDULE: u32 = 0xA06C_0101;
 pub const NVA06F_CTRL_CMD_GPFIFO_SCHEDULE: u32 = 0xA06F_0103;
 pub const NVC36F_CTRL_CMD_GPFIFO_GET_WORK_SUBMIT_TOKEN: u32 = 0xC36F_0108;
+
+// GR Info Indices (NV0080_CTRL_GR_INFO_INDEX_*)
+pub const NV0080_CTRL_GR_INFO_INDEX_SHADER_PIPE_COUNT: u32 = 0x0000_0007;
+pub const NV0080_CTRL_GR_INFO_INDEX_SHADER_PIPE_SUB_COUNT: u32 = 0x0000_0009;
+pub const NV0080_CTRL_GR_INFO_INDEX_SM_VERSION: u32 = 0x0000_000C;
+pub const NV0080_CTRL_GR_INFO_INDEX_MAX_WARPS_PER_SM: u32 = 0x0000_000D;
+pub const NV0080_CTRL_GR_INFO_INDEX_LITTER_NUM_SM_PER_TPC: u32 = 0x0000_0020;
 
 // P2P Capability Table & Bitflags (verified against R580 ctrl0000system.h)
 pub const NV0000_CTRL_SYSTEM_MAX_ATTACHED_GPUS: usize = 32;
@@ -194,6 +217,9 @@ pub const NVC3C0_SET_SHADER_SHARED_MEMORY_WINDOW_A: u32 = 0x02A0;
 pub const NVC3C0_SET_SHADER_SHARED_MEMORY_WINDOW_B: u32 = 0x02A4;
 pub const NVC3C0_SEND_PCAS_A: u32 = 0x02B4;
 pub const NVC3C0_SEND_SIGNALING_PCAS_B: u32 = 0x02BC;
+pub const NVC6C0_SEND_SIGNALING_PCAS2_B: u32 = 0x02C0;
+pub const NVC6C0_SEND_SIGNALING_PCAS2_B_PREFETCH_SCHEDULE: u32 = 0x9;
+pub const NVC6C0_SEND_SIGNALING_PCAS2_B_INVALIDATE_PREFETCH_COPY_SCHEDULE: u32 = 0xA;
 pub const NVC3C0_SET_SHADER_LOCAL_MEMORY_NON_THROTTLED_A: u32 = 0x02E4;
 pub const NVC3C0_SET_SHADER_LOCAL_MEMORY_NON_THROTTLED_B: u32 = 0x02E8;
 pub const NVC3C0_SET_SHADER_LOCAL_MEMORY_NON_THROTTLED_C: u32 = 0x02EC;
@@ -483,6 +509,20 @@ pub struct NvChannelGroupAllocationParameters {
     pub _pad: [u8; 3],
 }
 
+/// R615+ (600.x / 615.x / 620.x) `NV_CHANNEL_GROUP_ALLOCATION_PARAMETERS` (28 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct NvChannelGroupAllocationParametersR615 {
+    pub hObjectError: u32,
+    pub hObjectEccError: u32,
+    pub hVASpace: u32,
+    pub engineType: u32,
+    pub bIsCallingContextVgpuPlugin: u8,
+    pub _pad: [u8; 3],
+    pub reserved: u32,
+    pub internalFlags: u32,
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct Nvb0b5AllocationParameters {
@@ -538,6 +578,66 @@ pub struct NvChannelAllocParams {
     pub hmacNonce: [u32; 8],
     pub tpcConfigId: u32,
     pub _pad: u32,
+}
+
+/// R615+ (600.x / 615.x / 620.x) `NV_CHANNEL_ALLOC_PARAMS` (376 bytes: adds `hHandleVASpace` at offset 32).
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct NvChannelAllocParamsR615 {
+    pub hObjectError: u32,
+    pub hObjectBuffer: u32,
+    pub gpFifoOffset: u64,
+    pub gpFifoEntries: u32,
+    pub flags: u32,
+    pub hContextShare: u32,
+    pub hVASpace: u32,
+    pub hHandleVASpace: u32,
+    pub hUserdMemory: [u32; 8],
+    pub _pad_userd: u32,
+    pub userdOffset: [u64; 8],
+    pub engineType: u32,
+    pub cid: u32,
+    pub subDeviceId: u32,
+    pub hObjectEccError: u32,
+    pub instanceMem: NvMemoryDescParams,
+    pub userdMem: NvMemoryDescParams,
+    pub ramfcMem: NvMemoryDescParams,
+    pub mthdbufMem: NvMemoryDescParams,
+    pub hPhysChannelGroup: u32,
+    pub internalFlags: u32,
+    pub errorNotifierMem: NvMemoryDescParams,
+    pub eccErrorNotifierMem: NvMemoryDescParams,
+    pub processId: u32,
+    pub subProcessId: u32,
+    pub encryptIv: [u32; 3],
+    pub decryptIv: [u32; 3],
+    pub hmacNonce: [u32; 8],
+    pub tpcConfigId: u32,
+    pub _pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct Nv2080CtrlGrInfo {
+    pub index: u32,
+    pub data: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct Nv0080CtrlGrRouteInfo {
+    pub flags: u32,
+    pub _pad: u32,
+    pub route: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct Nv2080CtrlGrGetInfoParams {
+    pub grInfoListSize: u32,
+    pub _pad: u32,
+    pub grInfoList: u64,
+    pub grRouteInfo: Nv0080CtrlGrRouteInfo,
 }
 
 #[repr(C)]
@@ -709,6 +809,43 @@ pub struct UvmFreeParams {
     pub _pad: u32,
 }
 
+/// R615+ (600.x / 615.x / 620.x) `UVM_FREE_PARAMS` (16 bytes; `length` removed).
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct UvmFreeParamsR615 {
+    pub base: u64,
+    pub rmStatus: u32,
+    pub _pad: u32,
+}
+
+/// Parse the installed Linux NVIDIA kernel module major version from `/proc/driver/nvidia/version`.
+/// Returns `Some(580)` on R580 Volta systems or `Some(620)` on R620 Blackwell systems.
+pub fn detect_nv_driver_major() -> Option<u32> {
+    let text = std::fs::read_to_string("/proc/driver/nvidia/version").ok()?;
+    parse_nv_driver_major(&text)
+}
+
+pub fn parse_nv_driver_major(version_text: &str) -> Option<u32> {
+    for line in version_text.lines() {
+        if !line.contains("NVRM") && !line.contains("Module") {
+            continue;
+        }
+        for tok in line.split_whitespace() {
+            let mut parts = tok.split('.');
+            if let (Some(maj_s), Some(min_s)) = (parts.next(), parts.next()) {
+                if !min_s.is_empty() && min_s.bytes().all(|b| b.is_ascii_digit()) {
+                    if let Ok(maj) = maj_s.parse::<u32>() {
+                        if maj >= 400 {
+                            return Some(maj);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct UvmEnablePeerAccessParams {
@@ -747,6 +884,15 @@ pub struct UvmUnregisterGpuParams {
     pub rmStatus: u32,
 }
 
+/// `NV2080_CTRL_FB_GET_INFO_PARAMS` (16 bytes, `ctrl2080fb.h`).
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct Nv2080CtrlFbGetInfoParams {
+    pub fbInfoListSize: u32,
+    pub _pad: u32,
+    pub fbInfoList: u64,
+}
+
 // ============================================================================
 // Compile-time ABI size verification against R580 headers!
 // ============================================================================
@@ -769,9 +915,15 @@ const _: () = {
     assert!(size_of::<NvMemoryAllocationParams>() == 128);
     assert!(size_of::<NvVaspaceAllocationParameters>() == 56);
     assert!(size_of::<NvChannelGroupAllocationParameters>() == 20);
+    assert!(size_of::<NvChannelGroupAllocationParametersR615>() == 28);
     assert!(size_of::<NvCtxshareAllocationParameters>() == 12);
     assert!(size_of::<NvMemoryDescParams>() == 24);
     assert!(size_of::<NvChannelAllocParams>() == 368);
+    assert!(size_of::<NvChannelAllocParamsR615>() == 376);
+    assert!(size_of::<Nv2080CtrlGrInfo>() == 8);
+    assert!(size_of::<Nv0080CtrlGrRouteInfo>() == 16);
+    assert!(size_of::<Nv2080CtrlGrGetInfoParams>() == 32);
+    assert!(size_of::<Nv2080CtrlFbGetInfoParams>() == 16);
     assert!(size_of::<Nv0000CtrlGpuGetIdInfoV2Params>() == 32);
     assert!(size_of::<Nv0080CtrlGpuGetClasslistParams>() == 16);
     assert!(size_of::<Nv2080CtrlGpuGetGidInfoParams>() == 268);
@@ -787,6 +939,7 @@ const _: () = {
     assert!(size_of::<UvmGpuMappingAttributes>() == 36);
     assert!(size_of::<UvmMapExternalAllocationParams>() == 9264);
     assert!(size_of::<UvmFreeParams>() == 24);
+    assert!(size_of::<UvmFreeParamsR615>() == 16);
     assert!(size_of::<UvmEnablePeerAccessParams>() == 36);
     assert!(size_of::<UvmDisablePeerAccessParams>() == 36);
     assert!(size_of::<UvmUnregisterChannelParams>() == 12);
