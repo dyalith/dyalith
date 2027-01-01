@@ -60,8 +60,10 @@ pub use dyalith_server::webui;
 pub use dyalith_core::{abi_consts, dtype, iq2_lut, json};
 pub use dyalith_spec::{expert_layout, kv_layout, tokens};
 pub use dyalith_engine::engram_par;
+pub use dyalith_engine::qwen35_sm120_engine;
 pub use dyalith_engine::sm120_engine;
 pub use dyalith_runtime::arch_dispatch;
+pub use dyalith_isa_sm120::qwen35_sm120;
 
 use std::ptr;
 

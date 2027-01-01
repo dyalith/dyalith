@@ -294,11 +294,11 @@ pub fn audit_kernel_sm120(k: &GeneratedKernelSm120) -> KernelAuditReportSm120 {
                 check_reg(idx, "LDSM.Rd", rd, span, &mut violations);
                 check_reg(idx, "LDSM.Addr", ra, 1, &mut violations);
             }
-            // ISETP
-            0x20c | 0x80c => {
-                check_reg(idx, "ISETP.Ra", ra, 1, &mut violations);
-                if op12 == 0x20c {
-                    check_reg(idx, "ISETP.Rb", rb, 1, &mut violations);
+            // ISETP / FSETP
+            0x20c | 0x80c | 0x20b | 0x80b => {
+                check_reg(idx, "SETP.Ra", ra, 1, &mut violations);
+                if op12 == 0x20c || op12 == 0x20b {
+                    check_reg(idx, "SETP.Rb", rb, 1, &mut violations);
                 }
             }
             // NOP / BAR.SYNC / LDCU

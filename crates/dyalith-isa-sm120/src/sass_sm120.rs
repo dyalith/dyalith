@@ -198,6 +198,7 @@ pub enum MufuOp {
     Cos = 0x0000,
     Sin = 0x0400,
     Ex2 = 0x0800,
+    Lg2 = 0x0C00,
     Rcp = 0x1000,
     Rsq = 0x1400,
 }
@@ -568,6 +569,30 @@ impl Sm120Asm {
             | ((pd as u64) << 17)
             | ((cmp as u64) << 12)
             | sign_bit;
+        self.emit_raw(lo, hi);
+    }
+
+    /// `FSETP.<cmp>.AND Pd, PT, Ra, Rb, PT` (verified 1:1 against CUDA 13.5 `nvdisasm`).
+    pub fn fsetp(&mut self, cmp: CmpOp, pd: u8, ra: u8, rb: u8, ctrl: Ctrl) {
+        assert!(pd < 7);
+        let lo = Self::pred_op(Pred::Pt, 0x20b) | ((ra as u64) << 24) | ((rb as u64) << 32);
+        let hi = ctrl.encode_hi()
+            | 0x03f0_0000
+            | ((pd as u64) << 17)
+            | ((cmp as u64) << 12);
+        self.emit_raw(lo, hi);
+    }
+
+    /// `FSETP.<cmp>.AND Pd, PT, Ra, imm_f32, PT` (verified 1:1 against CUDA 13.5 `nvdisasm`).
+    pub fn fsetp_imm(&mut self, cmp: CmpOp, pd: u8, ra: u8, imm: f32, ctrl: Ctrl) {
+        assert!(pd < 7);
+        let lo = Self::pred_op(Pred::Pt, 0x80b)
+            | ((ra as u64) << 24)
+            | ((imm.to_bits() as u64) << 32);
+        let hi = ctrl.encode_hi()
+            | 0x03f0_0000
+            | ((pd as u64) << 17)
+            | ((cmp as u64) << 12);
         self.emit_raw(lo, hi);
     }
 
