@@ -11,7 +11,7 @@
 [![CI](https://github.com/dyalith/dyalith/actions/workflows/ci.yml/badge.svg)](https://github.com/dyalith/dyalith/actions/workflows/ci.yml)
 ![Pure Rust](https://img.shields.io/badge/Rust-std--only%20%C2%B7%200%20crates-ea580c?style=flat-square&logo=rust&logoColor=white)
 ![Zero CUDA](https://img.shields.io/badge/CUDA-0%20libs%20%C2%B7%200%20ptxas-0891b2?style=flat-square)
-![SASS Audit](https://img.shields.io/badge/SASS%20Audit-634%20kernels%20%C2%B7%2010%20archs%20PASS-0e7490?style=flat-square)
+![SASS Audit](https://img.shields.io/badge/SASS%20Audit-644%20kernels%20%C2%B7%2010%20archs%20PASS-0e7490?style=flat-square)
 [![License: MIT-NoClaude-OpenAI-1.0](https://img.shields.io/badge/License-MIT--NoClaude--OpenAI--1.0-dc2626?style=flat-square)](LICENSE)
 
 <h4>
@@ -45,7 +45,7 @@ The `24`-crate acyclic workspace (`23` library/monitor crates plus the root CLI)
 
 > [!NOTE]
 > **Supported Hardware Status:** Three architectures are **`[LIVE SILICON VERIFIED]`** today: **Pascal `sm_61`** (GTX 1070 8 GB), **Volta `sm_70`** (4× Tesla V100 / PG500 32 GiB), and **Blackwell `sm_120a`** (RTX 5080 16 GiB). Seven more architectures (`sm_50`, `sm_52`, `sm_60`, `sm_75`, `sm_80`, `sm_86`, `sm_89`) are **`[STATICALLY-AUDITED + NVDISASM-VERIFIED — CALL FOR SILICON TESTERS]`**.
-> **No GPU is required** to build and verify the workspace: all **407** unit tests, `ldd` zero-CUDA verification, all **10** static SASS audits (**634** kernels, **0** violations), `--verify-ds4-turbo` (6/6 CPU gates), `--pr52-verify` (Dyalith Shield), and `--pr24-cpu-bench` run offline on CPU.
+> **No GPU is required** to build and verify the workspace: all **407** unit tests, `ldd` zero-CUDA verification, all **10** static SASS audits (**644** kernels, **0** violations), `--verify-ds4-turbo` (6/6 CPU gates), `--pr52-verify` (Dyalith Shield), and `--pr24-cpu-bench` run offline on CPU.
 
 ---
 
@@ -62,7 +62,7 @@ RUSTFLAGS="-D warnings" cargo build --release --bin dyalith
 grep -c 'source =' Cargo.lock || true   # must be 0
 ldd target/release/dyalith
 
-# 3. Statically verify all 634 kernels across 10 NVIDIA architectures (0 CUDA, 0 nvdisasm)
+# 3. Statically verify all 644 kernels across 10 NVIDIA architectures (0 CUDA, 0 nvdisasm)
 for flag in --audit-sass-sm50 --audit-sass-sm52 --audit-sass-sm60 --audit-sass-sm61 \
             --audit-sass --audit-sass-sm75 --audit-sass-sm80 --audit-sass-sm86 \
             --audit-sass-sm89 --audit-sass-sm120; do
@@ -99,7 +99,7 @@ $ ./target/release/dyalith --audit-sass
 - **Unmodified `SafeTensors` & `GGUF` — Beyond Legacy CUDA Limits:** Loads stock Hugging Face `SafeTensors` shards (and `GGUF`) directly with zero offline conversion or Python tooling, executing native **`MXFP4` (`E2M1` + `E8M0`)**, deterministic **`BF16`**, and **`FP4` / `TurboQuant` KV** on 2017 `sm_70` Volta GPUs where official CUDA / cuBLAS lack native `MXFP4` and `BF16` Tensor Core support (normally gated to Ampere `sm_80` / Blackwell `sm_100`).
 - **Bit-Exact Associative `MXFP4` MoE (`0 ULP`):** Dyadic `P=4` 2-bit math, a 256 KiB deterministic `BF16` SiLU LUT, and associative integer superaccumulators (`BinnedAcc16`) deliver **0 / 5,120 diffs (`0 ULP`)** across GPUs, `AVX-512 VNNI` CPU workers, and batch sizes `M = 1..32`.
 - **Direct-to-Silicon GPU Execution:** Talks straight to `/dev/nvidiactl`, `/dev/nvidia*`, and `/dev/nvidia-uvm` via Linux `ioctl`, MMIO `BAR0` doorbells, dual Copy Engine async DMA, GPU-resident Zero-Host AllReduce, and hand-assembled 128-bit `sm_70` SASS.
-- **Statically Checked Machine Code (`--audit-sass`):** Decodes and audits every emitted 128-bit SASS instruction across all 382 Volta `sm_70` kernels (top-2 reserved ITS GPRs, vector register alignment, `TABLES_opex` scheduling, `.reuse` legality, branch bounds, SMEM/barrier limits) with **0 violations** and zero `nvdisasm` — 634 audited kernels across 10 architectures.
+- **Statically Checked Machine Code (`--audit-sass`):** Decodes and audits every emitted 128-bit SASS instruction across all 382 Volta `sm_70` kernels (top-2 reserved ITS GPRs, vector register alignment, `TABLES_opex` scheduling, `.reuse` legality, branch bounds, SMEM/barrier limits) with **0 violations** and zero `nvdisasm` — 644 audited kernels across 10 architectures.
 - **Production Scale on Live Silicon (`1M–10.5M` Context):** Executes unmodified 476 GiB Native 4-bit `MXFP4` `DeepSeek-V4.1-Flash-1214` (40 layers, 384+1 experts, 3-layer `DSpark`, 189.17 GiB `Engram`, 1M `FP4` KV) and `IQ2_XXS` `Maya-S` up to **10.5M (`10,485,760`) `TurboQuant` context** on 4× 32 GiB Volta PCIe Gen3 GPUs with **0 XIDs** and **0 / 0 / 0 / 0 ECC errors**.
 - **Integrated Security & Live Telemetry:** Ships pure-Rust OpenAI/SSE serving + embedded zero-CDN WebUI, `dyalith-shield` (KV provenance tracking, quarantined Q-LLM grammar, trusted plan fork, egress tool firewall), and `dyatop` (live `btop`-style Braille-waveform monitor).
 
@@ -199,16 +199,17 @@ Dyalith separates **compile-time modularity** (24 crates across 8 acyclic DAG la
 
 #### Real-Model Head-to-Head: `Qwen3.5-9B-Q4_K_M.gguf` vs `llama.cpp` CUDA (Same RTX 5080 & GGUF)
 
-Full 32-layer hybrid architecture (**24 Gated DeltaNet recurrent layers + 8 Full Gated GQA `d=256` layers with QK-Norm, partial NeoX RoPE & 8-warp Split-K FlashDecoding + 248K vocab LM head + 2-stage GPU argmax**), losslessly repacked from stock `Q4_K_M` GGUF (`Q4_K`/`Q5_K`/`Q6_K`/`Q8_0` → `5.20 GiB` weights + `260.7 MiB` state in `2.02 s`), executing **381 fused pure-Rust `sm_120a` SASS ops per token** via `ReplayTemplate` + `QmdV05_00::DEPENDENT_QMD` hardware chaining, GPU-resident `Q4` embeddings, pinned sysmem token I/O (0 CE DMAs/tok), **single-pass fused `64×64×32` / `128×128×32` `Q4/Q5/Q6 → BF16 → HMMA.16816.F32.BF16` Tensor Core prefill** (0 intermediate BF16 weight VRAM) + split `deltanet_prep_multi` / `deltanet_slim_multi`, **V100S-ported `SamDrafter` lossless speculative decoding** verified in a single GDDR7 pass via fused `M = 16 / 32` `HMMA.16816` kernels, and live **pure-Rust OpenAI/SSE + WebUI + `dyatop` serving (`--serve-sm120`)** (**65 audited `sm_120a` kernels**):
+Full 32-layer hybrid architecture (**24 Gated DeltaNet recurrent layers + 8 Full Gated GQA `d=256` layers with QK-Norm, partial NeoX RoPE, 8-warp Split-K FlashDecoding & SMEM-tiled `Br=8` causal FlashAttention + 248K vocab LM head + 2-stage GPU argmax**), losslessly repacked from stock `Q4_K_M` GGUF (`Q4_K`/`Q5_K`/`Q6_K`/`Q8_0` → `5.20 GiB` weights + `260.7 MiB` state in `1.97 s`), executing **349 fused pure-Rust `sm_120a` SASS ops per token** via `ReplayTemplate` + `QmdV05_00::DEPENDENT_QMD` hardware chaining, fused `M=1` `gate||up+SwiGLU` GEMV, GPU-resident `Q4` embeddings, pinned sysmem token I/O (0 CE DMAs/tok), **L2-weight-local `64×64×64` `LDSM.16.M88.4` + `Q4/Q5/Q6/Q8 × Q8_1 → IMMA.16832.S8.S8` INT8 Tensor Core prefill** (exceeding RTX 5080's entire BF16 peak at **122.9 TF** Q4 / **116.8 TF** Q5) + 4-row-per-warp `deltanet_slim_multi` + 2D time-tiled `conv1d_silu_multi` + `vec4` `swiglu_packed`, **V100S-ported `SamDrafter` lossless speculative decoding** verified in a single GDDR7 pass via fused `M = 16 / 32` `HMMA.16816` kernels, and live **pure-Rust OpenAI/SSE + WebUI + `dyatop` serving (`--serve-sm120`)** (**75 audited `sm_120a` kernels**):
 
 | Engine / Mode | Backend & Workload | Throughput | Latency | Notes |
 | --- | --- | ---: | ---: | --- |
-| **Dyalith `--sm120-qwen35`** (Raw `M=1` `tg128`, 0 spec) | Pure Rust `sm_120a` (**0 CUDA, 0 crates**) | **140.19 tok/s** | **7.13 ms/tok** | **+17.6% vs `llama-bench` CUDA**, **782.1 GB/s** GDDR7 (**81.5%** peak); `140.71` Run 1 / `142.48` cold chat |
-| **`llama.cpp` `llama-bench`** (`-ngl 99 -n 128 -r 3`) | CUDA + cuBLAS + CUDA Graphs (`tg128`) | 119.16 ± 0.19 tok/s | 8.39 ms/tok | Stock `llama.cpp` CUDA (`feefb92`) on identical RTX 5080 & GGUF |
-| **Dyalith `SamDrafter`** (`CHAT COLD`, lossless spec) | Pure Rust `sm_120a` (cold prose, 64 toks) | **142.69 tok/s** | **7.01 ms/tok** | **0% slowdown** vs `142.48 tok/s` raw `M=1` (`1.03×/step`, **100% exact greedy parity**) |
-| **Dyalith `SamDrafter`** (`CODE EDIT`, `SuffixDecoding`) | Pure Rust `sm_120a` (fused `M=16/32` HMMA) | **1,000.11 tok/s** | **1.00 ms/tok** | **7.27×** vs raw `M=1` (`11.58×/step`, `M1=8 M16=3 M32=8 rb=4`, **100% exact parity**, `4,129 tok/s` prefill) |
-| **Dyalith `COPY_FIRST`** (OpenAI `prediction`) | Pure Rust `sm_120a` (fused `M=16/32` HMMA) | **1,152.29 tok/s** | **0.87 ms/tok** | **8.38×** vs raw `M=1` (`12.94×/step`, **100% exact parity**; **807.6 tok/s** live over HTTP SSE `--serve-sm120`) |
-| **Dyalith Fused TC Prefill** (26-tok / `pp128` / `pp512`) | Pure Rust `sm_120a` (fused `64×64`/`128×128` HMMA) | **1,893 / 3,696 / 4,350 tok/s** | 13.7 / 34.6 / 117.7 ms | **+97.6% `pp128`** & **+31.9% `pp512`** (0 BF16 weight VRAM); `llama-bench` CUDA: `4,231 ± 644` (`pp128`) / `6,047 ± 482` (`pp512`) |
+| **Dyalith `--sm120-qwen35`** (Raw `M=1` `tg128`, 0 spec) | Pure Rust `sm_120a` (**0 CUDA, 0 crates**) | **140.99 tok/s** | **7.09 ms/tok** | **+14.2%–18.3% vs `llama-bench` CUDA**, **786.6 GB/s** GDDR7 (**81.9%** peak); `141.53` Run 1 / `143.51` cold chat |
+| **`llama.cpp` `llama-bench`** (`-ngl 99 -n 128 -r 3`) | CUDA + cuBLAS + CUDA Graphs (`tg128`) | 119.16–123.5 tok/s | 8.10–8.39 ms/tok | Stock `llama.cpp` CUDA on identical RTX 5080 & GGUF |
+| **Dyalith Fused `IMMA` Prefill** (`pp128`) | Pure Rust `sm_120a` (`LDSM` + `IMMA.16832.S8`) | **4,792.3 tok/s** | **26.71 ms** | **+13.3% faster than `llama-bench` CUDA (`4,231 ± 644 tok/s`)**, 0 BF16 weight VRAM |
+| **Dyalith Fused `IMMA` Prefill** (`pp512`) | Pure Rust `sm_120a` (`LDSM` + `IMMA.16832.S8`) | **6,623.1 tok/s** | **77.31 ms** | **+9.5% faster than `llama-bench` CUDA (`6,047 ± 482 tok/s`)**, L2-local CTA scheduling |
+| **Dyalith `SamDrafter`** (`CHAT COLD`, lossless spec) | Pure Rust `sm_120a` (cold prose, 60 toks) | **143.70 tok/s** | **6.96 ms/tok** | **0% slowdown** vs `143.51 tok/s` raw `M=1` (`1.03×/step`, **100% exact greedy parity**) |
+| **Dyalith `SamDrafter`** (`CODE EDIT`, `SuffixDecoding`) | Pure Rust `sm_120a` (fused `M=16/32` HMMA) | **1,009.83 tok/s** | **0.99 ms/tok** | **7.30×** vs raw `M=1` (`11.58×/step`, `M1=8 M16=3 M32=8 rb=4`, **100% exact parity**, **`6,165 tok/s`** prefill) |
+| **Dyalith `COPY_FIRST`** (OpenAI `prediction`) | Pure Rust `sm_120a` (fused `M=16/32` HMMA) | **1,164.87 tok/s** | **0.86 ms/tok** | **8.42×** vs raw `M=1` (`12.94×/step`, **100% exact parity**; **807.6 tok/s** live over HTTP SSE `--serve-sm120`) |
 
 #### Blackwell (`sm_120a`) Kernel & Synthetic Transformer Suites (`0 CUDA`)
 
@@ -217,7 +218,8 @@ Full 32-layer hybrid architecture (**24 Gated DeltaNet recurrent layers + 8 Full
 | **`OMMA.SF.16864`** (`--sm120-suite`) | `4096×4096×16384` / `4096³` MXFP4 | **`0.00e0`** (**2.15B** MMAs / 0 err) | **429.61 / 404.93 TFLOP/s** | `1.280 / 0.339 ms`, `regs=128`, 2 CTAs/SM, `FpCharacterizationGate` cleared |
 | **`IMMA.16832.S8`** (`--sm120-suite`) | `4096³` INT8 GEMM (`128×128×64`) | **`0 ULP`** exact `s8×s8→s32` | **291.96 TOP/s** (`0.471 ms`) | `regs=128`, 2 CTAs/SM, `ExactnessObligation` proven |
 | **`HMMA.16816.F32`** (`--sm120-suite`) | `4096³` FP16 / BF16 GEMM | **`0.00e0`** exact vs FP32 | **102.47 / 102.43 TFLOP/s** | `1.341 / 1.342 ms`, `regs=128`, 2 CTAs/SM |
-| **Fused `64×64×32` Quant→HMMA** (`--sm120-qwen35`) | `512×4096×4096` `Q4`/`Q5`/`Q6` → `HMMA.16816.BF16` | **`diff = 0.00e0`** | **82.6 / 80.7 / 66.0 TFLOP/s** | `5 CTAs/SM`, `16 KiB` SMEM, true double-buffered, **0 BF16 weight VRAM** (`61.7 TF` Q4 at `M=128`) |
+| **Fused `64×64×64` `Q4/5/6 × Q8_1` `IMMA`** (`--sm120-qwen35`) | `512×4096×4096` `LDSM` + `IMMA.16832.S8` + `I2FP` | `q8_err = 8.6e-8..7.6e-6` | **122.9 / 116.8 / 88.0 TFLOP/s** | `4 CTAs/SM`, `20 KiB` SMEM, L2-local CTA grid, **Q4/Q5 exceed BF16 TC peak (`112.6 TF`)** |
+| **Fused `64×64×32` Quant→HMMA** (`--sm120-qwen35`) | `512×4096×4096` `Q4`/`Q5`/`Q6` → `HMMA.16816.BF16` | **`diff = 0.00e0`** | **82.6 / 80.8 / 66.0 TFLOP/s** | `5 CTAs/SM`, `16 KiB` SMEM, true double-buffered, **0 BF16 weight VRAM** (`59.4 TF` Q4 at `M=128`) |
 | **Fused `128×128×32` Quant→HMMA** (`--sm120-qwen35`) | `512×4096×4096` `Q4`/`Q5`/`Q6` → `HMMA.16816.BF16` | `max_abs = 2.86e-5` | **72.8 / 71.8 / 67.7 TFLOP/s** | `2 CTAs/SM`, `32 KiB` SMEM, wave-selected for `cta_128 >= 384`, **0 BF16 weight VRAM** |
 | **Fused `M=16/32` Quant→HMMA** (`--sm120-qwen35`) | `4096×4096` `Q4`/`Q5`/`Q6` → `HMMA.16816.BF16` | `max_abs = 4.20e-5..4.96e-5` | **`14.5 / 23.1 µs`** (`Q4`) | **724 GB/s** (`M=16`) / **455 GB/s** (`M=32`) single-pass GDDR7, double-buffered XOR SMEM |
 | **Quantized GEMVs (`Q4`/`Q5`/`Q6`/`Q8`)** (`--sm120-qwen35`) | `32768×4096` uncached (>64 MiB L2) | `max_abs = 1.18e-5..1.07e-4` | **890.6–900.1 GB/s GDDR7** | **92.8%–93.8%** of peak GDDR7 (zero-`I2FP` IEEE-754 unpack + 0-conflict SMEM `x`-tile) |

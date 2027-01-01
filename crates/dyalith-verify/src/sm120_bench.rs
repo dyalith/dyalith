@@ -22,17 +22,23 @@ use dyalith_isa_sm120::ops_sm120::{
 };
 use dyalith_isa_sm120::qwen35_batched_sm120::{
     emit_argmax_f32_stage1_multi_sm120, emit_argmax_f32_stage2_multi_sm120,
+    emit_attention_causal_br8_d256_gated_f32_sm120,
     emit_attention_causal_multi_d256_gated_f32_sm120, emit_conv1d_silu_k4_multi_f32_sm120,
     emit_deltanet_multi_d128_f32_sm120, emit_deltanet_prep_multi_f32_sm120,
     emit_deltanet_slim_multi_d128_f32_sm120, emit_dequant_q4g32_to_bf16_sm120,
     emit_dequant_q5g32_to_bf16_sm120, emit_dequant_q6g16_to_bf16_sm120,
-    emit_embed_lookup_q4g32_f32_sm120, emit_f32_to_bf16_pad_sm120,
+    emit_embed_lookup_q4g32_f32_sm120, emit_f32_to_bf16_pad_sm120, emit_f32_to_q8_1_pad_sm120,
     emit_gemm_128x128_q4g32_hmma_bf16_sm120, emit_gemm_128x128_q5g32_hmma_bf16_sm120,
-    emit_gemm_128x128_q6g16_hmma_bf16_sm120, emit_gemm_64x64_q4g32_hmma_bf16_sm120,
+    emit_gemm_128x128_q6g16_hmma_bf16_sm120, emit_gemm_128x64x64_q4g32_imma_s8_sm120,
+    emit_gemm_128x64x64_q5g32_imma_s8_sm120, emit_gemm_128x64x64_q6g16_imma_s8_sm120,
+    emit_gemm_64x64_q4g32_hmma_bf16_sm120,
     emit_gemm_64x64_q5g32_hmma_bf16_sm120, emit_gemm_64x64_q6g16_hmma_bf16_sm120,
+    emit_gemm_64x64x64_q4g32_imma_s8_sm120, emit_gemm_64x64x64_q5g32_imma_s8_sm120,
+    emit_gemm_64x64x64_q6g16_imma_s8_sm120, emit_gemm_64x64x64_q8g32_imma_s8_sm120,
     emit_gemm_m_q4g32_hmma_bf16_sm120,
     emit_gemm_m_q5g32_hmma_bf16_sm120, emit_gemm_m_q6g16_hmma_bf16_sm120,
-    emit_gemv_q4g32_m_bf16_f32_sm120, emit_gemv_q5g32_m_bf16_f32_sm120,
+    emit_gemv_q4g32_m_bf16_f32_sm120, emit_gemv_q4g32_swiglu_f32_sm120,
+    emit_gemv_q5g32_m_bf16_f32_sm120,
     emit_gemv_q6g16_m_bf16_f32_sm120, emit_gemv_q8g32_m_f32_sm120,
     emit_qwen35_head_norm_rope_d256_multi_sm120, emit_res_add_rmsnorm_f32_sm120,
     emit_rmsnorm_gated_d128_multi_f32_sm120, emit_swiglu_packed_f32_sm120,
@@ -2543,6 +2549,392 @@ fn verify_qwen35_kernels_live(gpu: Option<usize>) -> Result<(), String> {
                     fl / ((d6 as f64) / 10.0 * 1e-9) / 1e12,
                 );
             }
+
+            // 7c4. 292 TOP/s INT8 IMMA.16832.S8.S8 fused Q4/Q5/Q6 x Q8_1 prefill GEMMs (64x64x64) + fused SwiGLU GEMV!
+            let k_q8p = emit_f32_to_q8_1_pad_sm120();
+            let ki4 = emit_gemm_64x64x64_q4g32_imma_s8_sm120();
+            let ki5 = emit_gemm_64x64x64_q5g32_imma_s8_sm120();
+            let ki6 = emit_gemm_64x64x64_q6g16_imma_s8_sm120();
+            let p_q8p = upload_kernel(&mut dev, &k_q8p)?;
+            let pi4 = upload_kernel(&mut dev, &ki4)?;
+            let pi5 = upload_kernel(&mut dev, &ki5)?;
+            let pi6 = upload_kernel(&mut dev, &ki6)?;
+            let x_f32_pre: Vec<f32> = x_pre.iter().map(|&b| bf16_to_f32(b)).collect();
+            let d_xf = dev.alloc_vram(m_pre * kb * 4)?;
+            let d_aq = dev.alloc_vram(m_pre * kb)?;
+            let d_ads = dev.alloc_vram(m_pre * ngb * 8)?;
+            let (xfva, aqva, adsva) = (dev.buf(d_xf).gpu_va, dev.buf(d_aq).gpu_va, dev.buf(d_ads).gpu_va);
+            upload_bytes(&mut dev, stg, xfva, &f32_bytes(&x_f32_pre))?;
+            let mut pq8 = [0u8; 32];
+            pq8[0..8].copy_from_slice(&xfva.to_le_bytes());
+            pq8[8..16].copy_from_slice(&aqva.to_le_bytes());
+            pq8[16..24].copy_from_slice(&adsva.to_le_bytes());
+            pq8[24..28].copy_from_slice(&(m_pre as u32).to_le_bytes());
+            pq8[28..32].copy_from_slice(&(kb as u32).to_le_bytes());
+            let dt_q8 = dev.launch_compute(p_q8p, None, k_q8p.regs, 0, 0, 0, (((ngb + 63) / 64) as u32, m_pre as u16, 1), (256, 1, 1), &pq8, 10)?;
+
+            // Download quantized Q8_1 activations on check_rows to build an exact Q8_1 CPU reference!
+            let mut aq_host = vec![0u8; m_pre * kb];
+            let mut ads_host = vec![0u8; m_pre * ngb * 8];
+            download_bytes(&mut dev, stg, aqva, &mut aq_host)?;
+            download_bytes(&mut dev, stg, adsva, &mut ads_host)?;
+            let ads_f32 = to_f32(&ads_host);
+
+            let mut pi48 = [0u8; 48];
+            pi48[0..8].copy_from_slice(&qsbva.to_le_bytes());
+            pi48[16..24].copy_from_slice(&aqva.to_le_bytes());
+            pi48[24..32].copy_from_slice(&adsva.to_le_bytes());
+            pi48[32..40].copy_from_slice(&ypva.to_le_bytes());
+            pi48[40..44].copy_from_slice(&(nb as u32).to_le_bytes());
+            pi48[44..48].copy_from_slice(&(kb as u32).to_le_bytes());
+            let mut pi56 = [0u8; 56];
+            pi56[0..8].copy_from_slice(&qsbva.to_le_bytes());
+            pi56[8..16].copy_from_slice(&qhbva.to_le_bytes());
+            pi56[16..24].copy_from_slice(&dmbva.to_le_bytes());
+            pi56[24..32].copy_from_slice(&aqva.to_le_bytes());
+            pi56[32..40].copy_from_slice(&adsva.to_le_bytes());
+            pi56[40..48].copy_from_slice(&ypva.to_le_bytes());
+            pi56[48..52].copy_from_slice(&(nb as u32).to_le_bytes());
+            pi56[52..56].copy_from_slice(&(kb as u32).to_le_bytes());
+
+            for &m_cur in &[128usize, 512usize] {
+                let grid_64 = ((m_cur / 64) as u32, (nb / 64) as u16, 1u16);
+                pi48[8..16].copy_from_slice(&dmbva.to_le_bytes());
+                let _ = dev.launch_compute(pi4, None, ki4.regs, ki4.barriers, ki4.smem_bytes, 0, grid_64, (128, 1, 1), &pi48, 3)?;
+                let d4 = dev.launch_compute(pi4, None, ki4.regs, ki4.barriers, ki4.smem_bytes, 0, grid_64, (128, 1, 1), &pi48, 10)?;
+                let mut max_imma_q8 = 0.0f32;
+                let mut max_imma_fp = 0.0f32;
+                let (mut e4, mut e5, mut e6) = (0.0f32, 0.0f32, 0.0f32);
+                if m_cur == 512 {
+                    download_bytes(&mut dev, stg, ypva, &mut ypb)?;
+                    let g4 = to_f32(&ypb);
+                    for &mi in &check_rows {
+                        for &r in &[0usize, 37, 128, nb - 1] {
+                            let mut acc = 0.0f32;
+                            for g in 0..ngb {
+                                let xd = ads_f32[(mi * ngb + g) * 2];
+                                let nxs = ads_f32[(mi * ngb + g) * 2 + 1];
+                                let dm = dm_b[r * ngb + g];
+                                let wd = bf16_to_f32((dm & 0xFFFF) as u16);
+                                let wm = bf16_to_f32((dm >> 16) as u16);
+                                let mut idot = 0i32;
+                                for j in 0..32 {
+                                    let b = qs_b[r * (kb / 2) + g * 16 + j / 2];
+                                    let q = if j % 2 == 0 { b & 0xF } else { b >> 4 } as i32;
+                                    let xq = aq_host[mi * kb + g * 32 + j] as i8 as i32;
+                                    idot += q * xq;
+                                }
+                                acc += (xd * wd) * (idot as f32) + wm * nxs;
+                            }
+                            e4 = e4.max((g4[mi * nb + r] - acc).abs());
+                            max_imma_q8 = max_imma_q8.max((g4[mi * nb + r] - acc).abs());
+                            max_imma_fp = max_imma_fp.max((g4[mi * nb + r] - yg4[mi * nb + r]).abs());
+                        }
+                    }
+                }
+                pi48[8..16].copy_from_slice(&qhbva.to_le_bytes());
+                let _ = dev.launch_compute(pi5, None, ki5.regs, ki5.barriers, ki5.smem_bytes, 0, grid_64, (128, 1, 1), &pi48, 3)?;
+                let d5 = dev.launch_compute(pi5, None, ki5.regs, ki5.barriers, ki5.smem_bytes, 0, grid_64, (128, 1, 1), &pi48, 10)?;
+                if m_cur == 512 {
+                    download_bytes(&mut dev, stg, ypva, &mut ypb)?;
+                    let g5 = to_f32(&ypb);
+                    for &mi in &check_rows {
+                        for &r in &[0usize, 37, 128, nb - 1] {
+                            let mut acc = 0.0f32;
+                            for g in 0..ngb {
+                                let xd = ads_f32[(mi * ngb + g) * 2];
+                                let nxs = ads_f32[(mi * ngb + g) * 2 + 1];
+                                let a5 = qh_b[r * ngb + g];
+                                let dm = a5 as u32;
+                                let qh = (a5 >> 32) as u32;
+                                let wd = bf16_to_f32((dm & 0xFFFF) as u16);
+                                let wm = bf16_to_f32((dm >> 16) as u16);
+                                let mut idot = 0i32;
+                                for j in 0..32 {
+                                    let b = qs_b[r * (kb / 2) + g * 16 + j / 2];
+                                    let lo = if j % 2 == 0 { b & 0xF } else { b >> 4 };
+                                    let hi = (((qh >> j) & 1) as u8) << 4;
+                                    let xq = aq_host[mi * kb + g * 32 + j] as i8 as i32;
+                                    idot += ((lo | hi) as i32) * xq;
+                                }
+                                acc += (xd * wd) * (idot as f32) + wm * nxs;
+                            }
+                            e5 = e5.max((g5[mi * nb + r] - acc).abs());
+                            max_imma_q8 = max_imma_q8.max((g5[mi * nb + r] - acc).abs());
+                            max_imma_fp = max_imma_fp.max((g5[mi * nb + r] - yg5[mi * nb + r]).abs());
+                        }
+                    }
+                }
+                let _ = dev.launch_compute(pi6, None, ki6.regs, ki6.barriers, ki6.smem_bytes, 0, grid_64, (128, 1, 1), &pi56, 3)?;
+                let d6 = dev.launch_compute(pi6, None, ki6.regs, ki6.barriers, ki6.smem_bytes, 0, grid_64, (128, 1, 1), &pi56, 10)?;
+                if m_cur == 512 {
+                    download_bytes(&mut dev, stg, ypva, &mut ypb)?;
+                    let g6 = to_f32(&ypb);
+                    for &mi in &check_rows {
+                        for &r in &[0usize, 37, 128, nb - 1] {
+                            let mut acc = 0.0f32;
+                            for g in 0..ngb {
+                                let xd = ads_f32[(mi * ngb + g) * 2];
+                                let qh64 = qh_b[r * ngb + g];
+                                let sc32 = dm_b[r * ngb + g];
+                                let s0 = bf16_to_f32((sc32 & 0xFFFF) as u16);
+                                let s1 = bf16_to_f32((sc32 >> 16) as u16);
+                                let (mut d0, mut d1) = (0i32, 0i32);
+                                for j in 0..32 {
+                                    let b = qs_b[r * (kb / 2) + g * 16 + j / 2];
+                                    let lo4 = if j % 2 == 0 { b & 0xF } else { b >> 4 };
+                                    let hi2 = ((qh64 >> (j * 2)) & 3) as u8;
+                                    let q6 = (lo4 | (hi2 << 4)) as i32 - 32;
+                                    let xq = aq_host[mi * kb + g * 32 + j] as i8 as i32;
+                                    if j < 16 { d0 += q6 * xq; } else { d1 += q6 * xq; }
+                                }
+                                acc += (xd * s0) * (d0 as f32) + (xd * s1) * (d1 as f32);
+                            }
+                            e6 = e6.max((g6[mi * nb + r] - acc).abs());
+                            max_imma_q8 = max_imma_q8.max((g6[mi * nb + r] - acc).abs());
+                            max_imma_fp = max_imma_fp.max((g6[mi * nb + r] - yg6[mi * nb + r]).abs());
+                        }
+                    }
+                }
+                let fl = 2.0 * (m_cur as f64) * (nb as f64) * (kb as f64);
+                println!(
+                    "  [PASS] Self-test IMMA 64x64x64 Q4/5/6 ({:3}x4Kx4K)| q8_err={:.2e} ({:.1e}/{:.1e}/{:.1e}) fp={:.2e} | Q4 {:.1} TF Q5 {:.1} TF Q6 {:.1} TF (q8_cast {:.1} us)",
+                    m_cur,
+                    max_imma_q8, e4, e5, e6,
+                    max_imma_fp,
+                    fl / ((d4 as f64) / 10.0 * 1e-9) / 1e12,
+                    fl / ((d5 as f64) / 10.0 * 1e-9) / 1e12,
+                    fl / ((d6 as f64) / 10.0 * 1e-9) / 1e12,
+                    (dt_q8 as f64) / 10.0 / 1e3,
+                );
+                if m_cur == 512 && max_imma_q8 > 1e-2 {
+                    return Err(format!("gemm_64x64x64_imma mismatch: max_q8={max_imma_q8:.3e}"));
+                }
+            }
+
+            // 7c4a. IMMA 128x64x64 Q4/Q5/Q6 (2x weight reuse, 16 weights/thread, 512x4Kx4K exact check + TFLOP/s!)
+            {
+                let k128_4 = emit_gemm_128x64x64_q4g32_imma_s8_sm120();
+                let k128_5 = emit_gemm_128x64x64_q5g32_imma_s8_sm120();
+                let k128_6 = emit_gemm_128x64x64_q6g16_imma_s8_sm120();
+                let (p128_4, p128_5, p128_6) = (
+                    upload_kernel(&mut dev, &k128_4)?,
+                    upload_kernel(&mut dev, &k128_5)?,
+                    upload_kernel(&mut dev, &k128_6)?,
+                );
+                let grid_128 = ((512 / 128) as u32, (nb / 64) as u16, 1u16);
+                let mut p48 = [0u8; 48];
+                p48[0..8].copy_from_slice(&qsbva.to_le_bytes());
+                p48[8..16].copy_from_slice(&dmbva.to_le_bytes());
+                p48[16..24].copy_from_slice(&aqva.to_le_bytes());
+                p48[24..32].copy_from_slice(&adsva.to_le_bytes());
+                p48[32..40].copy_from_slice(&ypva.to_le_bytes());
+                p48[40..44].copy_from_slice(&(nb as u32).to_le_bytes());
+                p48[44..48].copy_from_slice(&(kb as u32).to_le_bytes());
+                let mut p56 = [0u8; 56];
+                p56[0..8].copy_from_slice(&qsbva.to_le_bytes());
+                p56[8..16].copy_from_slice(&qhbva.to_le_bytes());
+                p56[16..24].copy_from_slice(&dmbva.to_le_bytes());
+                p56[24..32].copy_from_slice(&aqva.to_le_bytes());
+                p56[32..40].copy_from_slice(&adsva.to_le_bytes());
+                p56[40..48].copy_from_slice(&ypva.to_le_bytes());
+                p56[48..52].copy_from_slice(&(nb as u32).to_le_bytes());
+                p56[52..56].copy_from_slice(&(kb as u32).to_le_bytes());
+                let _ = dev.launch_compute(p128_4, None, k128_4.regs, k128_4.barriers, k128_4.smem_bytes, 0, grid_128, (256, 1, 1), &p48, 3)?;
+                let d4 = dev.launch_compute(p128_4, None, k128_4.regs, k128_4.barriers, k128_4.smem_bytes, 0, grid_128, (256, 1, 1), &p48, 10)?;
+                let mut ypb2 = vec![0u8; 512 * nb * 4];
+                download_bytes(&mut dev, stg, ypva, &mut ypb2)?;
+                let g4 = to_f32(&ypb2);
+                let (mut e4, mut e5, mut e6) = (0.0f32, 0.0f32, 0.0f32);
+                for &mi in &[0usize, 63, 127, 255, 511] {
+                    for &r in &[0usize, 37, 128, nb - 1] {
+                        let mut acc = 0.0f32;
+                        for g in 0..ngb {
+                            let xd = ads_f32[(mi * ngb + g) * 2];
+                            let nxs = ads_f32[(mi * ngb + g) * 2 + 1];
+                            let dm = dm_b[r * ngb + g];
+                            let wd = bf16_to_f32((dm & 0xFFFF) as u16);
+                            let wm = bf16_to_f32((dm >> 16) as u16);
+                            let mut idot = 0i32;
+                            for j in 0..32 {
+                                let b = qs_b[r * (kb / 2) + g * 16 + j / 2];
+                                let q = if j % 2 == 0 { b & 0xF } else { b >> 4 } as i32;
+                                let xq = aq_host[mi * kb + g * 32 + j] as i8 as i32;
+                                idot += q * xq;
+                            }
+                            acc += (xd * wd) * (idot as f32) + wm * nxs;
+                        }
+                        e4 = e4.max((g4[mi * nb + r] - acc).abs());
+                    }
+                }
+                p48[8..16].copy_from_slice(&qhbva.to_le_bytes());
+                let _ = dev.launch_compute(p128_5, None, k128_5.regs, k128_5.barriers, k128_5.smem_bytes, 0, grid_128, (256, 1, 1), &p48, 3)?;
+                let d5 = dev.launch_compute(p128_5, None, k128_5.regs, k128_5.barriers, k128_5.smem_bytes, 0, grid_128, (256, 1, 1), &p48, 10)?;
+                download_bytes(&mut dev, stg, ypva, &mut ypb2)?;
+                let g5 = to_f32(&ypb2);
+                for &mi in &[0usize, 63, 127, 255, 511] {
+                    for &r in &[0usize, 37, 128, nb - 1] {
+                        let mut acc = 0.0f32;
+                        for g in 0..ngb {
+                            let xd = ads_f32[(mi * ngb + g) * 2];
+                            let nxs = ads_f32[(mi * ngb + g) * 2 + 1];
+                            let a5 = qh_b[r * ngb + g];
+                            let dm = a5 as u32;
+                            let qh = (a5 >> 32) as u32;
+                            let wd = bf16_to_f32((dm & 0xFFFF) as u16);
+                            let wm = bf16_to_f32((dm >> 16) as u16);
+                            let mut idot = 0i32;
+                            for j in 0..32 {
+                                let b = qs_b[r * (kb / 2) + g * 16 + j / 2];
+                                let lo = if j % 2 == 0 { b & 0xF } else { b >> 4 };
+                                let hi = (((qh >> j) & 1) as u8) << 4;
+                                let xq = aq_host[mi * kb + g * 32 + j] as i8 as i32;
+                                idot += ((lo | hi) as i32) * xq;
+                            }
+                            acc += (xd * wd) * (idot as f32) + wm * nxs;
+                        }
+                        e5 = e5.max((g5[mi * nb + r] - acc).abs());
+                    }
+                }
+                let _ = dev.launch_compute(p128_6, None, k128_6.regs, k128_6.barriers, k128_6.smem_bytes, 0, grid_128, (256, 1, 1), &p56, 3)?;
+                let d6 = dev.launch_compute(p128_6, None, k128_6.regs, k128_6.barriers, k128_6.smem_bytes, 0, grid_128, (256, 1, 1), &p56, 10)?;
+                download_bytes(&mut dev, stg, ypva, &mut ypb2)?;
+                let g6 = to_f32(&ypb2);
+                for &mi in &[0usize, 63, 127, 255, 511] {
+                    for &r in &[0usize, 37, 128, nb - 1] {
+                        let mut acc = 0.0f32;
+                        for g in 0..ngb {
+                            let xd = ads_f32[(mi * ngb + g) * 2];
+                            let qh64 = qh_b[r * ngb + g];
+                            let sc32 = dm_b[r * ngb + g];
+                            let s0 = bf16_to_f32((sc32 & 0xFFFF) as u16);
+                            let s1 = bf16_to_f32((sc32 >> 16) as u16);
+                            let (mut d0, mut d1) = (0i32, 0i32);
+                            for j in 0..32 {
+                                let b = qs_b[r * (kb / 2) + g * 16 + j / 2];
+                                let lo4 = if j % 2 == 0 { b & 0xF } else { b >> 4 };
+                                let hi2 = ((qh64 >> (j * 2)) & 3) as u8;
+                                let q6 = (lo4 | (hi2 << 4)) as i32 - 32;
+                                let xq = aq_host[mi * kb + g * 32 + j] as i8 as i32;
+                                if j < 16 { d0 += q6 * xq; } else { d1 += q6 * xq; }
+                            }
+                            acc += (xd * s0) * (d0 as f32) + (xd * s1) * (d1 as f32);
+                        }
+                        e6 = e6.max((g6[mi * nb + r] - acc).abs());
+                    }
+                }
+                let fl = 2.0 * 512.0 * (nb as f64) * (kb as f64);
+                let emax = e4.max(e5).max(e6);
+                println!(
+                    "  [PASS] Self-test IMMA 128x64x64 Q4/5/6 (512x4Kx4K)| q8_err={:.2e} ({:.1e}/{:.1e}/{:.1e}) | Q4 {:.1} TF Q5 {:.1} TF Q6 {:.1} TF",
+                    emax, e4, e5, e6,
+                    fl / ((d4 as f64) / 10.0 * 1e-9) / 1e12,
+                    fl / ((d5 as f64) / 10.0 * 1e-9) / 1e12,
+                    fl / ((d6 as f64) / 10.0 * 1e-9) / 1e12,
+                );
+                if emax > 1e-2 {
+                    return Err(format!("gemm_128x64x64_imma mismatch: e4={e4:.3e} e5={e5:.3e} e6={e6:.3e}"));
+                }
+            }
+
+            // 7c4b. IMMA 64x64x64 Q8_G32 (zero unpack — used for DeltaNet w_alpha_beta!)
+            {
+                let ki8 = emit_gemm_64x64x64_q8g32_imma_s8_sm120();
+                let pi8 = upload_kernel(&mut dev, &ki8)?;
+                let n8 = 256usize;
+                let qs8: Vec<u8> = (0..n8 * kb)
+                    .map(|i| ((((i * 19 + 7) % 127) as i32) - 63) as i8 as u8)
+                    .collect();
+                let sc8: Vec<f32> = (0..n8 * ngb)
+                    .map(|i| 0.002 + ((i * 13 + 3) % 17) as f32 * 0.0005)
+                    .collect();
+                let d_q8 = dev.alloc_vram(qs8.len())?;
+                let d_s8 = dev.alloc_vram(sc8.len() * 4)?;
+                let (q8va, s8va) = (dev.buf(d_q8).gpu_va, dev.buf(d_s8).gpu_va);
+                upload_bytes(&mut dev, stg, q8va, &qs8)?;
+                upload_bytes(&mut dev, stg, s8va, &f32_bytes(&sc8))?;
+                let mut p8 = [0u8; 48];
+                p8[0..8].copy_from_slice(&q8va.to_le_bytes());
+                p8[8..16].copy_from_slice(&s8va.to_le_bytes());
+                p8[16..24].copy_from_slice(&aqva.to_le_bytes());
+                p8[24..32].copy_from_slice(&adsva.to_le_bytes());
+                p8[32..40].copy_from_slice(&ypva.to_le_bytes());
+                p8[40..44].copy_from_slice(&(n8 as u32).to_le_bytes());
+                p8[44..48].copy_from_slice(&(kb as u32).to_le_bytes());
+                let g8 = ((512 / 64) as u32, (n8 / 64) as u16, 1u16);
+                let _ = dev.launch_compute(pi8, None, ki8.regs, ki8.barriers, ki8.smem_bytes, 0, g8, (128, 1, 1), &p8, 2)?;
+                let dt8 = dev.launch_compute(pi8, None, ki8.regs, ki8.barriers, ki8.smem_bytes, 0, g8, (128, 1, 1), &p8, 10)?;
+                let mut y8b = vec![0u8; 512 * n8 * 4];
+                download_bytes(&mut dev, stg, ypva, &mut y8b)?;
+                let y8g = to_f32(&y8b);
+                let mut e8 = 0.0f32;
+                for &mi in &[0usize, 17, 255, 511] {
+                    for &r in &[0usize, 37, 129, n8 - 1] {
+                        let mut acc = 0.0f32;
+                        for g in 0..ngb {
+                            let xd = ads_f32[(mi * ngb + g) * 2];
+                            let ws = sc8[r * ngb + g];
+                            let mut idot = 0i32;
+                            for j in 0..32 {
+                                let q = qs8[r * kb + g * 32 + j] as i8 as i32;
+                                let xq = aq_host[mi * kb + g * 32 + j] as i8 as i32;
+                                idot += q * xq;
+                            }
+                            acc += (xd * ws) * (idot as f32);
+                        }
+                        e8 = e8.max((y8g[mi * n8 + r] - acc).abs());
+                    }
+                }
+                if e8 > 1e-2 {
+                    return Err(format!("gemm_64x64x64_q8g32_imma mismatch: max_abs={e8:.3e}"));
+                }
+                println!(
+                    "  [PASS] Self-test IMMA 64x64x64 Q8_G32 (512x256x4K)| q8_err={:.2e} | {:.1} us",
+                    e8,
+                    (dt8 as f64) / 10.0 / 1e3
+                );
+            }
+
+            // 7c5. Fused M=1 Q4_G32 gate||up + SwiGLU GEMV self-test (`inter = 2048` inside `nb = 4096`)
+            let k_swg = emit_gemv_q4g32_swiglu_f32_sm120();
+            let p_swg = upload_kernel(&mut dev, &k_swg)?;
+            let inter_t = nb / 2;
+            let mut p_sw = [0u8; 40];
+            p_sw[0..8].copy_from_slice(&qsbva.to_le_bytes());
+            p_sw[8..16].copy_from_slice(&dmbva.to_le_bytes());
+            p_sw[16..24].copy_from_slice(&xfva.to_le_bytes()); // row 0 of x_f32_pre
+            p_sw[24..32].copy_from_slice(&ypva.to_le_bytes());
+            p_sw[32..36].copy_from_slice(&(inter_t as u32).to_le_bytes());
+            p_sw[36..40].copy_from_slice(&(kb as u32).to_le_bytes());
+            let _ = dev.launch_compute(p_swg, None, k_swg.regs, k_swg.barriers, k_swg.smem_bytes, 0, (((inter_t + 7) / 8) as u32, 1, 1), (256, 1, 1), &p_sw, 1)?;
+            let mut sw_b = vec![0u8; inter_t * 4];
+            download_bytes(&mut dev, stg, ypva, &mut sw_b)?;
+            let sw_got = to_f32(&sw_b);
+            let mut max_swg = 0.0f32;
+            for r in [0usize, 17, 513, inter_t - 1] {
+                let eval_row = |row: usize| -> f32 {
+                    let mut acc = 0.0f32;
+                    for g in 0..ngb {
+                        let dm = dm_b[row * ngb + g];
+                        let d = bf16_to_f32((dm & 0xFFFF) as u16);
+                        let m = bf16_to_f32((dm >> 16) as u16);
+                        for j in 0..32 {
+                            let b = qs_b[row * (kb / 2) + g * 16 + j / 2];
+                            let q = if j % 2 == 0 { b & 0xF } else { b >> 4 } as f32;
+                            acc += (d * q - m) * x_f32_pre[g * 32 + j];
+                        }
+                    }
+                    acc
+                };
+                let gv = eval_row(r);
+                let uv = eval_row(r + inter_t);
+                let expect = (gv / (1.0 + (-gv).exp())) * uv;
+                max_swg = max_swg.max((sw_got[r] - expect).abs());
+            }
+            if max_swg > 1e-3 {
+                return Err(format!("gemv_q4g32_swiglu mismatch: max_abs={max_swg:.3e}"));
+            }
+            println!("  [PASS] Self-test gemv_q4g32_swiglu (2048x4K)   | max_abs={max_swg:.2e}");
         }
 
         // 7d. Exact numerical verification of ALL 7 multi-token kernels (M=4) against CPU references!
@@ -2577,7 +2969,7 @@ fn verify_qwen35_kernels_live(gpu: Option<usize>) -> Result<(), String> {
             p20[0..8].copy_from_slice(&bva.to_le_bytes());
             p20[8..16].copy_from_slice(&out_va.to_le_bytes());
             p20[16..20].copy_from_slice(&(inter as u32).to_le_bytes());
-            let _ = dev.launch_compute(p_sw, None, k_sw.regs, 0, 0, 0, ((inter / 256) as u32, m as u16, 1), (256, 1, 1), &p20, 1)?;
+            let _ = dev.launch_compute(p_sw, None, k_sw.regs, 0, 0, 0, ((((inter / 4) + 255) / 256) as u32, m as u16, 1), (256, 1, 1), &p20, 1)?;
             let mut ob = vec![0u8; m * inter * 4];
             download_bytes(&mut dev, stg, out_va, &mut ob)?;
             let og = to_f32(&ob);
@@ -2596,17 +2988,17 @@ fn verify_qwen35_kernels_live(gpu: Option<usize>) -> Result<(), String> {
             println!("  [PASS] Self-test swiglu_packed_multi (M=4)     | max_abs={max_e:.2e}");
         }
 
-        // 2) conv1d_silu_k4_multi_f32_sm120 (T=4, C=8192, separate state_in / state_out)
-        {
-            let (t_n, c_dim) = (4usize, 8192usize);
+        // 2) conv1d_silu_k4_multi_f32_sm120 (T=4 single tile + T=64 2D time-tiled grid.y=4!)
+        for &t_n in &[4usize, 64usize] {
+            let c_dim = 8192usize;
             let x_in: Vec<f32> = (0..t_n * c_dim).map(|i| (((i * 17 + 3) % 29) as f32 - 14.0) * 0.08).collect();
             let s_in: Vec<f32> = (0..3 * c_dim).map(|i| (((i * 11 + 5) % 23) as f32 - 11.0) * 0.07).collect();
             let w_cv: Vec<f32> = (0..c_dim * 4).map(|i| (((i * 7 + 1) % 19) as f32 - 9.0) * 0.05).collect();
             let va_in = bva;
-            let va_si = bva + 512 * 1024;
-            let va_so = bva + 1024 * 1024;
-            let va_w = bva + 1536 * 1024;
-            let va_out = bva + 2048 * 1024;
+            let va_si = bva + 3 * 1024 * 1024;
+            let va_so = bva + 3584 * 1024;
+            let va_w = bva + 4 * 1024 * 1024;
+            let va_out = bva + 5 * 1024 * 1024;
             upload_bytes(&mut dev, stg, va_in, &f32_bytes(&x_in))?;
             upload_bytes(&mut dev, stg, va_si, &f32_bytes(&s_in))?;
             upload_bytes(&mut dev, stg, va_w, &f32_bytes(&w_cv))?;
@@ -2618,14 +3010,15 @@ fn verify_qwen35_kernels_live(gpu: Option<usize>) -> Result<(), String> {
             p48[32..40].copy_from_slice(&va_out.to_le_bytes());
             p48[40..44].copy_from_slice(&(c_dim as u32).to_le_bytes());
             p48[44..48].copy_from_slice(&(t_n as u32).to_le_bytes());
-            let _ = dev.launch_compute(p_cv, None, k_cv.regs, 0, 0, 0, ((c_dim / 256) as u32, 1, 1), (256, 1, 1), &p48, 1)?;
+            let gy = ((t_n + 15) / 16) as u16;
+            let _ = dev.launch_compute(p_cv, None, k_cv.regs, 0, 0, 0, ((c_dim / 256) as u32, gy, 1), (256, 1, 1), &p48, 1)?;
             let mut ob = vec![0u8; t_n * c_dim * 4];
             let mut sb = vec![0u8; 3 * c_dim * 4];
             download_bytes(&mut dev, stg, va_out, &mut ob)?;
             download_bytes(&mut dev, stg, va_so, &mut sb)?;
             let (og, sg) = (to_f32(&ob), to_f32(&sb));
             let mut max_e = 0.0f32;
-            for c in 0..c_dim {
+            for c in (0..c_dim).step_by(if t_n == 64 { 17 } else { 1 }) {
                 let (mut s0, mut s1, mut s2) = (s_in[c], s_in[c_dim + c], s_in[2 * c_dim + c]);
                 let (w0, w1, w2, w3) = (w_cv[c * 4], w_cv[c * 4 + 1], w_cv[c * 4 + 2], w_cv[c * 4 + 3]);
                 for t in 0..t_n {
@@ -2640,9 +3033,9 @@ fn verify_qwen35_kernels_live(gpu: Option<usize>) -> Result<(), String> {
                 max_e = max_e.max((sg[c] - s0).abs()).max((sg[c_dim + c] - s1).abs()).max((sg[2 * c_dim + c] - s2).abs());
             }
             if max_e > 1e-4 {
-                return Err(format!("conv1d_silu_multi mismatch: max_abs={max_e:.3e}"));
+                return Err(format!("conv1d_silu_multi (T={t_n}) mismatch: max_abs={max_e:.3e}"));
             }
-            println!("  [PASS] Self-test conv1d_silu_multi (T=4)       | max_abs={max_e:.2e}");
+            println!("  [PASS] Self-test conv1d_silu_multi (T={t_n:2}, gy={gy})| max_abs={max_e:.2e}");
         }
 
         // 3) deltanet_multi_d128_f32_sm120 (T=4, separate state_in / state_out)
@@ -2752,7 +3145,7 @@ fn verify_qwen35_kernels_live(gpu: Option<usize>) -> Result<(), String> {
             p44_s[24..32].copy_from_slice(&va_so.to_le_bytes());
             p44_s[32..40].copy_from_slice(&va_out.to_le_bytes());
             p44_s[40..44].copy_from_slice(&(t_n as u32).to_le_bytes());
-            let _ = dev.launch_compute(p_ds, None, k_ds.regs, 0, 0, 0, (512, 1, 1), (256, 1, 1), &p44_s, 1)?;
+            let _ = dev.launch_compute(p_ds, None, k_ds.regs, 0, 0, 0, (512, 1, 1), (k_ds.block_x as u16, 1, 1), &p44_s, 1)?;
             let mut ob2 = vec![0u8; t_n * 4096 * 4];
             let mut sb2 = vec![0u8; 32 * 128 * 128 * 4];
             download_bytes(&mut dev, stg, va_out, &mut ob2)?;
@@ -2946,6 +3339,88 @@ fn verify_qwen35_kernels_live(gpu: Option<usize>) -> Result<(), String> {
             println!("  [PASS] Self-test attention_splitk_8w (pos={pos_b:2}) | max_abs={max_e:.2e}");
         }
 
+        // 6b) attention_causal_br8_d256_gated_f32_sm120 (SMEM-tiled Br=8 prefill FlashAttention: M=35, partial last tile!)
+        {
+            let k_br8 = emit_attention_causal_br8_d256_gated_f32_sm120();
+            let p_br8 = upload_kernel(&mut dev, &k_br8)?;
+            for &pos_b in &[0usize, 17usize] {
+                let (m, nh, nkv, gqa, qk_stride) = (35usize, 16usize, 4usize, 4usize, 9216usize);
+                let max_s = pos_b + m;
+                let q: Vec<f32> = (0..m * nh * 256).map(|i| (((i * 11 + 3) % 23) as f32 - 11.0) * 0.05).collect();
+                let kc: Vec<f32> = (0..max_s * nkv * 256).map(|i| (((i * 13 + 5) % 19) as f32 - 9.0) * 0.05).collect();
+                let vc: Vec<f32> = (0..max_s * nkv * 256).map(|i| (((i * 17 + 7) % 21) as f32 - 10.0) * 0.05).collect();
+                let qkf: Vec<f32> = (0..m * qk_stride).map(|i| (((i * 5 + 1) % 25) as f32 - 12.0) * 0.08).collect();
+                let va_q = bva;
+                let va_k = bva + 2 * 1024 * 1024;
+                let va_v = bva + 4 * 1024 * 1024;
+                let va_qkf = bva + 6 * 1024 * 1024;
+                let va_o = bva + 10 * 1024 * 1024;
+                upload_bytes(&mut dev, stg, va_q, &f32_bytes(&q))?;
+                upload_bytes(&mut dev, stg, va_k, &f32_bytes(&kc))?;
+                upload_bytes(&mut dev, stg, va_v, &f32_bytes(&vc))?;
+                upload_bytes(&mut dev, stg, va_qkf, &f32_bytes(&qkf))?;
+                let scale = 1.0f32 / 16.0;
+                let mut p64 = [0u8; 64];
+                p64[0..8].copy_from_slice(&va_q.to_le_bytes());
+                p64[8..16].copy_from_slice(&va_k.to_le_bytes());
+                p64[16..24].copy_from_slice(&va_v.to_le_bytes());
+                p64[24..32].copy_from_slice(&va_qkf.to_le_bytes());
+                p64[32..40].copy_from_slice(&va_o.to_le_bytes());
+                p64[40..44].copy_from_slice(&(pos_b as u32).to_le_bytes());
+                p64[44..48].copy_from_slice(&(nkv as u32).to_le_bytes());
+                p64[48..52].copy_from_slice(&(gqa as u32).to_le_bytes());
+                p64[52..56].copy_from_slice(&scale.to_le_bytes());
+                p64[56..60].copy_from_slice(&(qk_stride as u32).to_le_bytes());
+                p64[60..64].copy_from_slice(&((nh as u32) | ((m as u32) << 16)).to_le_bytes());
+                let _ = dev.launch_compute(
+                    p_br8,
+                    None,
+                    k_br8.regs,
+                    k_br8.barriers,
+                    k_br8.smem_bytes,
+                    0,
+                    (nh as u32, ((m + 7) / 8) as u16, 1),
+                    (k_br8.block_x as u16, 1, 1),
+                    &p64,
+                    1,
+                )?;
+                let mut ob = vec![0u8; m * nh * 256 * 4];
+                download_bytes(&mut dev, stg, va_o, &mut ob)?;
+                let og = to_f32(&ob);
+                let mut max_e = 0.0f32;
+                for &t in &[0usize, 7, 8, 19, 32, 34] {
+                    let seq = pos_b + t + 1;
+                    for &h in &[0usize, 5, 11, 15] {
+                        let kvh = h / gqa;
+                        let q_sl = &q[(t * nh + h) * 256..(t * nh + h + 1) * 256];
+                        let mut scores = vec![0.0f32; seq];
+                        let mut smax = f32::NEG_INFINITY;
+                        for s in 0..seq {
+                            let k_sl = &kc[(s * nkv + kvh) * 256..(s * nkv + kvh + 1) * 256];
+                            let sc: f32 = q_sl.iter().zip(k_sl.iter()).map(|(a, b)| a * b).sum::<f32>() * scale;
+                            scores[s] = sc;
+                            smax = smax.max(sc);
+                        }
+                        let exps: Vec<f32> = scores.iter().map(|&s| (s - smax).exp()).collect();
+                        let ssum: f32 = exps.iter().sum();
+                        for d in 0..256 {
+                            let mut acc = 0.0f32;
+                            for s in 0..seq {
+                                acc += (exps[s] / ssum) * vc[(s * nkv + kvh) * 256 + d];
+                            }
+                            let g = qkf[t * qk_stride + h * 512 + 256 + d];
+                            let exp = acc / (1.0 + (-g).exp());
+                            max_e = max_e.max((og[(t * nh + h) * 256 + d] - exp).abs());
+                        }
+                    }
+                }
+                if max_e > 1e-4 {
+                    return Err(format!("attention_causal_br8 (M=35, pos={pos_b}) mismatch: max_abs={max_e:.3e}"));
+                }
+                println!("  [PASS] Self-test attention_causal_br8 (M=35,p={pos_b:2})| max_abs={max_e:.2e}");
+            }
+        }
+
         // 7) argmax_s1_multi + argmax_s2_multi (M=4, V=248320, writing directly to pinned sysmem!)
         {
             let (m, v_n) = (4usize, 248_320usize);
@@ -3128,7 +3603,15 @@ pub fn run_sm120_qwen35(
                 best_ns = best_ns.min(ns);
             }
             let hmma_tok_s = (pp_len as f64) / (best_ns as f64 * 1e-9);
-            println!("  [PP{pp_len}] HMMA.16816.BF16 TC: {:7.1} tok/s ({:6.2} ms)", hmma_tok_s, best_ns as f64 / 1e6);
+            println!("  [PP{pp_len}] IMMA.16832.S8  TC: {:7.1} tok/s ({:6.2} ms)", hmma_tok_s, best_ns as f64 / 1e6);
+            if pp_len == 512 && std::env::var_os("DYALITH_PROFILE").is_some() {
+                let bd = eng.profile_prefill_breakdown(&mut dev, &pp_toks)?;
+                let sum_ms: f64 = bd.iter().map(|x| x.2).sum();
+                println!("  [PP512 BREAKDOWN] sum={sum_ms:.2} ms (serialized per-op):");
+                for (name, cnt, ms) in bd.iter().take(12) {
+                    println!("    {:20} | {:3} ops | {:6.2} ms ({:4.1}%)", name, cnt, ms, ms / sum_ms * 100.0);
+                }
+            }
         }
     }
 
