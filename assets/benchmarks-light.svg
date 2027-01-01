@@ -1,0 +1,103 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 356" width="880" height="356" role="img" aria-label="Dyalith verified benchmarks vs CUDA and cuBLAS on NVIDIA Volta">
+  <defs>
+    <linearGradient id="barCyan-light" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#0e7490"/>
+      <stop offset="100%" stop-color="#06b6d4"/>
+    </linearGradient>
+    <linearGradient id="barRust-light" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#c2410c"/>
+      <stop offset="100%" stop-color="#f97316"/>
+    </linearGradient>
+  </defs>
+
+  <rect x="1" y="1" width="878" height="354" rx="14" fill="#ffffff" stroke="#d8dee9" stroke-width="1.5"/>
+
+  <text x="28" y="34" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15" font-weight="700" fill="#0f172a">Measured on Live Volta Silicon (0 CUDA, 0 ULP Exact Math)</text>
+  <text x="852" y="34" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" fill="#64748b">4x Volta 32 GiB PCIe Gen3 · Dual Xeon 6240R</text>
+  <line x1="28" y1="48" x2="852" y2="48" stroke="#d8dee9" stroke-width="1"/>
+
+  <!-- LEFT PANEL (x=28..414, width=386) -->
+  <g transform="translate(28, 66)">
+    <text x="0" y="14" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#0f172a">Cold Prefill Throughput (DeepSeek-V4.1-Flash MXFP4)</text>
+    <text x="0" y="31" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" fill="#64748b">Relative speedup vs CUDA baseline (higher is better)</text>
+
+    <g stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3,3">
+      <line x1="74" y1="44" x2="74" y2="188"/>
+      <line x1="148" y1="44" x2="148" y2="188"/>
+      <line x1="222" y1="44" x2="222" y2="188"/>
+      <line x1="296" y1="44" x2="296" y2="188"/>
+      <line x1="370" y1="44" x2="370" y2="188"/>
+    </g>
+
+    <text x="0" y="61" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#0f172a">Dyalith · 488K Cold</text>
+    <text x="386" y="61" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="700" fill="#0891b2">2,987 tok/s (5.1x)</text>
+    <rect x="0" y="69" width="378" height="20" rx="5" fill="url(#barCyan-light)"/>
+
+    <text x="0" y="112" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#0f172a">Dyalith · 248K Cold</text>
+    <text x="386" y="112" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="700" fill="#0891b2">2,537 tok/s (3.4x)</text>
+    <rect x="0" y="120" width="252" height="20" rx="5" fill="url(#barCyan-light)" opacity="0.82"/>
+
+    <text x="0" y="163" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="500" fill="#475569">CUDA Baseline</text>
+    <text x="386" y="163" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" fill="#64748b">1.0x</text>
+    <rect x="0" y="171" width="74" height="18" rx="5" fill="#cbd5e1"/>
+
+    <text x="0" y="206" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" fill="#64748b">0x</text>
+    <text x="74" y="206" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" fill="#64748b">1x</text>
+    <text x="148" y="206" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" fill="#64748b">2x</text>
+    <text x="222" y="206" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" fill="#64748b">3x</text>
+    <text x="296" y="206" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" fill="#64748b">4x</text>
+    <text x="370" y="206" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" fill="#64748b">5x</text>
+  </g>
+
+  <line x1="440" y1="64" x2="440" y2="278" stroke="#d8dee9" stroke-width="1"/>
+
+  <!-- RIGHT PANEL (x=466..852, width=386) -->
+  <g transform="translate(466, 66)">
+    <text x="0" y="14" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#0f172a">Single V100S Hand-Emitted SASS (2304³, 0 ULP)</text>
+    <text x="0" y="31" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" fill="#64748b">Relative throughput vs cuBLAS FP16 baseline (higher is better)</text>
+
+    <g stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3,3">
+      <line x1="125" y1="44" x2="125" y2="188"/>
+      <line x1="250" y1="44" x2="250" y2="188"/>
+      <line x1="375" y1="44" x2="375" y2="188"/>
+    </g>
+
+    <text x="0" y="61" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#0f172a">Symmetric X@Xᵀ (2-bit)</text>
+    <text x="386" y="61" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="700" fill="#ea580c">97.01 eff TF (1.48x)</text>
+    <rect x="0" y="69" width="370" height="20" rx="5" fill="url(#barRust-light)"/>
+
+    <text x="0" y="112" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#0f172a">Fused 2-Bit Ternary</text>
+    <text x="386" y="112" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="700" fill="#ea580c">77.94 TF (+19.1%)</text>
+    <rect x="0" y="120" width="298" height="20" rx="5" fill="url(#barRust-light)" opacity="0.82"/>
+
+    <text x="0" y="163" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="500" fill="#475569">cuBLAS FP16 Baseline</text>
+    <text x="386" y="163" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" fill="#64748b">1.00x</text>
+    <rect x="0" y="171" width="250" height="18" rx="5" fill="#cbd5e1"/>
+
+    <text x="0" y="206" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" fill="#64748b">0.0x</text>
+    <text x="125" y="206" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" fill="#64748b">0.5x</text>
+    <text x="250" y="206" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" fill="#64748b">1.0x</text>
+    <text x="375" y="206" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" fill="#64748b">1.5x</text>
+  </g>
+
+  <!-- Bottom KPI Footer Bar -->
+  <line x1="28" y1="292" x2="852" y2="292" stroke="#d8dee9" stroke-width="1"/>
+  <g transform="translate(28, 304)">
+    <g transform="translate(0, 0)">
+      <text x="0" y="14" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="700" fill="#0891b2">0 / 5,120 diffs</text>
+      <text x="0" y="31" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.8" fill="#64748b">0 ULP GPU == CPU MoE</text>
+    </g>
+    <g transform="translate(208, 0)">
+      <text x="0" y="14" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="700" fill="#ea580c">876 GB/s</text>
+      <text x="0" y="31" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.8" fill="#64748b">~97% V100S HBM2 peak</text>
+    </g>
+    <g transform="translate(416, 0)">
+      <text x="0" y="14" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="700" fill="#0f172a">111.9 / 284.1 tok/s</text>
+      <text x="0" y="31" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.8" fill="#64748b">Live MXFP4 / IQ2 decode</text>
+    </g>
+    <g transform="translate(650, 0)">
+      <text x="0" y="14" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="700" fill="#0891b2">229 / 229 PASS</text>
+      <text x="0" y="31" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.8" fill="#64748b">Static SASS audit · 0 XIDs</text>
+    </g>
+  </g>
+</svg>
