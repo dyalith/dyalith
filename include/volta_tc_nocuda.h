@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: LicenseRef-MITNC-1.0 */
+/* SPDX-License-Identifier: LicenseRef-MIT-NoClaude-OpenAI-1.0 */
 /* Copyright (c) 2026 Dyalith Authors */
 
 #ifndef VOLTA_TC_NOCUDA_H

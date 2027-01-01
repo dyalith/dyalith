@@ -3,7 +3,7 @@
 **Brand:** **Dyalith** (`"Direct-to-Silicon, Bit-Exact AI Inference"`, made by Copersil)
 
 **Repository:** `https://github.com/dyalith/dyalith` (historical baseline commit `a57d091` on `main`)  
-**Licensing Update:** All `19` workspace crates are now unified under the **MIT + NO CLAUDE License (MITNC-1.0)** (`SPDX-License-Identifier: LicenseRef-MITNC-1.0`; see [`LICENSE`](LICENSE) and [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)), superseding the earlier open-core tier draft in Section 4.  
+**Licensing Update:** All `19` workspace crates are unified under the **MIT + No Claude or OpenAI License (`MIT-NoClaude-OpenAI-1.0`)** (`SPDX-License-Identifier: LicenseRef-MIT-NoClaude-OpenAI-1.0`; see [`LICENSE`](LICENSE) and [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)).  
 **Baseline Inventory:** `38` `.rs` files | `137,900` LOC | `150` `#[test]` functions | `0` external crates (`std`-only) | `0` CUDA userspace libs  
 **Scope:** This document covers exact coupling cuts, an acyclic Cargo workspace DAG, and a hardcoded-hardware audit. It also defines commercial open-core boundaries, zero-overhead static trait seams, and a Phase 2 decomposition map for large source modules.  
 **Constraints Preserved:** The workspace stays pure Rust with `std` only (zero external crates) and zero `libcuda.so` or `ptxas` dependencies. All `150` `#[test]` functions stay intact without weakening. The workspace keeps the C-ABI surface (`include/volta_tc_nocuda.h` and all 10 `volta_tc_*`/`volta_dev_*` symbols), `VOLTA_*` environment variables, and `VTBRN001`/`VTKV0001` binary magics unchanged for compatibility.
@@ -27,7 +27,7 @@
   - `sampling -> ds4_tokenizer::{THINK_START_ID, THINK_END_ID}` (`sampling.rs:10`) and `sampling -> ops_sm70::VOCAB_SHARD_*` (`sampling.rs:454`).
   - `main.rs:38-88` duplicates `f32_to_f16` and `f16_to_f32` locally and does not use a shared codec crate.
   - `server.rs:2074-2231` has `#[cfg(test)]` references to `ds4_tokenizer::{ChatTurn, Ds4Tokenizer}` (resolved through `[dev-dependencies]` on `dyalith-tokenizer`).
-- **Result:** Creating two small zero-bloat Layer 0 crates gives a **17-crate acyclic Cargo workspace**. Those crates are `dyalith-core` (**MIT**, model-agnostic) and `dyalith-spec` (**Apache-2.0**, shared layout contract). The workspace has `0` prod SCCs, `0` prod+dev SCCs, and `0` uncovered edges across all `38` files. All `150/150` tests stay intact.
+- **Result:** Creating two small zero-bloat Layer 0 crates gives an acyclic Cargo workspace (`17` crates at Phase 1; now `19` crates with `dyalith-shield` and `dyatop`). `dyalith-core` (model-agnostic) and `dyalith-spec` (shared layout contract) give `0` prod SCCs, `0` prod+dev SCCs, and `0` uncovered edges across all `38` baseline files. All workspace crates share [`LICENSE`](LICENSE) (`MIT-NoClaude-OpenAI-1.0`).
 
 ---
 
@@ -114,57 +114,57 @@ Checked with Tarjan SCC in Python against the extracted `deps.json`:
 - **Uncovered Edges:** `0` prod | `0` test
 - **Cycles:** `SCCs (prod) = []` | `SCCs (prod + dev) = []`
 
-| Layer | Crate Name | License Tier | Source Files Assigned (38 total) | LOC | `#[test]` | `[dependencies]` | `[dev-dependencies]` |
+| Layer | Crate Name | Structural Tier | Source Files Assigned (38 total) | LOC | `#[test]` | `[dependencies]` | `[dev-dependencies]` |
 |---:|---|---|---|---:|---:|---|---|
-| 0 | `dyalith-core` | MIT | *(new carved modules: `dtype.rs, json.rs, iq2_lut.rs, abi_consts.rs` — cuts C1–C5)* | ~600* | 0* | *(none)* | — |
-| 0 | `dyalith-hal-nvrm` | MIT | `nv_abi.rs, qmd_volta.rs, volta_dev.rs` | 4,368 | 7 | *(none)* | — |
-| 0 | `dyalith-spec` | Apache-2.0 | *(new carved modules: `kv_layout.rs, expert_layout.rs, tokens.rs` — cuts C6–C10)* | ~300* | 0* | `dyalith-core` | — |
-| 0 | `dyalith-formats` | Apache-2.0 | `safetensors.rs, gguf.rs` | 2,179 | 7 | `dyalith-core` | — |
-| 1 | `dyalith-isa-sm70` | MIT | `sass_hmma.rs, sass_sm70.rs, gemm_sm70.rs, gemm_v3_sm70.rs, gemm_ns_sm70.rs, ternary_sm70.rs, gemv_ternary_sm70.rs, pack_sm70.rs, cubin_elf.rs, cubin_emit.rs, fp8_sm70.rs, mxfp4_sm70.rs, mla_sm70.rs, exact_moe_sm70.rs, iq2xxs_sm70.rs, ops_sm70.rs, audit_sass.rs` | 39,712 | 22 | `dyalith-core` | — |
-| 1 | `dyalith-config` | Apache-2.0 | `maya_config.rs` (+ cuts C11 `default_brain_dir`, C12 `parse_focus_file_spec`) | 2,110 | 10 | `dyalith-core, dyalith-spec` | — |
-| 1 | `dyalith-exact-moe` | Commercial | `exact_moe.rs` | 5,216 | 10 | `dyalith-core` | — |
-| 2 | `dyalith-cpu` | Commercial | `cpu_moe_avx512.rs` | 7,056 | 5 | `dyalith-core, dyalith-exact-moe` | `dyalith-formats` |
-| 2 | `dyalith-kv` | Commercial | `kv_store.rs` | 3,139 | 14 | `dyalith-core, dyalith-spec, dyalith-hal-nvrm` | — |
-| 2 | `dyalith-brain` | Commercial / Ent | `brain_store.rs` | 2,828 | 9 | `dyalith-core, dyalith-spec, dyalith-config` | — |
-| 2 | `dyalith-tokenizer` | Apache-2.0 | `ds4_tokenizer.rs, engram_norm_table.rs` | 3,426 | 7 | `dyalith-core, dyalith-spec, dyalith-formats` | — |
-| 3 | `dyalith-sampling` | Commercial | `sampling.rs` | 4,904 | 13 | `dyalith-core, dyalith-spec, dyalith-formats, dyalith-config` | — |
-| 3 | `dyalith-runtime` | Enterprise | `multi_volta.rs` (+ `pack_slot_to_hmma16_staging` ext fn) | 7,847 | 19 | `dyalith-core, dyalith-spec, dyalith-hal-nvrm, dyalith-formats, dyalith-isa-sm70, dyalith-exact-moe, dyalith-cpu` | — |
-| 4 | `dyalith-engine` | Commercial / Ent | `ds4_engine.rs` (+ cut C13 `engram_par.rs`) | 26,594 | 17 | `dyalith-core, dyalith-spec, dyalith-hal-nvrm, dyalith-formats, dyalith-isa-sm70, dyalith-config, dyalith-exact-moe, dyalith-cpu, dyalith-kv, dyalith-brain, dyalith-tokenizer, dyalith-sampling, dyalith-runtime` | — |
-| 5 | `dyalith-server` | Enterprise | `server.rs, webui.rs` | 3,321 | 10 | `dyalith-core, dyalith-hal-nvrm, dyalith-config, dyalith-brain, dyalith-engine` | `dyalith-tokenizer` |
-| 5 | `dyalith-verify` | Pro / Internal | `ds4_bench.rs, ds4_layer0.rs` | 22,162 | 0 | `dyalith-core, dyalith-spec, dyalith-hal-nvrm, dyalith-formats, dyalith-isa-sm70, dyalith-config, dyalith-exact-moe, dyalith-cpu, dyalith-kv, dyalith-brain, dyalith-tokenizer, dyalith-sampling, dyalith-runtime, dyalith-engine, dyalith-server` | — |
-| 6 | `dyalith-cli` | Root Facade (MIT C-ABI/Bin) | `src/lib.rs, src/main.rs` | 3,038 | 0 | `dyalith-core, dyalith-hal-nvrm, dyalith-isa-sm70, dyalith-config, dyalith-tokenizer, dyalith-engine, dyalith-server, dyalith-verify` *(optional pure C-ABI gate)* | — |
+| 0 | `dyalith-core` | Foundation | *(new carved modules: `dtype.rs, json.rs, iq2_lut.rs, abi_consts.rs` — cuts C1–C5)* | ~600* | 0* | *(none)* | — |
+| 0 | `dyalith-hal-nvrm` | Foundation | `nv_abi.rs, qmd_volta.rs, volta_dev.rs` | 4,368 | 7 | *(none)* | — |
+| 0 | `dyalith-spec` | Interop / SDK | *(new carved modules: `kv_layout.rs, expert_layout.rs, tokens.rs` — cuts C6–C10)* | ~300* | 0* | `dyalith-core` | — |
+| 0 | `dyalith-formats` | Interop / SDK | `safetensors.rs, gguf.rs` | 2,179 | 7 | `dyalith-core` | — |
+| 1 | `dyalith-isa-sm70` | Foundation | `sass_hmma.rs, sass_sm70.rs, gemm_sm70.rs, gemm_v3_sm70.rs, gemm_ns_sm70.rs, ternary_sm70.rs, gemv_ternary_sm70.rs, pack_sm70.rs, cubin_elf.rs, cubin_emit.rs, fp8_sm70.rs, mxfp4_sm70.rs, mla_sm70.rs, exact_moe_sm70.rs, iq2xxs_sm70.rs, ops_sm70.rs, audit_sass.rs` | 39,712 | 22 | `dyalith-core` | — |
+| 1 | `dyalith-config` | Interop / SDK | `maya_config.rs` (+ cuts C11 `default_brain_dir`, C12 `parse_focus_file_spec`) | 2,110 | 10 | `dyalith-core, dyalith-spec` | — |
+| 1 | `dyalith-exact-moe` | Core Engine | `exact_moe.rs` | 5,216 | 10 | `dyalith-core` | — |
+| 2 | `dyalith-cpu` | Core Engine | `cpu_moe_avx512.rs` | 7,056 | 5 | `dyalith-core, dyalith-exact-moe` | `dyalith-formats` |
+| 2 | `dyalith-kv` | Core Engine | `kv_store.rs` | 3,139 | 14 | `dyalith-core, dyalith-spec, dyalith-hal-nvrm` | — |
+| 2 | `dyalith-brain` | Runtime & API | `brain_store.rs` | 2,828 | 9 | `dyalith-core, dyalith-spec, dyalith-config` | — |
+| 2 | `dyalith-tokenizer` | Interop / SDK | `ds4_tokenizer.rs, engram_norm_table.rs` | 3,426 | 7 | `dyalith-core, dyalith-spec, dyalith-formats` | — |
+| 3 | `dyalith-sampling` | Core Engine | `sampling.rs` | 4,904 | 13 | `dyalith-core, dyalith-spec, dyalith-formats, dyalith-config` | — |
+| 3 | `dyalith-runtime` | Runtime & API | `multi_volta.rs` (+ `pack_slot_to_hmma16_staging` ext fn) | 7,847 | 19 | `dyalith-core, dyalith-spec, dyalith-hal-nvrm, dyalith-formats, dyalith-isa-sm70, dyalith-exact-moe, dyalith-cpu` | — |
+| 4 | `dyalith-engine` | Core Engine | `ds4_engine.rs` (+ cut C13 `engram_par.rs`) | 26,594 | 17 | `dyalith-core, dyalith-spec, dyalith-hal-nvrm, dyalith-formats, dyalith-isa-sm70, dyalith-config, dyalith-exact-moe, dyalith-cpu, dyalith-kv, dyalith-brain, dyalith-tokenizer, dyalith-sampling, dyalith-runtime` | — |
+| 5 | `dyalith-server` | Runtime & API | `server.rs, webui.rs` | 3,321 | 10 | `dyalith-core, dyalith-hal-nvrm, dyalith-config, dyalith-brain, dyalith-engine` | `dyalith-tokenizer` |
+| 5 | `dyalith-verify` | Verification | `ds4_bench.rs, ds4_layer0.rs` | 22,162 | 0 | `dyalith-core, dyalith-spec, dyalith-hal-nvrm, dyalith-formats, dyalith-isa-sm70, dyalith-config, dyalith-exact-moe, dyalith-cpu, dyalith-kv, dyalith-brain, dyalith-tokenizer, dyalith-sampling, dyalith-runtime, dyalith-engine, dyalith-server` | — |
+| 6 | `dyalith-cli` | Root Facade (CLI + C-ABI) | `src/lib.rs, src/main.rs` | 3,038 | 0 | `dyalith-core, dyalith-hal-nvrm, dyalith-isa-sm70, dyalith-config, dyalith-tokenizer, dyalith-engine, dyalith-server, dyalith-verify` | — |
 
-*\*The baseline totals above include the LOC carved from existing files (`137,900` total across all 38 baseline files). These cuts add no code and drop no code.*
+*\*The baseline totals above include the LOC carved from existing files (`137,900` total across all 38 baseline files). All 19 current crates (including `dyalith-shield` and `dyatop`) are licensed uniformly under `MIT-NoClaude-OpenAI-1.0`.*
 
 ```mermaid
 flowchart BT
-  subgraph L0["Layer 0 (Foundation)"]
-    core["dyalith-core (MIT)"]
-    hal["dyalith-hal-nvrm (MIT)"]
-    spec["dyalith-spec (Apache-2.0)"]
-    weights["dyalith-formats (Apache-2.0)"]
+  subgraph L0["Layer 0 (Foundation & Interop)"]
+    core["dyalith-core"]
+    hal["dyalith-hal-nvrm"]
+    spec["dyalith-spec"]
+    weights["dyalith-formats"]
   end
   subgraph L1["Layer 1 (ISA / Config / Exact Math)"]
-    isa["dyalith-isa-sm70 (MIT)"]
-    cfg["dyalith-config (Apache-2.0)"]
-    exmoe["dyalith-exact-moe (Comm)"]
+    isa["dyalith-isa-sm70"]
+    cfg["dyalith-config"]
+    exmoe["dyalith-exact-moe"]
   end
   subgraph L2["Layer 2 (Subsystems)"]
-    cpumoe["dyalith-cpu (Comm)"]
-    kv["dyalith-kv (Comm)"]
-    brain["dyalith-brain (Comm/Ent)"]
-    tok["dyalith-tokenizer (Apache-2.0)"]
+    cpumoe["dyalith-cpu"]
+    kv["dyalith-kv"]
+    brain["dyalith-brain"]
+    tok["dyalith-tokenizer"]
   end
   subgraph L3["Layer 3 (Sampling / Multi-GPU)"]
-    samp["dyalith-sampling (Comm)"]
-    cluster["dyalith-runtime (Ent)"]
+    samp["dyalith-sampling"]
+    cluster["dyalith-runtime"]
   end
   subgraph L4["Layer 4 (Orchestrator)"]
-    eng["dyalith-engine (Comm/Ent)"]
+    eng["dyalith-engine"]
   end
   subgraph L5["Layer 5 (API & Verify)"]
-    srv["dyalith-server (Ent)"]
-    ver["dyalith-verify (Pro)"]
+    srv["dyalith-server"]
+    ver["dyalith-verify"]
   end
   root["dyalith-cli / dyalith (bin + staticlib C-ABI)"]
 
@@ -231,23 +231,20 @@ Severity legend: **CRITICAL** breaks or corrupts non-`z8` or non-DS4 hardware. *
 
 ---
 
-## 4. Historical Open-Core Boundary Draft (Superseded by Unified MITNC-1.0)
+## 4. Structural Crate Boundaries (Unified `MIT-NoClaude-OpenAI-1.0`)
 
-> **Current License:** All workspace crates (`19` crates, including `dyalith-shield` and `dyatop`) are now published together under the single **MIT + NO CLAUDE License (MITNC-1.0)** in [`LICENSE`](LICENSE). The DAG layering below remains enforced structurally so lower-layer hardware crates (`dyalith-core`, `dyalith-hal-nvrm`, `dyalith-isa-sm70`) remain model-agnostic and standalone.
+> **Unified License:** All `19` workspace crates (including `dyalith-shield` and `dyatop`) are published together under the single **MIT + No Claude or OpenAI License (`MIT-NoClaude-OpenAI-1.0`)** in [`LICENSE`](LICENSE). The DAG layering below is enforced structurally so lower-layer hardware crates (`dyalith-core`, `dyalith-hal-nvrm`, `dyalith-isa-sm70`) remain model-agnostic and standalone.
 
-Strict licensing rule: **Dependency arrows point ONLY from higher-restriction tiers down to lower-restriction tiers.** MIT crates NEVER use Apache-2.0, Commercial, or Enterprise crates. The Section 2 DAG confirms this rule: `dyalith-core` has zero dependencies, `dyalith-hal-nvrm` has zero dependencies, and `dyalith-isa-sm70` uses `dyalith-core` only.
-
-| Tier | License | Workspace Crates | Value Proposition & Commercial Gate |
-|---|---|---|---|
-| **Open-Source PoC (`sm_70`)** | **MIT** | `dyalith-core, dyalith-hal-nvrm, dyalith-isa-sm70` (+ optional C-ABI `staticlib` of `libvolta_tc_nocuda.a`) | Public proof-of-concept and adoption funnel. Includes bare-metal Linux driver client, native 128-bit Volta `sm_70` SASS assembler, and FP16/Ternary/FP8/MXFP4/IQ2_XXS/MLA kernels. Also includes zero-`ptxas` ELF64 `.cubin` generator and static `audit-sass` verifier. Zero model or server lock-in. |
-| **Open SDK / Interop** | **Apache-2.0** | `dyalith-spec, dyalith-formats, dyalith-config, dyalith-tokenizer` | Model-format interop: SafeTensors, GGUF, and JSON config. Also includes BPE tokenizer, Engram tables, and memory-layout contract. Ecosystem contributors can add new open model specs (Qwen/Llama-MoE) and loaders cleanly. |
-| **Commercial Runtime** | **Commercial SDK** (source-available/proprietary license) | `dyalith-exact-moe, dyalith-cpu, dyalith-kv, dyalith-sampling, dyalith-engine` | Core performance IP: bit-exact associative `CPU == GPU` `HMMA.884` + `AVX-512 VNNI` MoE. Adds `TurboQuant` 4M–10M O(1)-VRAM KV and official FP4 KV. Adds zero-bias vocab-shard Top-64 exact sampling, speculative `DSpark` tree verifier, and continuous batching. Future sibling ISA backends (`dyalith-isa-sm75, dyalith-isa-sm89, dyalith-isa-sm90a, dyalith-isa-sm100a, dyalith-isa-sm120a`) slot in here commercially. |
-| **Enterprise Edition** | **Enterprise License** | `dyalith-runtime, dyalith-brain, dyalith-server` *(+ future multi-node HA, RBAC, audit logs)* | Production multi-GPU and multi-socket scale-out. Includes NUMA hugepage pools, SLRU with preemptible staging ring, and GPU-resident zero-NCCL AllReduce. Adds cooperative CPU+GPU partition controller and SHA-256 portable `.brain` KV containers. Also includes OpenAI/SSE server and DSML tool streaming. Adds WebUI plus graceful checkpoint and reload. |
-| **Internal / Pro Tooling** | **Pro / Eval** | `dyalith-verify` | Full silicon verification and regression suite (`PR #2`..`#39`). Includes P2P bandwidth checks and benchmark JSON/Markdown exporter. |
+| Structural Tier | Workspace Crates | Scope & Modularity Boundary |
+|---|---|---|
+| **Bare-Metal Foundation (`sm_70`)** | `dyalith-core, dyalith-hal-nvrm, dyalith-isa-sm70` (+ C-ABI `libvolta_tc_nocuda.a`) | Model-agnostic hardware stack: Linux `/dev/nvidia*` RM/UVM driver client, native 128-bit Volta `sm_70` SASS assembler, FP16/Ternary/FP8/MXFP4/IQ2_XXS/MLA kernels, zero-`ptxas` ELF64 `.cubin` emitter, and static `--audit-sass` verifier. Compiles standalone with zero model or server crates. |
+| **Model Formats & Spec** | `dyalith-spec, dyalith-formats, dyalith-config, dyalith-tokenizer` | Model-format interop: SafeTensors, GGUF, JSON config, BPE tokenizer, Engram tables, and memory-layout contracts. |
+| **Exact Math & Inference Core** | `dyalith-exact-moe, dyalith-cpu, dyalith-kv, dyalith-sampling, dyalith-shield, dyalith-engine` | Bit-exact associative `CPU == GPU` `HMMA.884` + `AVX-512 VNNI` MoE, `TurboQuant` 4M–10.5M O(1)-VRAM KV and FP4 KV, zero-bias vocab-shard sampling, speculative `DSpark`/`TreeSpark`, continuous batching, and prompt-injection defense (`dyalith-shield`). Future sibling ISA backends (`sm_75/80/89/90a/100a/120a`) plug cleanly into this layer. |
+| **Multi-GPU Runtime & Serving** | `dyalith-runtime, dyalith-brain, dyalith-server, dyatop` | NUMA hugepage pools, SLRU with preemptible staging ring, GPU-resident zero-NCCL AllReduce, SHA-256 portable `.brain` KV containers, OpenAI/SSE server + DSML tool streaming, embedded WebUI, and live console monitor (`dyatop`). |
+| **Silicon Verification** | `dyalith-verify` | Hardware verification, offline red-team gates (`--pr52-verify`), and regression suites (`--pr2-verify`..`--pr52-verify`). |
 
 **Boundary Check:**
-- Moving `EXP_Q2_*` (C9) out of `mxfp4_sm70.rs` and `VOCAB_SHARD_*` (C4) into `dyalith-core` keeps the MIT PoC standalone. It compiles through `cargo build -p dyalith-core -p dyalith-hal-nvrm -p dyalith-isa-sm70` with **zero** Commercial or Enterprise source trees.
-- Future **Commercial Licensing Partition:** `dyalith-isa-sm70` is pure MIT and model-agnostic. Isolated commercial repositories or submodules can ship `dyalith-engine, dyalith-runtime, dyalith-server` and `dyalith-isa-sm75/sm89/sm90a/sm100a/sm120a` with zero circularity.
+- Moving `EXP_Q2_*` (C9) out of `mxfp4_sm70.rs` and `VOCAB_SHARD_*` (C4) into `dyalith-core` keeps the lower hardware layers completely model-agnostic (`cargo check -p dyalith-core -p dyalith-hal-nvrm -p dyalith-isa-sm70` requires zero engine or server crates).
 
 ---
 

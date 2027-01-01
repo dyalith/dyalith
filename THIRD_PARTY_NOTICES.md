@@ -55,3 +55,11 @@ are implemented from scratch in pure Rust from public specifications and researc
   decoding (`crates/dyalith-sampling/`, `crates/dyalith-engine/`)
 - **Volta `sm_70` ISA references:** Jia et al. (`arXiv:1804.06826`), `tinygrad`,
   `MaxAs`, `TuringAs`, `CuAssembler`, and `alesha-pro/llm.asm`.
+
+## 5. License Template Attribution
+
+- **Scope:** Root [`LICENSE`](LICENSE) (`MIT-NoClaude-OpenAI-1.0`,
+  `SPDX-License-Identifier: LicenseRef-MIT-NoClaude-OpenAI-1.0`).
+- **Upstream Templates:**
+  - [nentor/noco-licenses](https://github.com/nentor/noco-licenses) (`MIT-NoClaude-OpenAI-1.0`).
+  - [the-shop/mitnc](https://github.com/the-shop/mitnc) (`MITNC-1.0`, `Copyright (c) 2026 The Shop`).
