@@ -1,0 +1,15 @@
+[package]
+name = "dyalith-cpu"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Dyalith AVX-512 CPU MoE execution pool"
+
+[dependencies]
+dyalith-core.workspace = true
+dyalith-exact-moe.workspace = true
+
+[dev-dependencies]
+dyalith-formats.workspace = true

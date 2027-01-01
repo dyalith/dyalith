@@ -1,0 +1,11 @@
+[package]
+name = "dyalith-exact-moe"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Dyalith bit-exact associative MoE math and 2-bit scale packing"
+
+[dependencies]
+dyalith-core.workspace = true

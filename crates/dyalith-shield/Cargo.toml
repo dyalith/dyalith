@@ -1,0 +1,13 @@
+[package]
+name = "dyalith-shield"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Dyalith Shield — zero-crate prompt-injection defense, KV provenance tracking, egress firewall, and white-box Tier-0 telemetry"
+
+[dependencies]
+dyalith-core.workspace = true
+dyalith-spec.workspace = true
+dyalith-config.workspace = true

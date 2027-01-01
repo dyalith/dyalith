@@ -1,0 +1,13 @@
+[package]
+name = "dyalith-brain"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Dyalith portable SHA-256 brain container and KV shadow cache"
+
+[dependencies]
+dyalith-core.workspace = true
+dyalith-spec.workspace = true
+dyalith-config.workspace = true

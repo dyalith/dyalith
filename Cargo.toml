@@ -1,0 +1,90 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/dyalith-core",
+    "crates/dyalith-hal-nvrm",
+    "crates/dyalith-spec",
+    "crates/dyalith-formats",
+    "crates/dyalith-isa-sm70",
+    "crates/dyalith-config",
+    "crates/dyalith-shield",
+    "crates/dyalith-exact-moe",
+    "crates/dyalith-cpu",
+    "crates/dyalith-kv",
+    "crates/dyalith-brain",
+    "crates/dyalith-tokenizer",
+    "crates/dyalith-sampling",
+    "crates/dyalith-runtime",
+    "crates/dyalith-engine",
+    "crates/dyalith-server",
+    "crates/dyatop",
+    "crates/dyalith-verify",
+    ".",
+]
+
+[workspace.package]
+version = "0.2.0"
+edition = "2021"
+license-file = "LICENSE"
+repository = "https://github.com/dyalith/dyalith"
+homepage = "https://dyalith.ai"
+
+[workspace.dependencies]
+dyalith-core = { path = "crates/dyalith-core" }
+dyalith-hal-nvrm = { path = "crates/dyalith-hal-nvrm" }
+dyalith-spec = { path = "crates/dyalith-spec" }
+dyalith-formats = { path = "crates/dyalith-formats" }
+dyalith-isa-sm70 = { path = "crates/dyalith-isa-sm70" }
+dyalith-config = { path = "crates/dyalith-config" }
+dyalith-shield = { path = "crates/dyalith-shield" }
+dyalith-exact-moe = { path = "crates/dyalith-exact-moe" }
+dyalith-cpu = { path = "crates/dyalith-cpu" }
+dyalith-kv = { path = "crates/dyalith-kv" }
+dyalith-brain = { path = "crates/dyalith-brain" }
+dyalith-tokenizer = { path = "crates/dyalith-tokenizer" }
+dyalith-sampling = { path = "crates/dyalith-sampling" }
+dyalith-runtime = { path = "crates/dyalith-runtime" }
+dyalith-engine = { path = "crates/dyalith-engine" }
+dyalith-server = { path = "crates/dyalith-server" }
+dyalith-verify = { path = "crates/dyalith-verify" }
+
+[package]
+name = "dyalith-cli"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Dyalith — Bare-Metal, Bit-Exact AI Inference Engine (pure Rust, static sm_70 SASS assembler and checker, OpenAI/SSE server, 0 external crates)"
+
+[lib]
+name = "volta_tc_nocuda"
+crate-type = ["rlib", "staticlib"]
+
+[[bin]]
+name = "dyalith"
+path = "src/main.rs"
+
+[dependencies]
+dyalith-core.workspace = true
+dyalith-hal-nvrm.workspace = true
+dyalith-spec.workspace = true
+dyalith-formats.workspace = true
+dyalith-isa-sm70.workspace = true
+dyalith-config.workspace = true
+dyalith-shield.workspace = true
+dyalith-exact-moe.workspace = true
+dyalith-cpu.workspace = true
+dyalith-kv.workspace = true
+dyalith-brain.workspace = true
+dyalith-tokenizer.workspace = true
+dyalith-sampling.workspace = true
+dyalith-runtime.workspace = true
+dyalith-engine.workspace = true
+dyalith-server.workspace = true
+dyalith-verify.workspace = true
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1

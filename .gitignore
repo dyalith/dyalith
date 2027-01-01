@@ -1,0 +1,15 @@
+/target/
+*.cubin
+*.o
+*.so
+*.bin
+*.bak
+*.orig
+*.swp
+.DS_Store
+.env
+.env.*
+config.json
+*.brain
+*.vtkv
+*.vtkv.*

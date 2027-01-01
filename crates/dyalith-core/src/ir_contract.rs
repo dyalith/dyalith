@@ -1,0 +1,730 @@
+//! Multi-architecture IR, exactness obligation, and backend contract types.
+//!
+//! Defines three zero-cost layers shared across target backends in this engine:
+//! - **Layer 1 (Exact-Integer Tensor IR metadata):** value-range anchors,
+//!   integer accumulator exactness proofs, floating-point characterization
+//!   gates, and the `arXiv:2608.06812` base-13 MXFP4 limb contract.
+//! - **Layer 2 (Schedule IR metadata):** tile geometry, pipeline depth,
+//!   async copy mode, and shared-memory feasibility checks against [`ArchCaps`].
+//! - **Layer 3 (Backend trait):** [`IsaBackend`] and [`AuditLimits`].
+
+/// Global memory to shared memory copy mechanism supported by a target SM family.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AsyncCopyMode {
+    /// Synchronous register-staged global loads (`LDG` -> `STS`).
+    Sync,
+    /// Ampere/Ada asynchronous global-to-shared copy (`cp.async`).
+    CpAsync,
+    /// Hopper/Blackwell Tensor Memory Accelerator asynchronous bulk copy (`TMA`).
+    Tma,
+}
+
+impl AsyncCopyMode {
+    #[inline]
+    const fn rank(self) -> u8 {
+        match self {
+            Self::Sync => 0,
+            Self::CpAsync => 1,
+            Self::Tma => 2,
+        }
+    }
+
+    /// Returns `true` when `self` can execute on hardware advertising `max_mode`.
+    #[inline]
+    pub const fn is_supported_by(self, max_mode: Self) -> bool {
+        self.rank() <= max_mode.rank()
+    }
+}
+
+/// Host kernel-driver / resource-manager control plane used to drive a device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ControlPlaneKind {
+    /// Proprietary NVIDIA RM for Volta (`sm_70`), covered by R580 LTSB until
+    /// June 2028. Open kernel modules and mainline `nova` are GSP-only (`sm_75+`).
+    ProprietaryRmVolta,
+    /// GSP-backed open kernel modules / mainline `nova` control plane (`sm_75+`).
+    OpenRmGsp,
+    /// Host CPU mock control plane for offline verification and tests.
+    MockCpu,
+}
+
+/// Primary matrix multiply-accumulate instruction family for a target backend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MmaFamily {
+    /// `sm_70` `HMMA.884` (`mma.sync.m8n8k4.f16`) with 23-bit fraction truncation.
+    MmaSyncM8n8k4Fp16,
+    /// `sm_70+` exact 4-way signed/unsigned int8 dot product (`IDP4A`).
+    Idp4aExactI32,
+    /// `sm_75+` exact `s8 x s8 -> s32` IMMA (eliminates weight digit planes for `E2M1 x 2`).
+    MmaSyncImmaS8,
+    /// `sm_80`/`sm_86`/`sm_89` `mma.sync.m16n8k32.s8`.
+    MmaSyncM16n8k32S8,
+    /// `sm_90a` Hopper warpgroup MMA (`wgmma`) for FP8 or S8.
+    WgmmaFp8OrS8,
+    /// `sm_120a` consumer / RTX PRO Blackwell block-scaled `mma.sync.m16n8k64` MXFP4 (no `tcgen05`).
+    MmaSyncM16n8k64Mxf4BlockScale,
+    /// `sm_100a` datacenter Blackwell `tcgen05.mma` (`kind::i8`, `kind::mxf4`, `mxf4nvf4`, `mxf8f6f4` + TMEM).
+    Tcgen05Mma,
+}
+
+/// Hardware capabilities and auditor limits for an SM architecture family.
+///
+/// `sm_count` is intentionally `Option<u32>` and set to `None` in architecture
+/// family constants; callers populate it at runtime from device discovery
+/// rather than hardcoding a single SKU count.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ArchCaps {
+    pub arch_tag: &'static str,
+    pub sm_count: Option<u32>,
+    pub reserved_top_gprs: u32,
+    pub max_smem_bytes: u32,
+    pub max_regs_per_thread: u32,
+    pub max_barriers: u32,
+    pub async_copy: AsyncCopyMode,
+    pub control_plane: ControlPlaneKind,
+    pub primary_mma: MmaFamily,
+    pub has_tcgen05: bool,
+    pub has_tmem: bool,
+    pub supports_bf16_tc: bool,
+    pub supports_fp8_tc: bool,
+    pub supports_fp4_tc: bool,
+    pub supports_imma_s8: bool,
+}
+
+/// Volta (`sm_70`) architecture capabilities.
+///
+/// Per-SM max shared memory is 96 KiB (`98_304` B), top 2 allocated GPRs per
+/// thread are reserved by hardware, and the control plane is proprietary RM.
+pub const ARCH_SM70_VOLTA: ArchCaps = ArchCaps {
+    arch_tag: "sm_70",
+    sm_count: None,
+    reserved_top_gprs: 2,
+    max_smem_bytes: 98_304,
+    max_regs_per_thread: 255,
+    max_barriers: 16,
+    async_copy: AsyncCopyMode::Sync,
+    control_plane: ControlPlaneKind::ProprietaryRmVolta,
+    primary_mma: MmaFamily::MmaSyncM8n8k4Fp16,
+    has_tcgen05: false,
+    has_tmem: false,
+    supports_bf16_tc: false,
+    supports_fp8_tc: false,
+    supports_fp4_tc: false,
+    supports_imma_s8: false,
+};
+
+/// Turing (`sm_75`) architecture capabilities (GSP open RM, exact `s8` IMMA).
+pub const ARCH_SM75_TURING: ArchCaps = ArchCaps {
+    arch_tag: "sm_75",
+    sm_count: None,
+    reserved_top_gprs: 0,
+    max_smem_bytes: 65_536,
+    max_regs_per_thread: 255,
+    max_barriers: 16,
+    async_copy: AsyncCopyMode::Sync,
+    control_plane: ControlPlaneKind::OpenRmGsp,
+    primary_mma: MmaFamily::MmaSyncImmaS8,
+    has_tcgen05: false,
+    has_tmem: false,
+    supports_bf16_tc: false,
+    supports_fp8_tc: false,
+    supports_fp4_tc: false,
+    supports_imma_s8: true,
+};
+
+/// Ampere (`sm_80`) architecture capabilities (`cp.async`, BF16 TC, `m16n8k32.s8`).
+pub const ARCH_SM80_AMPERE: ArchCaps = ArchCaps {
+    arch_tag: "sm_80",
+    sm_count: None,
+    reserved_top_gprs: 0,
+    max_smem_bytes: 167_936,
+    max_regs_per_thread: 255,
+    max_barriers: 16,
+    async_copy: AsyncCopyMode::CpAsync,
+    control_plane: ControlPlaneKind::OpenRmGsp,
+    primary_mma: MmaFamily::MmaSyncM16n8k32S8,
+    has_tcgen05: false,
+    has_tmem: false,
+    supports_bf16_tc: true,
+    supports_fp8_tc: false,
+    supports_fp4_tc: false,
+    supports_imma_s8: true,
+};
+
+/// Ada Lovelace (`sm_89`) architecture capabilities (`cp.async`, BF16 + FP8 TC).
+pub const ARCH_SM89_ADA: ArchCaps = ArchCaps {
+    arch_tag: "sm_89",
+    sm_count: None,
+    reserved_top_gprs: 0,
+    max_smem_bytes: 102_400,
+    max_regs_per_thread: 255,
+    max_barriers: 16,
+    async_copy: AsyncCopyMode::CpAsync,
+    control_plane: ControlPlaneKind::OpenRmGsp,
+    primary_mma: MmaFamily::MmaSyncM16n8k32S8,
+    has_tcgen05: false,
+    has_tmem: false,
+    supports_bf16_tc: true,
+    supports_fp8_tc: true,
+    supports_fp4_tc: false,
+    supports_imma_s8: true,
+};
+
+/// Hopper (`sm_90a`) architecture capabilities (`TMA`, `wgmma`, BF16 + FP8 TC).
+pub const ARCH_SM90A_HOPPER: ArchCaps = ArchCaps {
+    arch_tag: "sm_90a",
+    sm_count: None,
+    reserved_top_gprs: 0,
+    max_smem_bytes: 233_472,
+    max_regs_per_thread: 255,
+    max_barriers: 16,
+    async_copy: AsyncCopyMode::Tma,
+    control_plane: ControlPlaneKind::OpenRmGsp,
+    primary_mma: MmaFamily::WgmmaFp8OrS8,
+    has_tcgen05: false,
+    has_tmem: false,
+    supports_bf16_tc: true,
+    supports_fp8_tc: true,
+    supports_fp4_tc: false,
+    supports_imma_s8: true,
+};
+
+/// Datacenter Blackwell (`sm_100a`) capabilities (`TMA`, `tcgen05.mma`, TMEM, FP4 TC).
+pub const ARCH_SM100A_BLACKWELL_DC: ArchCaps = ArchCaps {
+    arch_tag: "sm_100a",
+    sm_count: None,
+    reserved_top_gprs: 0,
+    max_smem_bytes: 233_472,
+    max_regs_per_thread: 255,
+    max_barriers: 16,
+    async_copy: AsyncCopyMode::Tma,
+    control_plane: ControlPlaneKind::OpenRmGsp,
+    primary_mma: MmaFamily::Tcgen05Mma,
+    has_tcgen05: true,
+    has_tmem: true,
+    supports_bf16_tc: true,
+    supports_fp8_tc: true,
+    supports_fp4_tc: true,
+    supports_imma_s8: true,
+};
+
+/// Consumer / RTX PRO Blackwell (`sm_120a`) capabilities (`TMA`, block-scaled MXFP4, no `tcgen05`/TMEM).
+pub const ARCH_SM120A_BLACKWELL_WORKSTATION: ArchCaps = ArchCaps {
+    arch_tag: "sm_120a",
+    sm_count: None,
+    reserved_top_gprs: 0,
+    max_smem_bytes: 102_400,
+    max_regs_per_thread: 255,
+    max_barriers: 16,
+    async_copy: AsyncCopyMode::Tma,
+    control_plane: ControlPlaneKind::OpenRmGsp,
+    primary_mma: MmaFamily::MmaSyncM16n8k64Mxf4BlockScale,
+    has_tcgen05: false,
+    has_tmem: false,
+    supports_bf16_tc: true,
+    supports_fp8_tc: true,
+    supports_fp4_tc: true,
+    supports_imma_s8: true,
+};
+
+// ---------------------------------------------------------------------------
+// Layer 1: Exact-Integer Tensor IR metadata
+// ---------------------------------------------------------------------------
+
+/// Default minimum randomized MMA probes required to clear [`FpCharacterizationGate`].
+pub const MIN_FP_CHARACTERIZATION_MMAS: u64 = 100_000_000;
+
+/// Layer 1 signed integer range and shared exponent anchor for a tensor operand.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ValueRangeSpec {
+    pub bit_width: u8,
+    pub signed_min: i64,
+    pub signed_max: i64,
+    pub exponent_anchor: i16,
+}
+
+/// Proof obligation asserting a dot-product accumulation fits a signed accumulator
+/// without wraparound or saturation: `k_dim * abs_a_max * abs_b_max < 2^(acc_bits - 1)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExactnessObligation {
+    pub k_dim: u32,
+    pub abs_a_max: u32,
+    pub abs_b_max: u32,
+    pub acc_bits: u8,
+}
+
+impl ExactnessObligation {
+    /// Worst-case absolute accumulation `k_dim * abs_a_max * abs_b_max` using
+    /// saturating `u128` arithmetic (mathematically exact for all `u32` inputs
+    /// since `(u32::MAX)^3 < 2^96 < u128::MAX`).
+    #[inline]
+    pub const fn max_abs_sum_u128(&self) -> u128 {
+        let per_term = (self.abs_a_max as u128).saturating_mul(self.abs_b_max as u128);
+        (self.k_dim as u128).saturating_mul(per_term)
+    }
+
+    /// Returns `true` if `|sum| < 2^(acc_bits - 1)` holds for all admissible inputs.
+    ///
+    /// Returns `false` for invalid accumulator widths (`acc_bits == 0 || acc_bits > 127`).
+    /// For example, `s8 x s8 -> s32` (`abs_a_max = 128`, `abs_b_max = 128`,
+    /// `acc_bits = 32`) passes at `k_dim = 131_071` and fails at `k_dim = 131_072`.
+    #[inline]
+    pub const fn is_proven_exact(&self) -> bool {
+        if self.acc_bits == 0 || self.acc_bits > 127 {
+            return false;
+        }
+        let signed_bound = 1u128 << (self.acc_bits - 1);
+        self.max_abs_sum_u128() < signed_bound
+    }
+}
+
+/// Empirical hardware characterization gate for non-integer FP Tensor Core paths.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FpCharacterizationGate {
+    pub min_random_mmas: u64,
+    pub observed_random_mmas: u64,
+    pub mismatches: u64,
+}
+
+impl Default for FpCharacterizationGate {
+    fn default() -> Self {
+        Self {
+            min_random_mmas: MIN_FP_CHARACTERIZATION_MMAS,
+            observed_random_mmas: 0,
+            mismatches: 0,
+        }
+    }
+}
+
+impl FpCharacterizationGate {
+    /// Returns `true` iff at least `min_random_mmas` probes ran with zero mismatches.
+    #[inline]
+    pub const fn is_cleared(&self) -> bool {
+        self.observed_random_mmas >= self.min_random_mmas && self.mismatches == 0
+    }
+}
+
+/// Ozaki base-13 MXFP4 limb decomposition contract (`arXiv:2608.06812`).
+///
+/// E2M1 magnitudes `{0, 0.5, 1, 1.5, 2, 3, 4, 6}` doubled into exact integers
+/// span `[-12, 12]`, giving a maximum absolute magnitude of `12` and radix `13`.
+/// Floating-point Tensor Core execution of these limbs requires clearing
+/// [`FpCharacterizationGate`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OzakiBase13Mxfp4Spec {
+    pub limb_radix: u8,
+    pub e2m1_doubled_abs_max: u8,
+    pub requires_char_gate: bool,
+}
+
+impl OzakiBase13Mxfp4Spec {
+    pub const DEFAULT: Self = Self {
+        limb_radix: 13,
+        e2m1_doubled_abs_max: 12,
+        requires_char_gate: true,
+    };
+}
+
+impl Default for OzakiBase13Mxfp4Spec {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Layer 2: Schedule IR metadata
+// ---------------------------------------------------------------------------
+
+/// Hardware-independent tile schedule metadata checked against [`ArchCaps`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScheduleTileSpec {
+    pub tile_m: u32,
+    pub tile_n: u32,
+    pub tile_k: u32,
+    pub pipeline_stages: u8,
+    pub async_copy: AsyncCopyMode,
+    pub shared_mem_bytes: u32,
+    pub num_warps: u16,
+}
+
+impl ScheduleTileSpec {
+    /// Returns `true` when shared-memory usage and copy mode fit `caps`.
+    #[inline]
+    pub const fn fits_arch(&self, caps: &ArchCaps) -> bool {
+        self.shared_mem_bytes <= caps.max_smem_bytes
+            && self.async_copy.is_supported_by(caps.async_copy)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Layer 3: Backend trait & auditor limits
+// ---------------------------------------------------------------------------
+
+/// Static per-architecture limits consumed by kernel binary/IR auditors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AuditLimits {
+    pub max_smem_bytes: u32,
+    pub reserved_top_gprs: u32,
+    pub max_regs_per_thread: u32,
+    pub max_barriers: u32,
+}
+
+impl AuditLimits {
+    /// Derives auditor limits directly from an [`ArchCaps`] descriptor.
+    #[inline]
+    pub const fn from_arch_caps(caps: &ArchCaps) -> Self {
+        Self {
+            max_smem_bytes: caps.max_smem_bytes,
+            reserved_top_gprs: caps.reserved_top_gprs,
+            max_regs_per_thread: caps.max_regs_per_thread,
+            max_barriers: caps.max_barriers,
+        }
+    }
+}
+
+/// Target ISA backend contract implementing kernel auditing and launch defaults.
+pub trait IsaBackend: Send + Sync + 'static {
+    const CAPS: ArchCaps;
+    type KernelBlob: Send + Sync;
+    type AuditStats;
+
+    fn arch_tag(&self) -> &'static str;
+
+    #[inline]
+    fn audit_limits(&self) -> AuditLimits {
+        AuditLimits::from_arch_caps(&Self::CAPS)
+    }
+
+    fn audit_kernel(&self, k: &Self::KernelBlob) -> Result<Self::AuditStats, Vec<String>>;
+
+    #[inline]
+    fn streamk_default_ctas(&self, sm_count: u32) -> u32 {
+        sm_count.saturating_mul(2)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ALL_ARCHES: [ArchCaps; 7] = [
+        ARCH_SM70_VOLTA,
+        ARCH_SM75_TURING,
+        ARCH_SM80_AMPERE,
+        ARCH_SM89_ADA,
+        ARCH_SM90A_HOPPER,
+        ARCH_SM100A_BLACKWELL_DC,
+        ARCH_SM120A_BLACKWELL_WORKSTATION,
+    ];
+
+    #[test]
+    fn arch_capability_matrix_invariants() {
+        for caps in ALL_ARCHES {
+            assert_eq!(
+                caps.sm_count, None,
+                "{} must not hardcode sm_count",
+                caps.arch_tag
+            );
+            assert!(caps.max_smem_bytes > 0);
+            assert_eq!(caps.max_regs_per_thread, 255);
+            assert_eq!(caps.max_barriers, 16);
+        }
+
+        // Volta (sm_70): proprietary RM, top-2 reserved GPRs, Sync copy, no IMMA/BF16/FP8/FP4.
+        assert_eq!(ARCH_SM70_VOLTA.arch_tag, "sm_70");
+        assert_eq!(ARCH_SM70_VOLTA.reserved_top_gprs, 2);
+        assert_eq!(ARCH_SM70_VOLTA.max_smem_bytes, 98_304);
+        assert_eq!(ARCH_SM70_VOLTA.async_copy, AsyncCopyMode::Sync);
+        assert_eq!(
+            ARCH_SM70_VOLTA.control_plane,
+            ControlPlaneKind::ProprietaryRmVolta
+        );
+        assert_eq!(ARCH_SM70_VOLTA.primary_mma, MmaFamily::MmaSyncM8n8k4Fp16);
+        assert!(!ARCH_SM70_VOLTA.has_tcgen05);
+        assert!(!ARCH_SM70_VOLTA.has_tmem);
+        assert!(!ARCH_SM70_VOLTA.supports_bf16_tc);
+        assert!(!ARCH_SM70_VOLTA.supports_fp8_tc);
+        assert!(!ARCH_SM70_VOLTA.supports_fp4_tc);
+        assert!(!ARCH_SM70_VOLTA.supports_imma_s8);
+
+        // sm_75+ families use OpenRmGsp and support exact s8 IMMA.
+        for caps in &ALL_ARCHES[1..] {
+            assert_eq!(caps.control_plane, ControlPlaneKind::OpenRmGsp);
+            assert!(caps.supports_imma_s8);
+        }
+
+        assert_eq!(ARCH_SM75_TURING.primary_mma, MmaFamily::MmaSyncImmaS8);
+        assert_eq!(ARCH_SM75_TURING.async_copy, AsyncCopyMode::Sync);
+        assert!(!ARCH_SM75_TURING.supports_bf16_tc);
+
+        assert_eq!(ARCH_SM80_AMPERE.async_copy, AsyncCopyMode::CpAsync);
+        assert_eq!(ARCH_SM80_AMPERE.primary_mma, MmaFamily::MmaSyncM16n8k32S8);
+        assert!(ARCH_SM80_AMPERE.supports_bf16_tc);
+        assert!(!ARCH_SM80_AMPERE.supports_fp8_tc);
+        assert!(!ARCH_SM80_AMPERE.supports_fp4_tc);
+
+        assert_eq!(ARCH_SM89_ADA.async_copy, AsyncCopyMode::CpAsync);
+        assert!(ARCH_SM89_ADA.supports_bf16_tc);
+        assert!(ARCH_SM89_ADA.supports_fp8_tc);
+        assert!(!ARCH_SM89_ADA.supports_fp4_tc);
+
+        assert_eq!(ARCH_SM90A_HOPPER.async_copy, AsyncCopyMode::Tma);
+        assert_eq!(ARCH_SM90A_HOPPER.primary_mma, MmaFamily::WgmmaFp8OrS8);
+        assert!(ARCH_SM90A_HOPPER.supports_bf16_tc);
+        assert!(ARCH_SM90A_HOPPER.supports_fp8_tc);
+        assert!(!ARCH_SM90A_HOPPER.supports_fp4_tc);
+        assert!(!ARCH_SM90A_HOPPER.has_tcgen05);
+        assert!(!ARCH_SM90A_HOPPER.has_tmem);
+
+        // Critical Blackwell split: sm_100a has tcgen05 + TMEM, sm_120a does NOT.
+        assert_eq!(ARCH_SM100A_BLACKWELL_DC.async_copy, AsyncCopyMode::Tma);
+        assert_eq!(ARCH_SM100A_BLACKWELL_DC.primary_mma, MmaFamily::Tcgen05Mma);
+        assert!(ARCH_SM100A_BLACKWELL_DC.has_tcgen05);
+        assert!(ARCH_SM100A_BLACKWELL_DC.has_tmem);
+        assert!(ARCH_SM100A_BLACKWELL_DC.supports_fp4_tc);
+
+        assert_eq!(
+            ARCH_SM120A_BLACKWELL_WORKSTATION.async_copy,
+            AsyncCopyMode::Tma
+        );
+        assert_eq!(
+            ARCH_SM120A_BLACKWELL_WORKSTATION.primary_mma,
+            MmaFamily::MmaSyncM16n8k64Mxf4BlockScale
+        );
+        assert!(!ARCH_SM120A_BLACKWELL_WORKSTATION.has_tcgen05);
+        assert!(!ARCH_SM120A_BLACKWELL_WORKSTATION.has_tmem);
+        assert!(ARCH_SM120A_BLACKWELL_WORKSTATION.supports_fp4_tc);
+    }
+
+    #[test]
+    fn exactness_obligation_boundaries() {
+        // s8 x s8 -> s32: K * 128 * 128 < 2^31
+        let s8_ok = ExactnessObligation {
+            k_dim: 131_071,
+            abs_a_max: 128,
+            abs_b_max: 128,
+            acc_bits: 32,
+        };
+        let s8_fail = ExactnessObligation {
+            k_dim: 131_072,
+            ..s8_ok
+        };
+        assert_eq!(s8_ok.max_abs_sum_u128(), 2_147_467_264);
+        assert!(s8_ok.is_proven_exact());
+        assert_eq!(s8_fail.max_abs_sum_u128(), 2_147_483_648);
+        assert!(!s8_fail.is_proven_exact());
+
+        // E2M1 x 2 exact integers (abs_max = 12)
+        let ozaki = OzakiBase13Mxfp4Spec::default();
+        assert_eq!(ozaki.limb_radix, 13);
+        assert_eq!(ozaki.e2m1_doubled_abs_max, 12);
+        assert!(ozaki.requires_char_gate);
+        assert_eq!(ozaki, OzakiBase13Mxfp4Spec::DEFAULT);
+
+        let e2m1_ok = ExactnessObligation {
+            k_dim: 14_913_080,
+            abs_a_max: u32::from(ozaki.e2m1_doubled_abs_max),
+            abs_b_max: u32::from(ozaki.e2m1_doubled_abs_max),
+            acc_bits: 32,
+        };
+        let e2m1_fail = ExactnessObligation {
+            k_dim: 14_913_081,
+            ..e2m1_ok
+        };
+        assert_eq!(e2m1_ok.max_abs_sum_u128(), 2_147_483_520);
+        assert!(e2m1_ok.is_proven_exact());
+        assert_eq!(e2m1_fail.max_abs_sum_u128(), 2_147_483_664);
+        assert!(!e2m1_fail.is_proven_exact());
+
+        let mixed_s8_e2m1_ok = ExactnessObligation {
+            k_dim: 1_398_101,
+            abs_a_max: 128,
+            abs_b_max: 12,
+            acc_bits: 32,
+        };
+        let mixed_s8_e2m1_fail = ExactnessObligation {
+            k_dim: 1_398_102,
+            ..mixed_s8_e2m1_ok
+        };
+        assert_eq!(mixed_s8_e2m1_ok.max_abs_sum_u128(), 2_147_483_136);
+        assert!(mixed_s8_e2m1_ok.is_proven_exact());
+        assert_eq!(mixed_s8_e2m1_fail.max_abs_sum_u128(), 2_147_484_672);
+        assert!(!mixed_s8_e2m1_fail.is_proven_exact());
+
+        // Accumulator width guards
+        let acc_zero = ExactnessObligation {
+            k_dim: 0,
+            abs_a_max: 0,
+            abs_b_max: 0,
+            acc_bits: 0,
+        };
+        let acc_128 = ExactnessObligation {
+            acc_bits: 128,
+            ..acc_zero
+        };
+        let acc_1_zero = ExactnessObligation {
+            acc_bits: 1,
+            ..acc_zero
+        };
+        let acc_1_one = ExactnessObligation {
+            k_dim: 1,
+            abs_a_max: 1,
+            abs_b_max: 1,
+            acc_bits: 1,
+        };
+        let acc_127_max = ExactnessObligation {
+            k_dim: u32::MAX,
+            abs_a_max: u32::MAX,
+            abs_b_max: u32::MAX,
+            acc_bits: 127,
+        };
+        assert!(!acc_zero.is_proven_exact());
+        assert!(!acc_128.is_proven_exact());
+        assert!(acc_1_zero.is_proven_exact());
+        assert!(!acc_1_one.is_proven_exact());
+        assert!(acc_127_max.is_proven_exact());
+
+        let range = ValueRangeSpec {
+            bit_width: 4,
+            signed_min: -12,
+            signed_max: 12,
+            exponent_anchor: -1,
+        };
+        assert_eq!(range.bit_width, 4);
+        assert_eq!(range.signed_min, -12);
+        assert_eq!(range.signed_max, 12);
+        assert_eq!(range.exponent_anchor, -1);
+    }
+
+    #[test]
+    fn fp_characterization_gate_checks() {
+        let default_gate = FpCharacterizationGate::default();
+        assert_eq!(default_gate.min_random_mmas, MIN_FP_CHARACTERIZATION_MMAS);
+        assert!(!default_gate.is_cleared());
+
+        let too_few = FpCharacterizationGate {
+            min_random_mmas: MIN_FP_CHARACTERIZATION_MMAS,
+            observed_random_mmas: MIN_FP_CHARACTERIZATION_MMAS - 1,
+            mismatches: 0,
+        };
+        assert!(!too_few.is_cleared());
+
+        let with_mismatch = FpCharacterizationGate {
+            min_random_mmas: MIN_FP_CHARACTERIZATION_MMAS,
+            observed_random_mmas: MIN_FP_CHARACTERIZATION_MMAS,
+            mismatches: 1,
+        };
+        assert!(!with_mismatch.is_cleared());
+
+        let exact_pass = FpCharacterizationGate {
+            min_random_mmas: MIN_FP_CHARACTERIZATION_MMAS,
+            observed_random_mmas: MIN_FP_CHARACTERIZATION_MMAS,
+            mismatches: 0,
+        };
+        assert!(exact_pass.is_cleared());
+
+        let over_pass = FpCharacterizationGate {
+            min_random_mmas: MIN_FP_CHARACTERIZATION_MMAS,
+            observed_random_mmas: MIN_FP_CHARACTERIZATION_MMAS + 50_000_000,
+            mismatches: 0,
+        };
+        assert!(over_pass.is_cleared());
+    }
+
+    #[test]
+    fn schedule_tile_fits_arch_checks() {
+        let sync_96k = ScheduleTileSpec {
+            tile_m: 64,
+            tile_n: 64,
+            tile_k: 32,
+            pipeline_stages: 2,
+            async_copy: AsyncCopyMode::Sync,
+            shared_mem_bytes: 98_304,
+            num_warps: 8,
+        };
+        assert!(sync_96k.fits_arch(&ARCH_SM70_VOLTA));
+        assert!(!sync_96k.fits_arch(&ARCH_SM75_TURING));
+        assert!(sync_96k.fits_arch(&ARCH_SM80_AMPERE));
+
+        let sync_over_96k = ScheduleTileSpec {
+            shared_mem_bytes: 98_305,
+            ..sync_96k
+        };
+        assert!(!sync_over_96k.fits_arch(&ARCH_SM70_VOLTA));
+
+        let cp_async_64k = ScheduleTileSpec {
+            async_copy: AsyncCopyMode::CpAsync,
+            shared_mem_bytes: 65_536,
+            ..sync_96k
+        };
+        assert!(!cp_async_64k.fits_arch(&ARCH_SM70_VOLTA));
+        assert!(!cp_async_64k.fits_arch(&ARCH_SM75_TURING));
+        assert!(cp_async_64k.fits_arch(&ARCH_SM80_AMPERE));
+        assert!(cp_async_64k.fits_arch(&ARCH_SM89_ADA));
+        assert!(cp_async_64k.fits_arch(&ARCH_SM90A_HOPPER));
+        assert!(cp_async_64k.fits_arch(&ARCH_SM100A_BLACKWELL_DC));
+        assert!(cp_async_64k.fits_arch(&ARCH_SM120A_BLACKWELL_WORKSTATION));
+
+        let tma_228k = ScheduleTileSpec {
+            async_copy: AsyncCopyMode::Tma,
+            shared_mem_bytes: 233_472,
+            pipeline_stages: 4,
+            ..sync_96k
+        };
+        assert!(!tma_228k.fits_arch(&ARCH_SM80_AMPERE));
+        assert!(!tma_228k.fits_arch(&ARCH_SM89_ADA));
+        assert!(tma_228k.fits_arch(&ARCH_SM90A_HOPPER));
+        assert!(tma_228k.fits_arch(&ARCH_SM100A_BLACKWELL_DC));
+        assert!(!tma_228k.fits_arch(&ARCH_SM120A_BLACKWELL_WORKSTATION));
+
+        let tma_100k = ScheduleTileSpec {
+            shared_mem_bytes: 102_400,
+            ..tma_228k
+        };
+        assert!(tma_100k.fits_arch(&ARCH_SM120A_BLACKWELL_WORKSTATION));
+        let tma_over_100k = ScheduleTileSpec {
+            shared_mem_bytes: 102_401,
+            ..tma_228k
+        };
+        assert!(!tma_over_100k.fits_arch(&ARCH_SM120A_BLACKWELL_WORKSTATION));
+    }
+
+    #[test]
+    fn isa_backend_default_methods_and_audit_limits() {
+        struct MockVoltaBackend;
+
+        impl IsaBackend for MockVoltaBackend {
+            const CAPS: ArchCaps = ARCH_SM70_VOLTA;
+            type KernelBlob = u32;
+            type AuditStats = u32;
+
+            fn arch_tag(&self) -> &'static str {
+                Self::CAPS.arch_tag
+            }
+
+            fn audit_kernel(&self, k: &Self::KernelBlob) -> Result<Self::AuditStats, Vec<String>> {
+                if *k <= self.audit_limits().max_regs_per_thread {
+                    Ok(*k)
+                } else {
+                    Err(vec![format!("reg count {} exceeds limit", k)])
+                }
+            }
+        }
+
+        let backend = MockVoltaBackend;
+        assert_eq!(backend.arch_tag(), "sm_70");
+        assert_eq!(
+            backend.audit_limits(),
+            AuditLimits {
+                max_smem_bytes: 98_304,
+                reserved_top_gprs: 2,
+                max_regs_per_thread: 255,
+                max_barriers: 16,
+            }
+        );
+        assert_eq!(backend.audit_kernel(&64), Ok(64));
+        assert!(backend.audit_kernel(&256).is_err());
+        assert_eq!(backend.streamk_default_ctas(80), 160);
+        assert_eq!(backend.streamk_default_ctas(u32::MAX), u32::MAX);
+    }
+}

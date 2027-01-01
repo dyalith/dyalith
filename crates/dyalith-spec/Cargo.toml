@@ -1,0 +1,11 @@
+[package]
+name = "dyalith-spec"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Dyalith shared KV-cache, MoE expert layout, and special token contracts"
+
+[dependencies]
+dyalith-core.workspace = true

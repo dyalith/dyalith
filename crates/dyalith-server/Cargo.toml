@@ -1,0 +1,19 @@
+[package]
+name = "dyalith-server"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Dyalith OpenAI-compatible HTTP/SSE server, DSML tool streaming, and WebUI"
+
+[dependencies]
+dyalith-core.workspace = true
+dyalith-hal-nvrm.workspace = true
+dyalith-config.workspace = true
+dyalith-shield.workspace = true
+dyalith-brain.workspace = true
+dyalith-engine.workspace = true
+
+[dev-dependencies]
+dyalith-tokenizer.workspace = true

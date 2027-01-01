@@ -1,0 +1,10 @@
+[package]
+name = "dyalith-core"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Dyalith core scalar dtype codecs, RFC8259 JSON, IQ2 LUT, and ABI constants"
+
+[dependencies]

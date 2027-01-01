@@ -1,0 +1,24 @@
+[package]
+name = "dyalith-engine"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Dyalith core inference orchestrator, DSpark decoding, and continuous batching"
+
+[dependencies]
+dyalith-core.workspace = true
+dyalith-spec.workspace = true
+dyalith-hal-nvrm.workspace = true
+dyalith-formats.workspace = true
+dyalith-isa-sm70.workspace = true
+dyalith-config.workspace = true
+dyalith-shield.workspace = true
+dyalith-exact-moe.workspace = true
+dyalith-cpu.workspace = true
+dyalith-kv.workspace = true
+dyalith-brain.workspace = true
+dyalith-tokenizer.workspace = true
+dyalith-sampling.workspace = true
+dyalith-runtime.workspace = true

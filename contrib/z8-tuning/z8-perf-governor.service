@@ -1,0 +1,14 @@
+[Unit]
+Description=z8 Dynamic Inference Performance Governor (Pure-Rust Auto-Boost CPU/Uncore/C-states/Volta GPUs, 5m grace)
+After=local-fs.target nvidia-persistenced.service z8-volta-tune.service
+Wants=nvidia-persistenced.service z8-volta-tune.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/z8-perf-governor
+Restart=always
+RestartSec=2
+Nice=-5
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,12 @@
+[package]
+name = "dyalith-config"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Dyalith configuration, JSON serialization, and resource budget planner"
+
+[dependencies]
+dyalith-core.workspace = true
+dyalith-spec.workspace = true

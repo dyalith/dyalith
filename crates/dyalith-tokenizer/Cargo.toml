@@ -1,0 +1,14 @@
+[package]
+name = "dyalith-tokenizer"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Dyalith byte-level BPE tokenizer and Engram n-gram hasher"
+
+[dependencies]
+dyalith-core.workspace = true
+dyalith-spec.workspace = true
+dyalith-formats.workspace = true
+dyalith-shield.workspace = true

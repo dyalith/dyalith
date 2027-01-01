@@ -1,0 +1,11 @@
+[package]
+name = "dyalith-hal-nvrm"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Dyalith bare-metal Linux NVIDIA RM/UVM driver client and QMD runtime"
+
+[dependencies]
+dyalith-core.workspace = true

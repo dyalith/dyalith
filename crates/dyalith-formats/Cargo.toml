@@ -1,0 +1,11 @@
+[package]
+name = "dyalith-formats"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Dyalith SafeTensors and GGUF zero-copy weight loaders"
+
+[dependencies]
+dyalith-core.workspace = true

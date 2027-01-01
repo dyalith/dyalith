@@ -1,0 +1,11 @@
+[package]
+name = "dyalith-isa-sm70"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Dyalith native 128-bit sm_70 SASS assembler, kernels, cubin emitter, and static verifier"
+
+[dependencies]
+dyalith-core.workspace = true
