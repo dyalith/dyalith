@@ -449,10 +449,10 @@ struct ReplayTemplate {
     tracker: ReplayParityTracker,
 }
 
-const REPLAY_ARENA_BYTES: usize = 8 * 1024 * 1024; // 8 MiB WC VRAM (< 0.025% of 32 GiB!)
+const REPLAY_ARENA_BYTES: usize = 24 * 1024 * 1024; // 24 MiB WC VRAM (lazily allocated only on replay!)
 const MAX_REPLAY_TEMPLATES: usize = 128;
-const REPLAY_MAX_OPS_PER_TPL: usize = 64;
-const REPLAY_MAX_STEPS_PER_TPL: usize = 96;
+const REPLAY_MAX_OPS_PER_TPL: usize = 640;
+const REPLAY_MAX_STEPS_PER_TPL: usize = 768;
 
 /// Issue an explicit x86 `sfence` + Rust `Release` fence before ringing the GPFIFO doorbell
 /// so all WC BAR1 writes to QMDs/cbuf0/pushbuffers are globally ordered before Volta fetches them!

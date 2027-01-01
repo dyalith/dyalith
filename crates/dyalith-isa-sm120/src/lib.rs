@@ -8,5 +8,6 @@ pub mod audit_sass_sm120;
 pub mod backend;
 pub mod gemm_sm120;
 pub mod ops_sm120;
+pub mod qwen35_batched_sm120;
 pub mod qwen35_sm120;
 pub mod sass_sm120;
