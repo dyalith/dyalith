@@ -1,0 +1,63 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: "-D warnings"
+
+jobs:
+  verify:
+    name: Build, Test & Static SASS Audit (Linux x86_64)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Verify zero external crates in Cargo.lock
+        run: |
+          if grep -qE '^(source|checksum) =' Cargo.lock; then
+            echo "ERROR: External crate detected in Cargo.lock!"
+            exit 1
+          fi
+          echo "PASS: 0 external crates in Cargo.lock"
+
+      - name: Run workspace unit tests (debug)
+        run: cargo test --workspace
+
+      - name: Run workspace unit tests (release)
+        run: cargo test --release --workspace
+
+      - name: Build release static LTO binaries
+        run: cargo build --release --workspace
+
+      - name: Verify zero CUDA user-space linkage
+        run: |
+          ldd target/release/dyalith
+          if ldd target/release/dyalith | grep -qiE 'cuda|cublas|nccl|nvrtc|nvidia'; then
+            echo "ERROR: Unexpected CUDA/NVIDIA userspace library linked!"
+            exit 1
+          fi
+          ls -lh target/release/dyalith target/release/dyatop target/release/libvolta_tc_nocuda.a
+
+      - name: Verify CLI help and version flags
+        run: |
+          ./target/release/dyalith --help >/dev/null
+          ./target/release/dyalith --version
+          ./target/release/dyatop --help >/dev/null
+          ./target/release/dyatop --version
+
+      - name: Static sm_70 SASS verifier (--audit-sass)
+        run: ./target/release/dyalith --audit-sass
+
+      - name: Dyalith Shield red-team & parity gate (--pr52-verify)
+        run: ./target/release/dyalith --pr52-verify
+
+      - name: Pure-CPU exact MoE parity bench (--pr24-cpu-bench)
+        run: ./target/release/dyalith --pr24-cpu-bench

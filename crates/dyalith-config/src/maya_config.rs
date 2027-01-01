@@ -2105,7 +2105,7 @@ mod tests {
         cfg.max_context = 2_097_152; // 2M (>1M native window!)
         cfg.kv_mode = KvMode::Streaming;
         cfg.kv_format = KvFormat::TurboQuant;
-        cfg.ablate_path = Some("/mnt/raid0/models/refusal-directions/DeepSeek-V4.1-Flash-refusal-direction.gguf".to_string());
+        cfg.ablate_path = Some("/models/control-vectors/steering-v1.gguf".to_string());
         cfg.ablate_default = true;
         cfg.default_reasoning_effort = ReasoningEffort::Medium;
         cfg.default_sampling.temperature = 0.7;

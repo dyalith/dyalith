@@ -38,7 +38,7 @@ fn parse_args() -> Args {
         }
     };
     let mut a = Args {
-        url: "http://127.0.0.1:8090".to_string(),
+        url: "http://127.0.0.1:8091".to_string(),
         config_path: default_cfg,
         interval_ms: 500,
         theme: Theme::Classic,
@@ -92,7 +92,7 @@ fn parse_args() -> Args {
                     concat!(
                         "dyatop {} — Pure-Rust live console monitor for Dyalith (0 external crates)\n\n",
                         "Usage: dyatop [OPTIONS]\n",
-                        "  --url URL          Server endpoint (default: http://127.0.0.1:8090)\n",
+                        "  --url URL          Server endpoint (default: http://127.0.0.1:8091)\n",
                         "  --config PATH      Path to config.json for Bearer key\n",
                         "  --interval MS      Poll interval in ms (default: 500, range: 150..5000)\n",
                         "  --theme NAME       classic | gruvbox | mono (default: classic)\n",

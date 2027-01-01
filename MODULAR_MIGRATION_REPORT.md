@@ -4,8 +4,8 @@
 >
 > **Status Note:** This document records the historical Phase 1–4 monolith-to-workspace
 > migration (`17` crates). The workspace has since grown to `19` crates (`dyalith-shield`
-> and `dyatop` added), and **all crates are now unified under the MIT + NO CLAUDE License
-> (`MITNC-1.0`, see [`LICENSE`](LICENSE))**, superseding the earlier tier table below.
+> and `dyatop` added), and **all crates are unified under the MIT + No Claude or OpenAI
+> License (`MIT-NoClaude-OpenAI-1.0`, see [`LICENSE`](LICENSE))**.
 
 - **Repository:** `https://github.com/dyalith/dyalith`
 - **Git Ref:** `main` (root commit: `a57d091`, PR #39)
@@ -45,25 +45,25 @@
 
 ## 3. Workspace Architecture (`17` Crates, `8` Acyclic Layers)
 
-| Layer | Crate | Tier / License | Tests | Role |
+| Layer | Crate | Structural Tier | Tests | Role |
 |---:|---|---|---:|---|
-| L0 | `dyalith-core` | MIT | `5` | Scalar codecs, RFC8259 JSON, IQ2 LUT, ABI consts, `ir_contract.rs` |
-| L1 | `dyalith-hal-nvrm` | MIT | `11` | Bare-metal RM/UVM client, `GpuHal`, `TopologyDiscovery`, `LinuxSysfsTopology` |
-| L1 | `dyalith-isa-sm70` | MIT | `25` | `sm_70` SASS assembler, `ops_sm70/` (`11` modules), `.cubin`, `audit_sass`, `Sm70Backend` |
-| L1 | `dyalith-spec` | Apache-2.0 | `3` | Shared layout contract, `ModelArchitecture`, `DeepSeekV4FlashArch`, `GenericMoeDescriptor` |
-| L1 | `dyalith-formats` | Apache-2.0 | `7` | SafeTensors and GGUF parsers and loaders |
-| L1 | `dyalith-exact-moe` | Commercial | `10` | Bit-exact associative `HMMA.884` and `BinnedAcc16` MoE math |
-| L2 | `dyalith-config` | Apache-2.0 | `13` | Pure config parsing (`maya_config`), `DeploymentProfile`, strict `parse_proc_meminfo` |
-| L2 | `dyalith-cpu` | Commercial | `5` | AVX-512 / VNNI CPU MoE worker pool (`dev-dep: dyalith-formats`) |
-| L2 | `dyalith-kv` | Commercial | `14` | `TurboQuant`, FP4, and `CED` KV cache pools |
-| L2 | `dyalith-tokenizer` | Apache-2.0 | `7` | BPE tokenizer and Engram norm table (decoupled from CPU MoE) |
-| L3 | `dyalith-brain` | Commercial / Ent | `9` | Portable SHA-256 `VTBRN001` / `VTKV0001` containers and shadow cache |
-| L3 | `dyalith-runtime` | Enterprise | `20` | Multi-GPU NUMA pools, SLRU, P2P/GPU AllReduce (`multi_volta/`), `ExpertCachePolicy` |
-| L3 | `dyalith-sampling` | Commercial | `13` | Exact zero-bias vocab-shard Top-64, DSpark/TreeSpark checkers, drafters |
-| L4 | `dyalith-engine` | Commercial / Ent | `17` | Orchestrator (`ds4_engine/` `20` modules) and `engram_par.rs` |
-| L5 | `dyalith-server` | Enterprise | `10` | OpenAI/SSE API, DSML tool streaming, WebUI (`dev-dep: dyalith-tokenizer`) |
-| L6 | `dyalith-verify` | Pro / Internal | `0` | Hardware test and regression suites (`ds4_bench/` `8` modules, `ds4_layer0.rs`) |
-| L7 | `dyalith-cli` | Facade | `0` | Thin CLI entrypoint (`target/release/dyalith`) and `libvolta_tc_nocuda.a` C-ABI |
+| L0 | `dyalith-core` | Foundation | `5` | Scalar codecs, RFC8259 JSON, IQ2 LUT, ABI consts, `ir_contract.rs` |
+| L1 | `dyalith-hal-nvrm` | Foundation | `11` | Bare-metal RM/UVM client, `GpuHal`, `TopologyDiscovery`, `LinuxSysfsTopology` |
+| L1 | `dyalith-isa-sm70` | Foundation | `25` | `sm_70` SASS assembler, `ops_sm70/` (`11` modules), `.cubin`, `audit_sass`, `Sm70Backend` |
+| L1 | `dyalith-spec` | Interop / SDK | `3` | Shared layout contract, `ModelArchitecture`, `DeepSeekV4FlashArch`, `GenericMoeDescriptor` |
+| L1 | `dyalith-formats` | Interop / SDK | `7` | SafeTensors and GGUF parsers and loaders |
+| L1 | `dyalith-exact-moe` | Core Engine | `10` | Bit-exact associative `HMMA.884` and `BinnedAcc16` MoE math |
+| L2 | `dyalith-config` | Interop / SDK | `13` | Pure config parsing (`maya_config`), `DeploymentProfile`, strict `parse_proc_meminfo` |
+| L2 | `dyalith-cpu` | Core Engine | `5` | AVX-512 / VNNI CPU MoE worker pool (`dev-dep: dyalith-formats`) |
+| L2 | `dyalith-kv` | Core Engine | `14` | `TurboQuant`, FP4, and `CED` KV cache pools |
+| L2 | `dyalith-tokenizer` | Interop / SDK | `7` | BPE tokenizer and Engram norm table (decoupled from CPU MoE) |
+| L3 | `dyalith-brain` | Runtime & API | `9` | Portable SHA-256 `VTBRN001` / `VTKV0001` containers and shadow cache |
+| L3 | `dyalith-runtime` | Runtime & API | `20` | Multi-GPU NUMA pools, SLRU, P2P/GPU AllReduce (`multi_volta/`), `ExpertCachePolicy` |
+| L3 | `dyalith-sampling` | Core Engine | `13` | Exact zero-bias vocab-shard Top-64, DSpark/TreeSpark checkers, drafters |
+| L4 | `dyalith-engine` | Core Engine | `17` | Orchestrator (`ds4_engine/` `20` modules) and `engram_par.rs` |
+| L5 | `dyalith-server` | Runtime & API | `10` | OpenAI/SSE API, DSML tool streaming, WebUI (`dev-dep: dyalith-tokenizer`) |
+| L6 | `dyalith-verify` | Verification | `0` | Hardware test and regression suites (`ds4_bench/` `8` modules, `ds4_layer0.rs`) |
+| L7 | `dyalith-cli` | Root Facade | `0` | Thin CLI entrypoint (`target/release/dyalith`) and `libvolta_tc_nocuda.a` C-ABI |
 
 **Total:** `169` unit tests across `15` tested library crates (`0` errors, `0` ignored).
 
@@ -99,4 +99,4 @@ Phase 3 follows the multi-arch zero-CUDA roadmap (`B4.1–B4.3`):
 1. **Debug-only test overflow (Fixed):** `crates/dyalith-cpu/src/cpu_moe_avx512.rs` (`test_iq2_q15_quantization_exact_and_no_overflow`) now uses `wrapping_mul` and passes in both debug and release builds.
 2. **CLI `--help` / `--version` (Fixed):** `src/main.rs` now handles `-h`/`--help` and `-V`/`--version`, and `--print-systemd-unit` defaults to `/usr/local/bin/dyalith` and `%h/.config/dyalith/config.json`.
 3. **Architecture follow-ups:** Configure `dyalith-cli` default features to compile standalone C-ABI `libvolta_tc_nocuda.a` with `--no-default-features`. Add `dyalith-isa-sm75` (`IMMA s8` and `OpenRmGsp`) as the first sibling backend. Use `TopologyDiscovery` and `DeploymentProfile` in `dyalith-runtime`, `dyalith-cpu`, `dyalith-config` to retire remaining host-specific assumptions from `ARCHITECTURE_BLUEPRINT.md` Section 3.
-4. **Unified licensing (Completed):** All `19` workspace crates inherit `license-file = "LICENSE"` (**MIT + NO CLAUDE License (MITNC-1.0)**, `SPDX-License-Identifier: LicenseRef-MITNC-1.0`) via `[workspace.package]`. See [`LICENSE`](LICENSE) and [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
+4. **Unified licensing (Completed):** All `19` workspace crates inherit `license-file = "LICENSE"` (**MIT + No Claude or OpenAI License (`MIT-NoClaude-OpenAI-1.0`)**, `SPDX-License-Identifier: LicenseRef-MIT-NoClaude-OpenAI-1.0`) via `[workspace.package]`. See [`LICENSE`](LICENSE) and [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
