@@ -1,59 +1,75 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 640" width="1280" height="640" role="img" aria-label="Dyalith Social Preview">
-  <defs>
-    <radialGradient id="glowCyan" cx="18%" cy="22%" r="55%">
-      <stop offset="0%" stop-color="#0891b2" stop-opacity="0.22"/>
-      <stop offset="100%" stop-color="#0b0f16" stop-opacity="0"/>
-    </radialGradient>
-    <radialGradient id="glowRust" cx="86%" cy="80%" r="50%">
-      <stop offset="0%" stop-color="#ea580c" stop-opacity="0.18"/>
-      <stop offset="100%" stop-color="#0b0f16" stop-opacity="0"/>
-    </radialGradient>
-    <linearGradient id="spPrismL" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#22d3ee"/><stop offset="100%" stop-color="#0891b2"/>
-    </linearGradient>
-    <linearGradient id="spPrismR" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#fb923c"/><stop offset="100%" stop-color="#ea580c"/>
-    </linearGradient>
-  </defs>
+  <rect width="1280" height="640" fill="#090B0F"/>
+  <g stroke="#121720" stroke-width="1">
+    <line x1="64" y1="0" x2="64" y2="640"/>
+    <line x1="128" y1="0" x2="128" y2="640"/>
+    <line x1="192" y1="0" x2="192" y2="640"/>
+    <line x1="256" y1="0" x2="256" y2="640"/>
+    <line x1="320" y1="0" x2="320" y2="640"/>
+    <line x1="384" y1="0" x2="384" y2="640"/>
+    <line x1="448" y1="0" x2="448" y2="640"/>
+    <line x1="512" y1="0" x2="512" y2="640"/>
+    <line x1="576" y1="0" x2="576" y2="640"/>
+    <line x1="640" y1="0" x2="640" y2="640"/>
+    <line x1="704" y1="0" x2="704" y2="640"/>
+    <line x1="768" y1="0" x2="768" y2="640"/>
+    <line x1="832" y1="0" x2="832" y2="640"/>
+    <line x1="896" y1="0" x2="896" y2="640"/>
+    <line x1="960" y1="0" x2="960" y2="640"/>
+    <line x1="1024" y1="0" x2="1024" y2="640"/>
+    <line x1="1088" y1="0" x2="1088" y2="640"/>
+    <line x1="1152" y1="0" x2="1152" y2="640"/>
+    <line x1="1216" y1="0" x2="1216" y2="640"/>
+    <line x1="0" y1="64" x2="1280" y2="64"/>
+    <line x1="0" y1="128" x2="1280" y2="128"/>
+    <line x1="0" y1="192" x2="1280" y2="192"/>
+    <line x1="0" y1="256" x2="1280" y2="256"/>
+    <line x1="0" y1="320" x2="1280" y2="320"/>
+    <line x1="0" y1="384" x2="1280" y2="384"/>
+    <line x1="0" y1="448" x2="1280" y2="448"/>
+    <line x1="0" y1="512" x2="1280" y2="512"/>
+    <line x1="0" y1="576" x2="1280" y2="576"/>
+  </g>
+  <rect x="0" y="0" width="1280" height="3" fill="#D8A24A"/>
+  <rect x="36" y="36" width="1208" height="568" rx="16" fill="none" stroke="#1F2735" stroke-width="1.5"/>
 
-  <rect width="1280" height="640" fill="#0b0f16"/>
-  <rect width="1280" height="640" fill="url(#glowCyan)"/>
-  <rect width="1280" height="640" fill="url(#glowRust)"/>
-  <rect x="36" y="36" width="1208" height="568" rx="22" fill="none" stroke="#1e293b" stroke-width="1.5"/>
-
-  <g transform="translate(96, 130)">
-    <rect x="0" y="0" width="112" height="112" rx="24" fill="#11161d" stroke="#334155" stroke-width="2"/>
-    <polygon points="53,18 25,40 25,77 53,94" fill="url(#spPrismL)"/>
-    <polygon points="59,18 87,40 87,77 59,94" fill="url(#spPrismR)"/>
-    <polygon points="56,40 68,56 56,72 44,56" fill="#11161d" stroke="#f1f5f9" stroke-width="1.8"/>
-    <circle cx="56" cy="56" r="4" fill="#22d3ee"/>
-
-    <text x="148" y="68" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="76" font-weight="800" letter-spacing="12" fill="#f8fafc">DYALITH</text>
-    <text x="150" y="108" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="26" font-weight="500" fill="#94a3b8">Bare-Metal, Bit-Exact AI Inference Engine</text>
+  <g transform="translate(96, 118)">
+    <rect x="0" y="0" width="112" height="112" rx="20" fill="#0B0D11" stroke="#2B3648" stroke-width="2"/>
+  <g transform="translate(0,0) scale(0.21875)">
+    <polygon points="132,104 184,104 184,408 112,408 112,124" fill="#F2F4F8"/>
+    <polygon points="212,104 318,104 404,190 404,322 318,408 212,408 212,338 292,338 334,296 334,216 292,174 212,174" fill="#F2F4F8"/>
+    <rect x="112" y="366" width="72" height="42" fill="#949FAE" opacity="0.28"/>
+  </g>
+    <text x="148" y="66" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="74" font-weight="800" letter-spacing="12" fill="#F2F4F8">DYALITH</text>
+    <text x="150" y="106" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="25" font-weight="500" fill="#9AA6B8">Bare-Metal, Bit-Exact AI Inference Engine</text>
   </g>
 
-  <g transform="translate(96, 314)">
-    <rect x="0" y="0" width="254" height="132" rx="14" fill="#11161d" stroke="#263040" stroke-width="1.5"/>
-    <text x="24" y="48" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="34" font-weight="700" fill="#fb923c">0 Crates</text>
-    <text x="24" y="82" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="600" fill="#e2e8f0">Pure std Rust</text>
-    <text x="24" y="108" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13" fill="#64748b">19 crates · 13 MiB LTO</text>
+  <g transform="translate(96, 304)">
+    <rect x="0" y="0" width="254" height="136" rx="12" fill="#0E131B" stroke="#232D3D" stroke-width="1.5"/>
+    <rect x="0" y="0" width="254" height="3" rx="1.5" fill="#D8A24A"/>
+    <text x="24" y="50" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="34" font-weight="700" fill="#D8A24A">0 Crates</text>
+    <text x="24" y="84" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="600" fill="#F2F4F8">Pure std Rust</text>
+    <text x="24" y="110" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13" fill="#707E93">19 crates · 13 MiB LTO</text>
 
-    <rect x="278" y="0" width="254" height="132" rx="14" fill="#11161d" stroke="#263040" stroke-width="1.5"/>
-    <text x="302" y="48" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="34" font-weight="700" fill="#22d3ee">0 CUDA</text>
-    <text x="302" y="82" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="600" fill="#e2e8f0">Direct Linux ioctl</text>
-    <text x="302" y="108" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13" fill="#64748b">229 verified SASS kernels</text>
+    <rect x="278" y="0" width="254" height="136" rx="12" fill="#0E131B" stroke="#232D3D" stroke-width="1.5"/>
+    <rect x="278" y="0" width="254" height="3" rx="1.5" fill="#34D399"/>
+    <text x="302" y="50" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="34" font-weight="700" fill="#34D399">0 CUDA</text>
+    <text x="302" y="84" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="600" fill="#F2F4F8">Direct Linux ioctl</text>
+    <text x="302" y="110" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13" fill="#707E93">229 verified SASS kernels</text>
 
-    <rect x="556" y="0" width="254" height="132" rx="14" fill="#11161d" stroke="#263040" stroke-width="1.5"/>
-    <text x="580" y="48" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="34" font-weight="700" fill="#22d3ee">0 ULP</text>
-    <text x="580" y="82" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="600" fill="#e2e8f0">Exact GPU == CPU</text>
-    <text x="580" y="108" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13" fill="#64748b">Associative MXFP4 MoE</text>
+    <rect x="556" y="0" width="254" height="136" rx="12" fill="#0E131B" stroke="#232D3D" stroke-width="1.5"/>
+    <rect x="556" y="0" width="254" height="3" rx="1.5" fill="#34D399"/>
+    <text x="580" y="50" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="34" font-weight="700" fill="#34D399">0 ULP</text>
+    <text x="580" y="84" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="600" fill="#F2F4F8">Exact GPU == CPU</text>
+    <text x="580" y="110" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13" fill="#707E93">Associative MXFP4 MoE</text>
 
-    <rect x="834" y="0" width="254" height="132" rx="14" fill="#11161d" stroke="#263040" stroke-width="1.5"/>
-    <text x="858" y="48" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="34" font-weight="700" fill="#fb923c">10.5M</text>
-    <text x="858" y="82" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="600" fill="#e2e8f0">TurboQuant Context</text>
-    <text x="858" y="108" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13" fill="#64748b">Up to 5.1x vs CUDA prefill</text>
+    <rect x="834" y="0" width="254" height="136" rx="12" fill="#0E131B" stroke="#232D3D" stroke-width="1.5"/>
+    <rect x="834" y="0" width="254" height="3" rx="1.5" fill="#D8A24A"/>
+    <text x="858" y="50" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="34" font-weight="700" fill="#D8A24A">10.5M</text>
+    <text x="858" y="84" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="600" fill="#F2F4F8">TurboQuant Context</text>
+    <text x="858" y="110" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13" fill="#707E93">102.2 t/s @ 829K · 4x V100</text>
   </g>
 
-  <text x="96" y="548" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="18" fill="#64748b">github.com/dyalith/dyalith</text>
-  <text x="1184" y="548" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="16" fill="#475569">Pure Rust · 128-bit sm_70 SASS · OpenAI/SSE · Dyalith Shield</text>
+  <text x="96" y="544" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="18" fill="#D8A24A">dyalith.ai  ·  github.com/dyalith/dyalith</text>
+  <text x="1184" y="544" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="15.5" fill="#707E93">Pure Rust · 128-bit sm_70 SASS · OpenAI/SSE · Dyalith Shield</text>
 </svg>

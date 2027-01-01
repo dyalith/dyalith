@@ -15,6 +15,7 @@
 [![License: MIT-NoClaude-OpenAI-1.0](https://img.shields.io/badge/License-MIT--NoClaude--OpenAI--1.0-dc2626?style=flat-square)](LICENSE)
 
 <h4>
+  <a href="https://dyalith.ai">Website</a> &nbsp;·&nbsp;
   <a href="#verify-in-30-seconds">Quick Verify</a> &nbsp;·&nbsp;
   <a href="#verified-production-benchmarks">Benchmarks</a> &nbsp;·&nbsp;
   <a href="#architecture">Architecture</a> &nbsp;·&nbsp;
@@ -107,7 +108,7 @@ $ ./target/release/dyalith --audit-sass
 </picture>
 </div>
 
-Dyalith separates **compile-time modularity** (19 crates across 8 acyclic DAG layers, zero-cost static generics) from **runtime deployment** (single static LTO binary with zero IPC overhead). Read [ARCHITECTURE_BLUEPRINT.md](ARCHITECTURE_BLUEPRINT.md) and [MODULAR_MIGRATION_REPORT.md](MODULAR_MIGRATION_REPORT.md) for the full coupling audit and module map.
+Dyalith separates **compile-time modularity** (19 crates across 8 acyclic DAG layers, zero-cost static generics) from **runtime deployment** (single static LTO binary with zero IPC overhead).
 
 <details>
 <summary><strong>Explore the 19-crate workspace DAG (8 layers, 0 cycles, 0 external crates)</strong></summary>
@@ -162,6 +163,14 @@ Dyalith separates **compile-time modularity** (19 crates across 8 acyclic DAG la
 - **Warm Boot:** Full 4-GPU boot completes in 169–180 s (`VTQ2DSP1` SHA-256 `Q2` DSpark cache loads in ~3.2 s; `VTKV0001` `/dev/shm` hot-KV recovery completes in ~3.0 s).
 
 </details>
+
+### Live Silicon Telemetry (`dyatop`)
+
+<div align="center">
+  <img alt="dyatop live console capture: 832.9K / 10.5M context, 102.2 tok/s decode at 829K ctx, 4x Volta PCIe with cuda_maps=0, nv_fds=7, ECC 0" src="assets/dyatop-live-832k.webp" width="880">
+  <br/>
+  <sub>Unedited <code>dyatop</code> capture on 4× Volta 32 GiB PCIe (<code>cuda_maps=0</code>, <code>nv_fds=7</code>, <code>ECC 0</code>): <code>832.9K / 10,485K</code> active slot (<code>1.11M</code> live across 2 hot slots), <b>102.2 tok/s</b> decode at <code>829K</code> context (<code>6.90×</code> accept), <code>98.5%–99.2%</code> GPU expert cache hit, <code>189.2 GiB</code> pinned Engram.</sub>
+</div>
 
 ---
 
