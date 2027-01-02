@@ -233,6 +233,8 @@ pub enum Sm120GemmKind {
     HmmaF16,
     /// `bf16 x bf16 + f32 -> f32` (`HMMA.16816.F32.BF16`, `K_tile = 32` elems = 64 B).
     HmmaBf16,
+    /// `QMMA.16832.F32.E4M3.E4M3`: `128x128x64` native FP8 Tensor Core GEMM (`f32` accum * `alpha` at `+0x24`).
+    QmmaFp8E4M3,
 }
 
 /// High-throughput double-buffered software-pipelined 128x128 Tensor Core GEMM for Blackwell `sm_120a`.
@@ -478,6 +480,7 @@ pub fn emit_gemm_128x128_sm120(kind: Sm120GemmKind) -> GeneratedKernelSm120 {
                         Sm120GemmKind::ImmaS8 => a.imma_16832_s8(acc, a_cur, b_reg, acc, c),
                         Sm120GemmKind::HmmaF16 => a.hmma_16816_f32(acc, a_cur, b_reg, acc, c),
                         Sm120GemmKind::HmmaBf16 => a.hmma_16816_f32_bf16(acc, a_cur, b_reg, acc, c),
+                        Sm120GemmKind::QmmaFp8E4M3 => a.qmma_16832_fp8_e4m3(acc, a_cur, b_reg, acc, c),
                     }
                 }
             }
@@ -531,6 +534,9 @@ pub fn emit_gemm_128x128_sm120(kind: Sm120GemmKind) -> GeneratedKernelSm120 {
     // 7. EPILOGUE: Store 4x4 accumulator tiles (64x32 per warp -> 128x128 per CTA) to C[M, N] (4B/elem)
     a.ldc64(2, SM120_CBUF0_PARAM_BASE + 16, Ctrl::stall(1).wr(1)); // p_c
     a.ldc(8, SM120_CBUF0_PARAM_BASE + 28, Ctrl::stall(1).wr(1)); // N
+    if kind == Sm120GemmKind::QmmaFp8E4M3 {
+        a.ldc(15, SM120_CBUF0_PARAM_BASE + 36, Ctrl::stall(1).wr(1)); // alpha: f32
+    }
     a.s2r(0, SReg::CtaIdY, Ctrl::stall(1).wr(2)); // cta_m
     a.s2r(27, SReg::CtaIdX, Ctrl::stall(2).wr(2)); // cta_n
 
@@ -544,6 +550,11 @@ pub fn emit_gemm_128x128_sm120(kind: Sm120GemmKind) -> GeneratedKernelSm120 {
 
     // row_stride_bytes = N * 4 (R14), stride_8rows_64 = (N * 32) in R6:7
     a.shf_l_imm(14, 8, 2, Ctrl::alu_stall().wait_bar(1)); // N * 4
+    if kind == Sm120GemmKind::QmmaFp8E4M3 {
+        for r in 28..92u8 {
+            a.fmul(r, r, 15, Ctrl::stall(if r == 91 { 4 } else { 1 }));
+        }
+    }
     a.imad_imm(6, 14, 8, RZ, Ctrl::stall(1));
     a.imad_hi_imm(7, 14, 8, RZ, Ctrl::alu_stall()); // R6:7 = 8 * N * 4 bytes
 
@@ -576,6 +587,7 @@ pub fn emit_gemm_128x128_sm120(kind: Sm120GemmKind) -> GeneratedKernelSm120 {
         Sm120GemmKind::ImmaS8 => "imma_gemm_128x128x64_s8_sm120",
         Sm120GemmKind::HmmaF16 => "hmma_gemm_128x128x32_f16_sm120",
         Sm120GemmKind::HmmaBf16 => "hmma_gemm_128x128x32_bf16_sm120",
+        Sm120GemmKind::QmmaFp8E4M3 => "qmma_gemm_128x128x64_fp8_sm120",
     };
 
     GeneratedKernelSm120 {
@@ -609,13 +621,39 @@ pub fn emit_gemm_128x128_sm120(kind: Sm120GemmKind) -> GeneratedKernelSm120 {
 /// - `+0x2c`: `n: u32`
 /// - `+0x30`: `k_bytes: u32` (`= K / 2`, multiple of 64)
 pub fn emit_omma_gemm_128x128x128_mxfp4_sm120() -> GeneratedKernelSm120 {
-    // Shared memory layout (34 KiB double-buffered, 17 KiB per stage):
-    //   stage_stride = 17408 (0x4400) bytes:
-    //     +0x0000..0x2000 (8192 B): A_e2m1 [128 x 64 B], XOR-swizzled
-    //     +0x2000..0x4000 (8192 B): B_e2m1 [128 x 64 B], XOR-swizzled
-    //     +0x4000..0x4200 (512 B) : S_a [128 x 4 B] (4 ue8m0 scales per row for K=128)
-    //     +0x4200..0x4400 (512 B) : S_b [128 x 4 B] (4 ue8m0 scales per row for K=128)
-    const STAGE_STRIDE: i32 = 0x4400; // 17,408 B; 2 stages = 34,816 B (< 100 KiB!)
+    emit_omma_gemm_128x128x128_impl(false)
+}
+
+/// High-throughput double-buffered 128x128x128 native Blackwell **NVFP4 (`W4A4_NVFP4`)** Tensor Core GEMM
+/// (`OMMA.SF.16864.F32.E2M1.E2M1.UE4M3.4X` with per-16-element `UE4M3` block scales + `alpha: f32`).
+///
+/// Computes `C[M, N] (f32) = alpha * (A_e2m1[M, K/2] * S_a_ue4m3[M, K/16]) * (B_e2m1[N, K/2] * S_b_ue4m3[N, K/16])^T`
+/// directly on **unmodified** HuggingFace / ModelOpt `W4A16_NVFP4` weights (`weight` + `weight_scale`),
+/// eliminating BF16 weight dequantization and unlocking Blackwell's `~400+ TFLOP/s` FP4 Tensor Cores!
+///
+/// Params at `c[0x0][0x380]` (56 bytes):
+/// - `+0x00`: `p_a: u64` (`M x (K/2)` packed e2m1)
+/// - `+0x08`: `p_b: u64` (`N x (K/2)` packed e2m1)
+/// - `+0x10`: `p_sa: u64` (`M x (K/16)` `ue4m3` scales)
+/// - `+0x18`: `p_sb: u64` (`N x (K/16)` `ue4m3` scales)
+/// - `+0x20`: `p_c: u64` (`M x N` f32)
+/// - `+0x28`: `m: u32` (multiple of 128)
+/// - `+0x2c`: `n: u32` (multiple of 128)
+/// - `+0x30`: `k_bytes: u32` (`= K / 2`, multiple of 64 -> `K` multiple of 128)
+/// - `+0x34`: `alpha: f32` (`= weight_scale_2 / a_pre_scale`)
+pub fn emit_omma_gemm_128x128x128_nvfp4_sm120() -> GeneratedKernelSm120 {
+    emit_omma_gemm_128x128x128_impl(true)
+}
+
+fn emit_omma_gemm_128x128x128_impl(is_nvfp4: bool) -> GeneratedKernelSm120 {
+    // Shared memory layout (double-buffered):
+    //   MXFP4 (`is_nvfp4 = false`): stage_stride = 0x4400 (17,408 B; 2 stages = 34,816 B)
+    //     +0x4000..0x4200 (512 B): S_a [128 x 4 B], +0x4200..0x4400 (512 B): S_b [128 x 4 B]
+    //   NVFP4 (`is_nvfp4 = true`) : stage_stride = 0x4800 (18,432 B; 2 stages = 36,864 B)
+    //     +0x4000..0x4400 (1024 B): S_a [128 x 8 B], +0x4400..0x4800 (1024 B): S_b [128 x 8 B]
+    let stage_stride: i32 = if is_nvfp4 { 0x4800 } else { 0x4400 };
+    let scale_width = if is_nvfp4 { MemWidth::B64 } else { MemWidth::B32 };
+    let scale_bytes_per_tile: i32 = if is_nvfp4 { 8 } else { 4 };
 
     let mut a = Sm120Asm::new();
     let desc_ur = 4u8;
@@ -692,20 +730,20 @@ pub fn emit_omma_gemm_128x128x128_mxfp4_sm120() -> GeneratedKernelSm120 {
     a.mov_reg(15, 0, Ctrl::alu_stall()); // default cta_m
     a.mov_reg_p(Pred::P(1), 15, 27, Ctrl::alu_stall()); // P1 ? cta_n : cta_m
     a.imad_imm(14, 15, 128, 14, Ctrl::alu_stall()); // global_s_row
-    a.shf_r_u32_imm(15, 8, 4, Ctrl::alu_stall()); // scale_stride = k_bytes >> 4 (= K/32)
+    a.shf_r_u32_imm(15, 8, if is_nvfp4 { 3 } else { 4 }, Ctrl::alu_stall()); // scale_stride = K/16 (nvfp4) or K/32 (mxfp4)
     a.imad(6, 14, 15, RZ, Ctrl::stall(1));
     a.imad_hi(7, 14, 15, RZ, Ctrl::alu_stall());
     a.mov_reg_p(Pred::P(1), 10, 16, Ctrl::stall(1).wait_bar(3));
     a.mov_reg_p(Pred::P(1), 11, 17, Ctrl::alu_stall());
     a.iadd64(6, 6, 10, Ctrl::addr_stall()); // R6:7 = scale pointer for this thread!
 
-    // SMEM write offset for A/B (swizzled -> R12) and scales (0x4000 + tid*4 -> R13)
+    // SMEM write offset for A/B (swizzled -> R12) and scales (0x4000 + tid*{4,8} -> R13)
     a.shf_r_u32_imm(0, 12, 1, Ctrl::alu_stall());
     a.lop3_imm(0, 0, 3, RZ, 0xC0, Ctrl::alu_stall());
     a.lop3(0, 13, 0, RZ, 0x3C, Ctrl::alu_stall());
     a.shf_l_imm(12, 12, 6, Ctrl::alu_stall());
     a.imad_imm(12, 0, 16, 12, Ctrl::alu_stall()); // R12 = smem_wr_a0
-    a.shf_l_imm(13, 22, 2, Ctrl::alu_stall());
+    a.shf_l_imm(13, 22, if is_nvfp4 { 3 } else { 2 }, Ctrl::alu_stall());
     a.iadd_imm(13, 13, 0x4000, Ctrl::alu_stall()); // R13 = smem_wr_s
 
     // Warp / lane coords (temp warp_m in R18 before R8 is freed!)
@@ -756,28 +794,28 @@ pub fn emit_omma_gemm_128x128x128_mxfp4_sm120() -> GeneratedKernelSm120 {
     a.ldg(MemWidth::B128, 112, 14, desc_ur, 0, Ctrl::stall(1).wr(1));
     a.ldg(MemWidth::B128, 116, 4, desc_ur, 0, Ctrl::stall(1).wr(2));
     a.ldg(MemWidth::B128, 120, 22, desc_ur, 0, Ctrl::stall(1).wr(2));
-    a.ldg(MemWidth::B32, 104, 6, desc_ur, 0, Ctrl::stall(2).wr(3)); // 4 ue8m0 scales
+    a.ldg(scale_width, 104, 6, desc_ur, 0, Ctrl::stall(2).wr(3)); // 4 ue8m0 or 8 ue4m3 scales
 
     a.sts(MemWidth::B128, 12, 108, 0, Ctrl::stall(1).wait_bar(1).rd(0));
     a.sts(MemWidth::B128, 12, 112, 4096, Ctrl::stall(1).rd(0));
     a.sts(MemWidth::B128, 12, 116, 8192, Ctrl::stall(1).wait_bar(2).rd(0));
     a.sts(MemWidth::B128, 12, 120, 12288, Ctrl::stall(1).rd(0));
-    a.sts(MemWidth::B32, 13, 104, 0, Ctrl::stall(2).wait_bar(3).rd(0));
+    a.sts(scale_width, 13, 104, 0, Ctrl::stall(2).wait_bar(3).rd(0));
     a.iadd64_imm(2, 2, 64, Ctrl::stall(1).wait_bar(0));
     a.iadd64_imm(14, 14, 64, Ctrl::stall(1));
     a.iadd64_imm(4, 4, 64, Ctrl::stall(1));
     a.iadd64_imm(22, 22, 64, Ctrl::stall(1));
-    a.iadd64_imm(6, 6, 4, Ctrl::addr_stall()); // +4 scale bytes per K=128 tile
+    a.iadd64_imm(6, 6, scale_bytes_per_tile, Ctrl::addr_stall()); // +4 or +8 scale bytes per K=128 tile
     a.bar_sync(Ctrl::stall(5));
 
-    a.mov_imm(10, STAGE_STRIDE as u32, Ctrl::stall(1));
+    a.mov_imm(10, stage_stride as u32, Ctrl::stall(1));
     a.iadd_imm(9, 9, -1, Ctrl::alu_stall());
 
     // Helper: emit 32 OMMA.SF.16864 instructions for one K=128 (64B) tile!
     let emit_k128_ommas = |a: &mut Sm120Asm| {
         for ksub in 0..2usize {
             let (col_lo, col_hi) = if ksub == 0 { (18u8, 19u8) } else { (20u8, 21u8) };
-            let kb_off = (ksub as i32) * 2;
+            let kb_off = (ksub as i32) * if is_nvfp4 { 4 } else { 2 };
 
             // Load 4 B-fragments (`R92..R99`, tag last LDS with wr(3) and rd(0)!)
             a.iadd3(0, 11, 17, col_lo, Ctrl::stall(1).wait_bar(0));
@@ -791,19 +829,23 @@ pub fn emit_omma_gemm_128x128x128_mxfp4_sm120() -> GeneratedKernelSm120 {
                 a.lds(MemWidth::B32, b_reg + 1, 27, n_off, c_hi);
             }
 
-            // Load 4 B-scales into R104..R107 (`LDS.U16` at `smem_rd_base + 0x4200 + warp_n*128 + g*4 + kb_off`)
-            a.shf_l_imm(0, 25, 2, Ctrl::alu_stall().wait_bar(0)); // g*4
-            a.imad_imm(0, 24, 128, 0, Ctrl::alu_stall()); // warp_n*128 + g*4
-            a.iadd(0, 0, 11, Ctrl::alu_stall()); // + smem_rd_base
-            for ni in 0..4usize {
-                let c_s = if ni == 3 { Ctrl::stall(2).wr(4).rd(0) } else { Ctrl::stall(1) };
-                a.lds(
-                    MemWidth::U16,
-                    104 + (ni as u8),
-                    0,
-                    0x4200 + (ni as i32) * 32 + kb_off,
-                    c_s,
-                );
+            // Load 4 B-scales into R104..R107
+            if is_nvfp4 {
+                a.shf_l_imm(0, 25, 3, Ctrl::alu_stall().wait_bar(0)); // g * 8
+                a.imad_imm(0, 24, 256, 0, Ctrl::alu_stall()); // warp_n * 256 + g * 8
+                a.iadd(0, 0, 11, Ctrl::alu_stall());
+                for ni in 0..4usize {
+                    let c_s = if ni == 3 { Ctrl::stall(2).wr(4).rd(0) } else { Ctrl::stall(1) };
+                    a.lds(MemWidth::B32, 104 + (ni as u8), 0, 0x4400 + (ni as i32) * 64 + kb_off, c_s);
+                }
+            } else {
+                a.shf_l_imm(0, 25, 2, Ctrl::alu_stall().wait_bar(0)); // g*4
+                a.imad_imm(0, 24, 128, 0, Ctrl::alu_stall()); // warp_n*128 + g*4
+                a.iadd(0, 0, 11, Ctrl::alu_stall()); // + smem_rd_base
+                for ni in 0..4usize {
+                    let c_s = if ni == 3 { Ctrl::stall(2).wr(4).rd(0) } else { Ctrl::stall(1) };
+                    a.lds(MemWidth::U16, 104 + (ni as u8), 0, 0x4200 + (ni as i32) * 32 + kb_off, c_s);
+                }
             }
 
             for mi in 0..4usize {
@@ -816,16 +858,25 @@ pub fn emit_omma_gemm_128x128x128_mxfp4_sm120() -> GeneratedKernelSm120 {
                 a.lds(MemWidth::B32, 102, 27, m_off, Ctrl::stall(1));
                 a.lds(MemWidth::B32, 103, 27, m_off + 512, Ctrl::stall(2).wr(5).rd(0));
 
-                // Load A-scale (`LDS.U16` at row = warp_m(R8)*64 + mi*16 + g + 8*(t&1)) directly into R0!
+                // Load A-scale at row = warp_m(R8)*64 + mi*16 + g + 8*(t&1) directly into R0!
                 a.lop3_imm(0, 26, 1, RZ, 0xC0, Ctrl::alu_stall().wait_bar(0)); // t & 1
-                a.shf_l_imm(0, 0, 5, Ctrl::alu_stall()); // (t & 1) * 32
-                a.imad_imm(0, 25, 4, 0, Ctrl::alu_stall()); // g*4 + (t&1)*32
-                a.imad_imm(0, 8, 256, 0, Ctrl::alu_stall()); // warp_m*256 + ...
-                a.iadd(0, 0, 11, Ctrl::alu_stall());
-                let sa_off = 0x4000 + (mi as i32) * 64 + kb_off;
-                a.lds(MemWidth::U16, 0, 0, sa_off, Ctrl::stall(2).wr(0));
+                if is_nvfp4 {
+                    a.shf_l_imm(0, 0, 6, Ctrl::alu_stall()); // (t & 1) * 64
+                    a.imad_imm(0, 25, 8, 0, Ctrl::alu_stall()); // g*8 + (t&1)*64
+                    a.imad_imm(0, 8, 512, 0, Ctrl::alu_stall()); // warp_m*512 + ...
+                    a.iadd(0, 0, 11, Ctrl::alu_stall());
+                    let sa_off = 0x4000 + (mi as i32) * 128 + kb_off;
+                    a.lds(MemWidth::B32, 0, 0, sa_off, Ctrl::stall(2).wr(0));
+                } else {
+                    a.shf_l_imm(0, 0, 5, Ctrl::alu_stall()); // (t & 1) * 32
+                    a.imad_imm(0, 25, 4, 0, Ctrl::alu_stall()); // g*4 + (t&1)*32
+                    a.imad_imm(0, 8, 256, 0, Ctrl::alu_stall()); // warp_m*256 + ...
+                    a.iadd(0, 0, 11, Ctrl::alu_stall());
+                    let sa_off = 0x4000 + (mi as i32) * 64 + kb_off;
+                    a.lds(MemWidth::U16, 0, 0, sa_off, Ctrl::stall(2).wr(0));
+                }
 
-                // Fire 4 back-to-back OMMA.SF.16864.F32.E2M1.E2M1.E8 instructions!
+                // Fire 4 back-to-back OMMA.SF.16864 instructions!
                 for ni in 0..4usize {
                     let acc = 28 + ((mi * 4 + ni) as u8) * 4;
                     let b_reg = 92 + (ni as u8) * 2;
@@ -837,7 +888,11 @@ pub fn emit_omma_gemm_128x128x128_mxfp4_sm120() -> GeneratedKernelSm120 {
                             c = c.wait_bar(3).wait_bar(4);
                         }
                     }
-                    a.omma_sf_16864_mxfp4(acc, 100, b_reg, acc, 0, sb_reg, c);
+                    if is_nvfp4 {
+                        a.omma_sf_16864_nvfp4(acc, 100, b_reg, acc, 0, sb_reg, c);
+                    } else {
+                        a.omma_sf_16864_mxfp4(acc, 100, b_reg, acc, 0, sb_reg, c);
+                    }
                 }
             }
         }
@@ -857,26 +912,26 @@ pub fn emit_omma_gemm_128x128x128_mxfp4_sm120() -> GeneratedKernelSm120 {
 
     emit_k128_ommas(&mut a);
 
-    // Load next tile's 4-byte scale word (R104) and store prefetched A/B/S into opposite SMEM stage
-    a.ldg(MemWidth::B32, 104, 6, desc_ur, 0, Ctrl::stall(2).wr(3));
+    // Load next tile's scale word (R104 / R104:105) and store prefetched A/B/S into opposite SMEM stage
+    a.ldg(scale_width, 104, 6, desc_ur, 0, Ctrl::stall(2).wr(3));
     a.iadd(0, 12, 10, Ctrl::stall(1).wait_bar(0));
     a.iadd(27, 13, 10, Ctrl::alu_stall());
     a.sts(MemWidth::B128, 0, 108, 0, Ctrl::stall(1).wait_bar(1).rd(0));
     a.sts(MemWidth::B128, 0, 112, 4096, Ctrl::stall(1).rd(0));
     a.sts(MemWidth::B128, 0, 116, 8192, Ctrl::stall(1).wait_bar(2).rd(0));
     a.sts(MemWidth::B128, 0, 120, 12288, Ctrl::stall(1).rd(0));
-    a.sts(MemWidth::B32, 27, 104, 0, Ctrl::stall(2).wait_bar(3).rd(0));
+    a.sts(scale_width, 27, 104, 0, Ctrl::stall(2).wait_bar(3).rd(0));
     // Advance pointers AFTER wait_bar(1..3) and wait_bar(0) for STS read completion!
     a.iadd64_imm(2, 2, 64, Ctrl::stall(1).wait_bar(0));
     a.iadd64_imm(14, 14, 64, Ctrl::stall(1));
     a.iadd64_imm(4, 4, 64, Ctrl::stall(1));
     a.iadd64_imm(22, 22, 64, Ctrl::stall(1));
-    a.iadd64_imm(6, 6, 4, Ctrl::addr_stall());
+    a.iadd64_imm(6, 6, scale_bytes_per_tile, Ctrl::addr_stall());
     a.bar_sync(Ctrl::stall(5));
 
-    // Flip stage bases (`^= STAGE_STRIDE = 0x4400`), decrement k_iters_rem
-    a.lop3_imm(10, 10, STAGE_STRIDE as u32, RZ, 0x3C, Ctrl::stall(1));
-    a.lop3_imm(11, 11, STAGE_STRIDE as u32, RZ, 0x3C, Ctrl::stall(1));
+    // Flip stage bases (`^= stage_stride`), decrement k_iters_rem
+    a.lop3_imm(10, 10, stage_stride as u32, RZ, 0x3C, Ctrl::stall(1));
+    a.lop3_imm(11, 11, stage_stride as u32, RZ, 0x3C, Ctrl::stall(1));
     a.iadd_imm(9, 9, -1, Ctrl::alu_stall());
     a.isetp_imm(CmpOp::Ne, false, 0, 9, 0, Ctrl::pred_stall());
     a.bra_p(Pred::P(0), l_loop, Ctrl::stall(5));
@@ -891,6 +946,9 @@ pub fn emit_omma_gemm_128x128x128_mxfp4_sm120() -> GeneratedKernelSm120 {
     // 6. EPILOGUE: Store C[M, N] f32 (`p_c` at +0x20, `N` at +0x2c -> R9; warp_m is in R8!)
     a.ldc64(2, SM120_CBUF0_PARAM_BASE + 32, Ctrl::stall(1).wr(1)); // p_c
     a.ldc(9, SM120_CBUF0_PARAM_BASE + 44, Ctrl::stall(1).wr(1)); // N
+    if is_nvfp4 {
+        a.ldc(15, SM120_CBUF0_PARAM_BASE + 52, Ctrl::stall(1).wr(1)); // alpha: f32
+    }
     a.s2r(0, SReg::CtaIdY, Ctrl::stall(1).wr(2)); // cta_m
     a.s2r(27, SReg::CtaIdX, Ctrl::stall(2).wr(2)); // cta_n
 
@@ -901,6 +959,11 @@ pub fn emit_omma_gemm_128x128x128_mxfp4_sm120() -> GeneratedKernelSm120 {
     a.imad_imm(13, 26, 2, 13, Ctrl::alu_stall());
 
     a.shf_l_imm(14, 9, 2, Ctrl::alu_stall().wait_bar(1)); // N * 4
+    if is_nvfp4 {
+        for r in 28..92u8 {
+            a.fmul(r, r, 15, Ctrl::stall(if r == 91 { 4 } else { 1 }));
+        }
+    }
     a.imad_imm(6, 14, 8, RZ, Ctrl::stall(1));
     a.imad_hi_imm(7, 14, 8, RZ, Ctrl::alu_stall());
 
@@ -928,11 +991,16 @@ pub fn emit_omma_gemm_128x128x128_mxfp4_sm120() -> GeneratedKernelSm120 {
     a.bra_self();
 
     GeneratedKernelSm120 {
-        name: "omma_gemm_128x128x128_mxfp4_sm120".into(),
+        name: if is_nvfp4 {
+            "omma_gemm_128x128x128_nvfp4_sm120"
+        } else {
+            "omma_gemm_128x128x128_mxfp4_sm120"
+        }
+        .into(),
         code: a.finish(),
         regs: 128,
         barriers: 1,
-        smem_bytes: (STAGE_STRIDE * 2) as u32,
+        smem_bytes: (stage_stride * 2) as u32,
         block_x: 256,
     }
 }
@@ -964,7 +1032,9 @@ pub fn all_sm120_gemm_kernels() -> Vec<GeneratedKernelSm120> {
         emit_gemm_128x128_sm120(Sm120GemmKind::ImmaS8),
         emit_gemm_128x128_sm120(Sm120GemmKind::HmmaF16),
         emit_gemm_128x128_sm120(Sm120GemmKind::HmmaBf16),
+        emit_gemm_128x128_sm120(Sm120GemmKind::QmmaFp8E4M3),
         emit_omma_gemm_128x128x128_mxfp4_sm120(),
+        emit_omma_gemm_128x128x128_nvfp4_sm120(),
     ]
 }
 
@@ -988,6 +1058,10 @@ mod tests {
         assert_eq!(imma.imma_count, 64); // 32 in main loop + 32 in drain
         let omma = audit_kernel_sm120(&emit_omma_gemm_128x128x128_mxfp4_sm120());
         assert_eq!(omma.omma_count, 64); // 32 in main loop + 32 in drain
+        let nvfp4 = audit_kernel_sm120(&emit_omma_gemm_128x128x128_nvfp4_sm120());
+        assert_eq!(nvfp4.omma_count, 64);
+        let qmma = audit_kernel_sm120(&emit_gemm_128x128_sm120(Sm120GemmKind::QmmaFp8E4M3));
+        assert_eq!(qmma.qmma_count, 64);
         let hmma = audit_kernel_sm120(&emit_gemm_128x128_sm120(Sm120GemmKind::HmmaF16));
         assert_eq!(hmma.hmma_count, 64);
     }

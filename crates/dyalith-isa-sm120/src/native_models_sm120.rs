@@ -1330,7 +1330,394 @@ pub fn emit_dequant_fp8_to_bf16_sm120() -> GeneratedKernelSm120 {
     }
 }
 
-/// List all 10 native-model (`Dense GQA` + `NVFP4`/`FP8`/`BF16`) `sm_120a` kernels for static SASS auditing.
+/// Hardware `F2FP.SATFINITE.{E2M1,E4M3}` FP32 -> native `NVFP4` (`E2M1x2` + per-16 `UE4M3` block scale)
+/// padded activation quantizer feeding Blackwell's `429.6 TFLOP/s` `OMMA.SF.16864.UE4M3.4X` Tensor Cores!
+///
+/// Each thread quantizes 64 consecutive floats (4 × 16-element NVFP4 scale groups) into:
+/// - `32 B` packed `E2M1x2` (`2 × STG.E.128`, coalesced)
+/// - `4 B` packed `UE4M3` scales (`1 × STG.E.32`, zero `STG.U8`!)
+/// Rows `m_real..M_pad` are zero-padded. `K % 64 == 0`.
+///
+/// Launch with `grid = (((K / 64) + 255) / 256, M_pad, 1)`, `block = (256, 1, 1)`, `smem = 1024 B`, `barriers = 1`, `regs = 56`.
+/// Params (44 bytes): `[p_src: u64, p_dst_e2m1: u64, p_dst_s: u64, p_lut_fp8: u64, m_real: u32, k_dim: u32, a_pre_scale: f32]`.
+pub fn emit_f32_to_nvfp4_pad_sm120() -> GeneratedKernelSm120 {
+    let mut a = Sm120Asm::new();
+    let desc_ur = 4u8;
+    a.emit_prologue(desc_ur);
+
+    a.ldc64(2, SM120_CBUF0_PARAM_BASE, Ctrl::stall(1).wr(1)); // p_src
+    a.ldc64(4, SM120_CBUF0_PARAM_BASE + 8, Ctrl::stall(1).wr(1)); // p_dst_e2m1
+    a.ldc64(6, SM120_CBUF0_PARAM_BASE + 16, Ctrl::stall(1).wr(1)); // p_dst_s
+    a.ldc64(8, SM120_CBUF0_PARAM_BASE + 24, Ctrl::stall(1).wr(1)); // p_lut_fp8 (1024 B)
+    a.ldc(10, SM120_CBUF0_PARAM_BASE + 32, Ctrl::stall(1).wr(1)); // m_real
+    a.ldc(11, SM120_CBUF0_PARAM_BASE + 36, Ctrl::stall(1).wr(1)); // K
+    a.ldc(12, SM120_CBUF0_PARAM_BASE + 40, Ctrl::stall(1).wr(1)); // a_pre_scale
+    a.s2r(13, SReg::TidX, Ctrl::stall(1).wr(2));
+    a.s2r(14, SReg::CtaIdX, Ctrl::stall(1).wr(2));
+    a.s2r(15, SReg::CtaIdY, Ctrl::stall(2).wr(2)); // row
+
+    // Load 1024 B FP8_E4M3 -> f32 LUT into SMEM BEFORE any thread exits!
+    a.nop(Ctrl::stall(1).wait_bar(0).wait_bar(1).wait_bar(2));
+    emit_load_lut_1024_to_smem(&mut a, 8, 13, desc_ur, 20);
+
+    // blk64 = cta_x * 256 + tid (R16), col = blk64 * 64 (R17)
+    a.imad_imm(16, 14, 256, 13, Ctrl::alu_stall());
+    a.shf_l_imm(17, 16, 6, Ctrl::alu_stall());
+    a.isetp(CmpOp::Ge, false, 0, 17, 11, Ctrl::pred_stall());
+    let l_exit = a.new_label();
+    a.bra_p(Pred::P(0), l_exit, Ctrl::stall(5));
+
+    // Advance p_dst_e2m1 += row * (K/2) + blk64 * 32
+    a.shf_r_u32_imm(18, 11, 1, Ctrl::alu_stall());
+    a.imad(20, 15, 18, RZ, Ctrl::stall(1));
+    a.imad_hi(21, 15, 18, RZ, Ctrl::alu_stall());
+    a.iadd64(4, 4, 20, Ctrl::addr_stall());
+    a.shf_l_imm(20, 16, 5, Ctrl::stall(1));
+    a.mov_imm(21, 0, Ctrl::alu_stall());
+    a.iadd64(4, 4, 20, Ctrl::addr_stall());
+
+    // Advance p_dst_s += row * (K/16) + blk64 * 4
+    a.shf_r_u32_imm(18, 11, 4, Ctrl::alu_stall());
+    a.imad(20, 15, 18, RZ, Ctrl::stall(1));
+    a.imad_hi(21, 15, 18, RZ, Ctrl::alu_stall());
+    a.iadd64(6, 6, 20, Ctrl::addr_stall());
+    a.shf_l_imm(20, 16, 2, Ctrl::stall(1));
+    a.mov_imm(21, 0, Ctrl::alu_stall());
+    a.iadd64(6, 6, 20, Ctrl::addr_stall());
+
+    let l_zero = a.new_label();
+    let l_store = a.new_label();
+    a.isetp(CmpOp::Ge, false, 0, 15, 10, Ctrl::pred_stall());
+    a.bra_p(Pred::P(0), l_zero, Ctrl::stall(5));
+
+    // Advance p_src += (row * K + col) * 4
+    a.imad(18, 15, 11, 17, Ctrl::alu_stall());
+    a.imad_imm(20, 18, 4, RZ, Ctrl::stall(1));
+    a.imad_hi_imm(21, 18, 4, RZ, Ctrl::alu_stall());
+    a.iadd64(2, 2, 20, Ctrl::addr_stall());
+
+    // R8 = a_pre_scale / 6.0, R19 = packed 4 x UE4M3 scale bytes
+    a.fmul_imm(8, 12, 1.0f32 / 6.0f32, Ctrl::alu_stall());
+    a.mov_imm(19, 0, Ctrl::stall(1));
+
+    for g in 0..4usize {
+        let src_off = (g as i32) * 64;
+        let w_lo = 40 + (g * 2) as u8;
+        let w_hi = w_lo + 1;
+        a.ldg(MemWidth::B128, 24, 2, desc_ur, src_off, Ctrl::stall(1).wr(3));
+        a.ldg(MemWidth::B128, 28, 2, desc_ur, src_off + 16, Ctrl::stall(1).wr(3));
+        a.ldg(MemWidth::B128, 32, 2, desc_ur, src_off + 32, Ctrl::stall(1).wr(3));
+        a.ldg(MemWidth::B128, 36, 2, desc_ur, src_off + 48, Ctrl::stall(2).wr(3));
+
+        // Compute amax across 16 elements (R24..R39) -> R48
+        a.lop3_imm(48, 24, 0x7FFF_FFFF, RZ, 0xC0, Ctrl::stall(1).wait_bar(3));
+        for r in 25..40u8 {
+            a.lop3_imm(49, r, 0x7FFF_FFFF, RZ, 0xC0, Ctrl::alu_stall());
+            a.fmnmx(48, 48, 49, true, Ctrl::alu_stall());
+        }
+        // s_raw = amax_16 * (a_pre_scale / 6.0) -> UE4M3 byte in R49
+        a.fmul(48, 48, 8, Ctrl::alu_stall());
+        a.f2fp_e4m3_pack_merge(49, RZ, 48, RZ, Ctrl::alu_stall());
+        a.lop3_imm(49, 49, 0x7F, RZ, 0xC0, Ctrl::alu_stall()); // unsigned E4M3 (0x00..0x7E)
+        if g == 0 {
+            a.mov_reg(19, 49, Ctrl::stall(1));
+        } else {
+            a.shf_l_imm(50, 49, (g * 8) as u32, Ctrl::alu_stall());
+            a.lop3(19, 19, 50, RZ, 0xFC, Ctrl::stall(1));
+        }
+        // Look up exact s_q = decode_e4m3(R49) from SMEM[R49 * 4] -> inv_s = (s_byte != 0) ? (a_pre_scale / s_q) : 0
+        a.shf_l_imm(50, 49, 2, Ctrl::alu_stall());
+        a.lds(MemWidth::B32, 51, 50, 0, Ctrl::stall(2).wr(3));
+        a.isetp_imm(CmpOp::Ne, false, 1, 49, 0, Ctrl::pred_stall());
+        a.mufu(MufuOp::Rcp, 48, 51, Ctrl::stall(4).wait_bar(3).wr(3));
+        a.fmul(48, 48, 12, Ctrl::alu_stall().wait_bar(3));
+        a.sel(48, 48, RZ, 1, false, Ctrl::alu_stall());
+
+        // Scale all 16 floats & hardware-pack into 2 x u32 E2M1x8 words!
+        for r in 24..40u8 {
+            a.fmul(r, r, 48, Ctrl::stall(if r == 39 { 4 } else { 1 }));
+        }
+        a.f2fp_e2m1_pack_merge(w_lo, 31, 30, RZ, Ctrl::alu_stall());
+        a.f2fp_e2m1_pack_merge(w_lo, 29, 28, w_lo, Ctrl::alu_stall());
+        a.f2fp_e2m1_pack_merge(w_lo, 27, 26, w_lo, Ctrl::alu_stall());
+        a.f2fp_e2m1_pack_merge(w_lo, 25, 24, w_lo, Ctrl::alu_stall());
+        a.f2fp_e2m1_pack_merge(w_hi, 39, 38, RZ, Ctrl::alu_stall());
+        a.f2fp_e2m1_pack_merge(w_hi, 37, 36, w_hi, Ctrl::alu_stall());
+        a.f2fp_e2m1_pack_merge(w_hi, 35, 34, w_hi, Ctrl::alu_stall());
+        a.f2fp_e2m1_pack_merge(w_hi, 33, 32, w_hi, Ctrl::alu_stall());
+    }
+    a.bra(l_store, Ctrl::stall(5));
+
+    a.bind_label(l_zero);
+    for r in 40..48u8 {
+        a.mov_imm(r, 0, Ctrl::stall(1));
+    }
+    a.mov_imm(19, 0, Ctrl::alu_stall());
+
+    a.bind_label(l_store);
+    a.stg(MemWidth::B128, 4, 40, desc_ur, 0, Ctrl::stall(1));
+    a.stg(MemWidth::B128, 4, 44, desc_ur, 16, Ctrl::stall(1));
+    a.stg(MemWidth::B32, 6, 19, desc_ur, 0, Ctrl::stall(5));
+
+    a.bind_label(l_exit);
+    a.exit(Ctrl::stall(5));
+    a.bra_self();
+
+    GeneratedKernelSm120 {
+        name: "f32_to_nvfp4_pad_sm120".into(),
+        code: a.finish(),
+        regs: 56,
+        barriers: 1,
+        smem_bytes: 1024,
+        block_x: 256,
+    }
+}
+
+/// Hardware `F2FP.SATFINITE.E4M3` FP32 -> `FP8_E4M3` padded activation quantizer (ZERO LUT!)
+/// feeding Blackwell's `205+ TFLOP/s` `QMMA.16832.F32.E4M3.E4M3` FP8 Tensor Cores!
+///
+/// Each thread converts 8 floats -> 8 FP8 bytes (`STG.E.64`). Rows `m_real..M_pad` are zero-padded. `K % 8 == 0`.
+/// Launch with `grid = (((K / 8) + 255) / 256, M_pad, 1)`, `block = (256, 1, 1)`, `smem = 0`, `barriers = 0`, `regs = 36`.
+/// Params (28 bytes): `[p_src: u64, p_dst_fp8: u64, m_real: u32, k_dim: u32, a_pre_scale: f32]`.
+pub fn emit_f32_to_fp8_e4m3_pad_sm120() -> GeneratedKernelSm120 {
+    let mut a = Sm120Asm::new();
+    let desc_ur = 4u8;
+    a.emit_prologue(desc_ur);
+
+    a.ldc64(2, SM120_CBUF0_PARAM_BASE, Ctrl::stall(1).wr(1)); // p_src
+    a.ldc64(4, SM120_CBUF0_PARAM_BASE + 8, Ctrl::stall(1).wr(1)); // p_dst_fp8
+    a.ldc(6, SM120_CBUF0_PARAM_BASE + 16, Ctrl::stall(1).wr(1)); // m_real
+    a.ldc(7, SM120_CBUF0_PARAM_BASE + 20, Ctrl::stall(1).wr(1)); // K
+    a.ldc(8, SM120_CBUF0_PARAM_BASE + 24, Ctrl::stall(1).wr(1)); // a_pre_scale
+    a.s2r(9, SReg::TidX, Ctrl::stall(1).wr(2));
+    a.s2r(10, SReg::CtaIdX, Ctrl::stall(1).wr(2));
+    a.s2r(11, SReg::CtaIdY, Ctrl::stall(2).wr(2)); // row
+
+    a.imad_imm(12, 10, 256, 9, Ctrl::alu_stall().wait_bar(2)); // col8
+    a.shf_r_u32_imm(13, 7, 3, Ctrl::alu_stall().wait_bar(1)); // K / 8
+    a.isetp(CmpOp::Ge, false, 0, 12, 13, Ctrl::pred_stall());
+    let l_exit = a.new_label();
+    a.bra_p(Pred::P(0), l_exit, Ctrl::stall(5));
+
+    a.shf_l_imm(14, 12, 3, Ctrl::alu_stall()); // col = col8 * 8
+    a.imad(14, 11, 7, 14, Ctrl::alu_stall()); // elem_idx = row * K + col
+    a.mov_reg(16, 14, Ctrl::stall(1));
+    a.mov_imm(17, 0, Ctrl::alu_stall());
+    a.iadd64(4, 4, 16, Ctrl::addr_stall()); // p_dst_fp8 + elem_idx
+
+    let l_zero = a.new_label();
+    let l_store = a.new_label();
+    a.isetp(CmpOp::Ge, false, 0, 11, 6, Ctrl::pred_stall());
+    a.bra_p(Pred::P(0), l_zero, Ctrl::stall(5));
+
+    a.imad_imm(16, 14, 4, RZ, Ctrl::stall(1));
+    a.imad_hi_imm(17, 14, 4, RZ, Ctrl::alu_stall());
+    a.iadd64(2, 2, 16, Ctrl::addr_stall());
+    a.ldg(MemWidth::B128, 20, 2, desc_ur, 0, Ctrl::stall(1).wait_bar(0).wr(3));
+    a.ldg(MemWidth::B128, 24, 2, desc_ur, 16, Ctrl::stall(2).wr(3));
+    for r in 20..28u8 {
+        let mut c = Ctrl::stall(if r == 27 { 4 } else { 1 });
+        if r == 20 {
+            c = c.wait_bar(3);
+        }
+        a.fmul(r, r, 8, c);
+    }
+    a.f2fp_e4m3_pack_merge(28, 23, 22, RZ, Ctrl::alu_stall());
+    a.f2fp_e4m3_pack_merge(28, 21, 20, 28, Ctrl::alu_stall());
+    a.f2fp_e4m3_pack_merge(29, 27, 26, RZ, Ctrl::alu_stall());
+    a.f2fp_e4m3_pack_merge(29, 25, 24, 29, Ctrl::alu_stall());
+    a.bra(l_store, Ctrl::stall(5));
+
+    a.bind_label(l_zero);
+    a.mov_imm(28, 0, Ctrl::stall(1));
+    a.mov_imm(29, 0, Ctrl::alu_stall().wait_bar(0));
+
+    a.bind_label(l_store);
+    a.stg(MemWidth::B64, 4, 28, desc_ur, 0, Ctrl::stall(5));
+
+    a.bind_label(l_exit);
+    a.exit(Ctrl::stall(5));
+    a.bra_self();
+
+    GeneratedKernelSm120 {
+        name: "f32_to_fp8_e4m3_pad_sm120".into(),
+        code: a.finish(),
+        regs: 36,
+        barriers: 0,
+        smem_bytes: 0,
+        block_x: 256,
+    }
+}
+
+/// Fused single-launch `M = 1` native `W4A16_NVFP4` `gate || up + SiLU * up` GEMV!
+///
+/// Reads input vector `x[K]` ONCE and executes both `mlp.gate_proj` and `mlp.up_proj` (vertically
+/// concatenated `[gate (inter); up (inter)]` with zero extra VRAM!) plus `SiLU(gate * gs_gate) * (up * gs_up)`
+/// in registers, eliminating 64 kernel launches per decode token across a 32-layer model!
+///
+/// Launch with `grid = ((inter + 7) / 8, 1, 1)`, `block = (256, 1, 1)`, `smem = 3072 B`, `barriers = 1`, `regs = 56`.
+/// Params (56 bytes): `[p_w_gu: u64, p_s_gu: u64, p_x: u64, p_y: u64, p_lut: u64, inter: u32, k_dim: u32, gs_gate: f32, gs_up: f32]`.
+pub fn emit_gemv_nvfp4_swiglu_f32_sm120() -> GeneratedKernelSm120 {
+    let mut a = Sm120Asm::new();
+    let desc_ur = 4u8;
+    a.emit_prologue(desc_ur);
+
+    a.ldc64(2, SM120_CBUF0_PARAM_BASE, Ctrl::stall(1).wr(1)); // p_w_gu
+    a.ldc64(4, SM120_CBUF0_PARAM_BASE + 8, Ctrl::stall(1).wr(1)); // p_s_gu
+    a.ldc64(10, SM120_CBUF0_PARAM_BASE + 16, Ctrl::stall(1).wr(1)); // p_x
+    a.ldc64(12, SM120_CBUF0_PARAM_BASE + 24, Ctrl::stall(1).wr(1)); // p_y
+    a.ldc64(6, SM120_CBUF0_PARAM_BASE + 32, Ctrl::stall(1).wr(1)); // temp p_lut (3072 B)
+    a.ldc(14, SM120_CBUF0_PARAM_BASE + 40, Ctrl::stall(1).wr(1)); // inter
+    a.ldc(15, SM120_CBUF0_PARAM_BASE + 44, Ctrl::stall(1).wr(1)); // K
+    a.ldc(16, SM120_CBUF0_PARAM_BASE + 48, Ctrl::stall(1).wr(1)); // gs_gate
+    a.ldc(17, SM120_CBUF0_PARAM_BASE + 52, Ctrl::stall(1).wr(1)); // gs_up
+    a.s2r(18, SReg::TidX, Ctrl::stall(1).wr(2));
+    a.s2r(19, SReg::CtaIdX, Ctrl::stall(2).wr(2));
+
+    // Cooperatively load 3072 B LUT into SMEM BEFORE any thread exits!
+    a.nop(Ctrl::stall(1).wait_bar(0).wait_bar(1).wait_bar(2));
+    emit_load_lut_3072_to_smem(&mut a, 6, 18, desc_ur, 20);
+
+    // warp = tid >> 5 (R20), lane = tid & 31 (R19 -> save cta_x first!), row = cta_x * 8 + warp (R22)
+    a.shf_r_u32_imm(20, 18, 5, Ctrl::alu_stall());
+    a.imad_imm(22, 19, 8, 20, Ctrl::alu_stall()); // row
+    a.lop3_imm(19, 18, 31, RZ, 0xC0, Ctrl::alu_stall()); // R19 = lane (0..31)
+    a.isetp(CmpOp::Ge, false, 0, 22, 14, Ctrl::pred_stall());
+    let l_exit = a.new_label();
+    a.bra_p(Pred::P(0), l_exit, Ctrl::stall(5));
+
+    // Output pointer: p_y += row * 4 (R12:13)
+    a.imad_imm(20, 22, 4, RZ, Ctrl::stall(1));
+    a.imad_hi_imm(21, 22, 4, RZ, Ctrl::alu_stall());
+    a.iadd64(12, 12, 20, Ctrl::addr_stall());
+
+    // Compute p_w_up (R6:7) = p_w_gu + (row + inter) * (K/2), p_w_gate (R2:3) = p_w_gu + row * (K/2)
+    a.iadd(23, 22, 14, Ctrl::alu_stall()); // row + inter
+    a.shf_r_u32_imm(18, 15, 1, Ctrl::alu_stall()); // K / 2
+    a.imad(20, 23, 18, RZ, Ctrl::stall(1));
+    a.imad_hi(21, 23, 18, RZ, Ctrl::alu_stall());
+    a.iadd64(6, 2, 20, Ctrl::addr_stall()); // R6:7 = p_w_up
+    a.imad(20, 22, 18, RZ, Ctrl::stall(1));
+    a.imad_hi(21, 22, 18, RZ, Ctrl::alu_stall());
+    a.iadd64(2, 2, 20, Ctrl::addr_stall()); // R2:3 = p_w_gate
+
+    // Compute p_s_up (R8:9) = p_s_gu + (row + inter) * (K/16), p_s_gate (R4:5) = p_s_gu + row * (K/16)
+    a.shf_r_u32_imm(18, 15, 4, Ctrl::alu_stall()); // K / 16
+    a.imad(20, 23, 18, RZ, Ctrl::stall(1));
+    a.imad_hi(21, 23, 18, RZ, Ctrl::alu_stall());
+    a.iadd64(8, 4, 20, Ctrl::addr_stall()); // R8:9 = p_s_up
+    a.imad(20, 22, 18, RZ, Ctrl::stall(1));
+    a.imad_hi(21, 22, 18, RZ, Ctrl::alu_stall());
+    a.iadd64(4, 4, 20, Ctrl::addr_stall()); // R4:5 = p_s_gate
+
+    // Now R14 is free! Use R14 = acc_gate, R50 = acc_up, R18 = col = lane * 16
+    a.mov_imm(14, 0, Ctrl::stall(1)); // acc_gate
+    a.mov_imm(50, 0, Ctrl::stall(1)); // acc_up
+    a.shf_l_imm(18, 19, 4, Ctrl::alu_stall()); // col = lane * 16
+
+    let l_loop = a.new_label();
+    let l_done = a.new_label();
+    a.bind_label(l_loop);
+    a.isetp(CmpOp::Ge, false, 0, 18, 15, Ctrl::pred_stall());
+    a.bra_p(Pred::P(0), l_done, Ctrl::stall(5));
+
+    // Load x[col..col+16] ONCE into R32..47!
+    a.shf_l_imm(24, 18, 2, Ctrl::stall(1));
+    a.mov_imm(25, 0, Ctrl::alu_stall());
+    a.iadd64(24, 10, 24, Ctrl::addr_stall());
+    a.ldg(MemWidth::B128, 32, 24, desc_ur, 0, Ctrl::stall(1).wr(4));
+    a.ldg(MemWidth::B128, 36, 24, desc_ur, 16, Ctrl::stall(1).wr(4));
+    a.ldg(MemWidth::B128, 40, 24, desc_ur, 32, Ctrl::stall(1).wr(5));
+    a.ldg(MemWidth::B128, 44, 24, desc_ur, 48, Ctrl::stall(2).wr(5));
+
+    // Helper closure: evaluate one NVFP4 projection (`pw_base`, `ps_base`) against `x` in R32..47 -> `acc_reg`!
+    let emit_half = |a: &mut Sm120Asm, pw_base: u8, ps_base: u8, acc_reg: u8, wait_x: bool| {
+        a.shf_r_u32_imm(20, 18, 1, Ctrl::stall(1));
+        a.mov_imm(21, 0, Ctrl::alu_stall());
+        a.iadd64(20, pw_base, 20, Ctrl::addr_stall());
+
+        a.shf_r_u32_imm(22, 18, 4, Ctrl::stall(1));
+        a.mov_imm(23, 0, Ctrl::alu_stall());
+        a.iadd64(22, ps_base, 22, Ctrl::addr_stall());
+        a.lop3_imm(28, 22, 3, RZ, 0xC0, Ctrl::stall(1)); // byte_lane
+        a.lop3_imm(22, 22, 0xFFFF_FFFC, RZ, 0xC0, Ctrl::alu_stall()); // aligned
+
+        a.ldg(MemWidth::B64, 26, 20, desc_ur, 0, Ctrl::stall(1).wr(3));
+        a.ldg(MemWidth::B32, 29, 22, desc_ur, 0, Ctrl::stall(2).wr(3));
+
+        a.lop3_imm(30, 28, 2, RZ, 0xC0, Ctrl::alu_stall());
+        a.isetp_imm(CmpOp::Ne, false, 1, 30, 0, Ctrl::pred_stall());
+        a.lop3_imm(30, 28, 1, RZ, 0xC0, Ctrl::alu_stall());
+        a.isetp_imm(CmpOp::Ne, false, 2, 30, 0, Ctrl::pred_stall());
+        a.shf_r_u32_imm(30, 29, 16, Ctrl::alu_stall().wait_bar(3));
+        a.sel(28, 30, 29, 1, false, Ctrl::alu_stall());
+        a.shf_r_u32_imm(30, 28, 8, Ctrl::alu_stall());
+        a.sel(28, 30, 28, 2, false, Ctrl::alu_stall());
+        a.lop3_imm(28, 28, 0xFF, RZ, 0xC0, Ctrl::alu_stall());
+        a.shf_l_imm(28, 28, 2, Ctrl::alu_stall());
+        a.lds(MemWidth::B32, 29, 28, 2048, Ctrl::stall(1).wr(3));
+
+        a.mov_imm(30, 0, Ctrl::stall(1));
+        if wait_x {
+            a.nop(Ctrl::stall(1).wait_bar(4));
+        }
+        for word_idx in 0..2usize {
+            let wreg = 26 + word_idx as u8;
+            if wait_x && word_idx == 1 {
+                a.nop(Ctrl::stall(1).wait_bar(5));
+            }
+            for b in 0..4usize {
+                let x_base = 32 + (word_idx * 8 + b * 2) as u8;
+                if b == 0 {
+                    a.lop3_imm(20, wreg, 0xFF, RZ, 0xC0, Ctrl::alu_stall());
+                } else {
+                    a.shf_r_u32_imm(20, wreg, (b * 8) as u32, Ctrl::alu_stall());
+                    a.lop3_imm(20, 20, 0xFF, RZ, 0xC0, Ctrl::alu_stall());
+                }
+                a.shf_l_imm(20, 20, 3, Ctrl::alu_stall());
+                a.lds(MemWidth::B64, 48, 20, 0, Ctrl::stall(2).wr(4));
+                a.ffma(30, 48, x_base, 30, Ctrl::alu_stall().wait_bar(4));
+                a.ffma(30, 49, x_base + 1, 30, Ctrl::alu_stall());
+            }
+        }
+        a.ffma(acc_reg, 30, 29, acc_reg, Ctrl::alu_stall().wait_bar(3));
+    };
+
+    emit_half(&mut a, 2, 4, 14, true); // gate -> R14 (waits x bar 4 & 5)
+    emit_half(&mut a, 6, 8, 50, false); // up   -> R50 (x already in R32..47!)
+    a.iadd_imm(18, 18, 512, Ctrl::alu_stall());
+    a.bra(l_loop, Ctrl::stall(5));
+
+    a.bind_label(l_done);
+    emit_warp_sum_f32(&mut a, 14, 20);
+    emit_warp_sum_f32(&mut a, 50, 20);
+    a.fmul(14, 14, 16, Ctrl::stall(1)); // g = acc_gate * gs_gate
+    a.fmul(50, 50, 17, Ctrl::alu_stall()); // u = acc_up * gs_up
+    // SiLU(g) * u = (g / (1 + 2^(-g * log2(e)))) * u
+    a.fmul_imm(20, 14, -std::f32::consts::LOG2_E, Ctrl::alu_stall());
+    a.mufu(MufuOp::Ex2, 20, 20, Ctrl::stall(4).wr(3));
+    a.fadd_imm(20, 20, 1.0, Ctrl::alu_stall().wait_bar(3));
+    a.mufu(MufuOp::Rcp, 20, 20, Ctrl::stall(4).wr(3));
+    a.fmul(14, 14, 20, Ctrl::alu_stall().wait_bar(3));
+    a.fmul(14, 14, 50, Ctrl::alu_stall());
+    a.isetp_imm(CmpOp::Eq, false, 0, 19, 0, Ctrl::pred_stall());
+    a.stg_p(Pred::P(0), MemWidth::B32, 12, 14, desc_ur, 0, Ctrl::stall(5));
+
+    a.bind_label(l_exit);
+    a.exit(Ctrl::stall(5));
+    a.bra_self();
+
+    GeneratedKernelSm120 {
+        name: "gemv_nvfp4_swiglu_f32_sm120".into(),
+        code: a.finish(),
+        regs: 56,
+        barriers: 1,
+        smem_bytes: 3072,
+        block_x: 256,
+    }
+}
+
+/// List all 13 native-model (`Dense GQA` + `NVFP4`/`FP8`/`BF16` + hardware `F2FP` quantizers & fused SwiGLU) `sm_120a` kernels for static SASS auditing.
 pub fn all_sm120_native_model_kernels() -> Vec<GeneratedKernelSm120> {
     vec![
         emit_vec_add_bias_multi_f32_sm120(),
@@ -1340,9 +1727,12 @@ pub fn all_sm120_native_model_kernels() -> Vec<GeneratedKernelSm120> {
         emit_embed_lookup_bf16_f32_sm120(),
         emit_gemv_bf16_multi_f32_sm120(),
         emit_gemv_nvfp4_e4m3_f32_sm120(),
+        emit_gemv_nvfp4_swiglu_f32_sm120(),
         emit_gemv_fp8_e4m3_f32_sm120(),
         emit_dequant_nvfp4_to_bf16_sm120(),
         emit_dequant_fp8_to_bf16_sm120(),
+        emit_f32_to_nvfp4_pad_sm120(),
+        emit_f32_to_fp8_e4m3_pad_sm120(),
     ]
 }
 
@@ -1354,7 +1744,7 @@ mod tests {
     #[test]
     fn test_all_sm120_native_model_kernels_pass_static_audit() {
         let ks = all_sm120_native_model_kernels();
-        assert_eq!(ks.len(), 10);
+        assert_eq!(ks.len(), 13);
         for k in &ks {
             let r = audit_kernel_sm120(k);
             assert!(r.ok(), "sm_120a audit failed for {}: {:?}", k.name, r.violations);
