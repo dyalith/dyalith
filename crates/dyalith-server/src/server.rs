@@ -2617,10 +2617,10 @@ pub fn run_http_server(cfg: MayaConfig) -> Result<(), String> {
                         .and_then(|e| e.to_str())
                         .map(|e| e.eq_ignore_ascii_case("gguf"))
                         .unwrap_or(false);
-                if target_is_blackwell && is_gguf_file {
+                if target_is_blackwell && (is_gguf_file || md.is_dir()) {
                     #[cfg(feature = "nvidia-sm120")]
                     {
-                        let gguf_p = md.to_path_buf();
+                        let model_p = md.to_path_buf();
                         let req_gpu = cfg.gpus.first().copied();
                         let max_seq = if cfg.max_context > 0 && cfg.max_context <= 131_072 {
                             cfg.max_context
@@ -2628,7 +2628,7 @@ pub fn run_http_server(cfg: MayaConfig) -> Result<(), String> {
                             4096
                         };
                         println!("Auto-detected GPU: Blackwell (sm_120a) -> backend: sm120_server");
-                        return crate::sm120_server::run_sm120_http_server(cfg, &gguf_p, req_gpu, max_seq);
+                        return crate::sm120_server::run_sm120_http_server(cfg, &model_p, req_gpu, max_seq);
                     }
                     #[cfg(not(feature = "nvidia-sm120"))]
                     {
@@ -2644,6 +2644,42 @@ pub fn run_http_server(cfg: MayaConfig) -> Result<(), String> {
             return crate::qwen35moe_server::run_qwen35moe_http_server(cfg);
         }
         if dyalith_formats::dense_gqa_loader::is_dense_gqa_arch(&arch) {
+            if let Ok(cards) = enumerate_cards() {
+                let target_is_blackwell = cfg
+                    .gpus
+                    .first()
+                    .and_then(|&g| cards.iter().find(|c| c.minor as usize == g || c.index == g))
+                    .map(|c| c.is_blackwell())
+                    .unwrap_or_else(|| {
+                        cards.iter().any(|c| c.is_blackwell())
+                            && !cards.iter().any(|c| c.is_volta())
+                    });
+                let md = std::path::Path::new(&cfg.model_dir);
+                let is_gguf_file = md.is_file()
+                    && md
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .map(|e| e.eq_ignore_ascii_case("gguf"))
+                        .unwrap_or(false);
+                if target_is_blackwell && is_gguf_file {
+                    #[cfg(feature = "nvidia-sm120")]
+                    {
+                        let model_p = md.to_path_buf();
+                        let req_gpu = cfg.gpus.first().copied();
+                        let max_seq = if cfg.max_context > 0 && cfg.max_context <= 131_072 {
+                            cfg.max_context
+                        } else {
+                            4096
+                        };
+                        println!("Auto-detected GPU: Blackwell (sm_120a) -> backend: sm120_server (Dense GQA)");
+                        return crate::sm120_server::run_sm120_http_server(cfg, &model_p, req_gpu, max_seq);
+                    }
+                    #[cfg(not(feature = "nvidia-sm120"))]
+                    {
+                        return Err("Blackwell sm_120a serving requires building with --features nvidia-sm120".to_string());
+                    }
+                }
+            }
             println!("Auto-detected GPU: Volta (sm_70) -> backend: dense_gqa_server");
             return crate::qwen35moe_server::run_dense_gqa_http_server(cfg);
         }

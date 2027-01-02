@@ -19,11 +19,13 @@ use dyalith_isa_sm120::gemm_sm120::{
 };
 use dyalith_isa_sm120::native_models_sm120::{
     build_nvfp4_fp8_lut_bytes, decode_e2m1_f32, decode_fp8_e4m3_f32,
-    emit_attention_causal_br8_d128_f32_sm120, emit_attention_causal_splitk_d128_f32_sm120,
+    emit_attention_causal_br8_d128_f32_sm120, emit_attention_causal_q8_br8_d128_f32_sm120,
+    emit_attention_causal_q8_splitk_d128_f32_sm120, emit_attention_causal_splitk_d128_f32_sm120,
     emit_dequant_fp8_to_bf16_sm120, emit_dequant_nvfp4_to_bf16_sm120,
     emit_embed_lookup_bf16_f32_sm120, emit_gemv_bf16_multi_f32_sm120,
     emit_gemv_fp8_e4m3_f32_sm120, emit_gemv_nvfp4_e4m3_f32_sm120,
-    emit_head_rope_d128_multi_sm120, emit_vec_add_bias_multi_f32_sm120,
+    emit_head_rope_d128_multi_sm120, emit_quantize_kv_q8g32_d128_multi_sm120,
+    emit_vec_add_bias_multi_f32_sm120,
 };
 use dyalith_isa_sm120::ops_sm120::{
     all_sm120_ops_kernels, emit_attention_decode_d128_f32_sm120, emit_gemv_bf16_f32_sm120,
@@ -4706,7 +4708,155 @@ pub fn verify_native_model_kernels_live(gpu: Option<usize>) -> Result<(), String
         println!("  [PASS] Self-test QMMA FP8 E4M3 + F2FP quant      | exact_rel={max_rel:.2e} e2e_rel={e_e2e:.2e} | {tf:.1} TF ({ms:.3} ms)");
     }
 
-    println!("[PASS] All 15 Blackwell (sm_120a) native-model & FP4/FP8 Tensor Core kernels verified LIVE on silicon!");
+    // 9. Q8_G32 d=128 compressed KV quantizer + Split-K FlashDecoding + Br=8 FlashAttention
+    {
+        let k_q = emit_quantize_kv_q8g32_d128_multi_sm120();
+        let k_sk = emit_attention_causal_q8_splitk_d128_f32_sm120();
+        let k_br8 = emit_attention_causal_q8_br8_d128_f32_sm120();
+        let p_q = upload_kernel(&mut dev, &k_q)?;
+        let p_sk = upload_kernel(&mut dev, &k_sk)?;
+        let p_br8 = upload_kernel(&mut dev, &k_br8)?;
+
+        for &(nh, nkv, pos_base, m) in &[(28usize, 4usize, 0usize, 11usize), (40usize, 8usize, 35usize, 13usize)] {
+            let d = 128usize;
+            let seq = pos_base + m;
+            let gqa = nh / nkv;
+            let scale = 1.0f32 / (d as f32).sqrt();
+            let q: Vec<f32> = (0..m * nh * d).map(|i| (((i * 29 + 3) % 41) as f32 - 20.0) * 0.04).collect();
+            let kf: Vec<f32> = (0..seq * nkv * d).map(|i| (((i * 31 + 7) % 43) as f32 - 21.0) * 0.05).collect();
+            let vf: Vec<f32> = (0..seq * nkv * d).map(|i| (((i * 37 + 11) % 47) as f32 - 23.0) * 0.04).collect();
+
+            let va_q = work;
+            let va_kf = work + 4 * 1024 * 1024;
+            let va_vf = work + 8 * 1024 * 1024;
+            let va_kq = work + 12 * 1024 * 1024;
+            let va_ks = work + 14 * 1024 * 1024;
+            let va_vq = work + 16 * 1024 * 1024;
+            let va_vs = work + 18 * 1024 * 1024;
+            let va_o1 = work + 20 * 1024 * 1024;
+            let va_o2 = work + 24 * 1024 * 1024;
+            upload_bytes(&mut dev, stg, va_q, &f32_bytes(&q))?;
+            upload_bytes(&mut dev, stg, va_kf, &f32_bytes(&kf))?;
+            upload_bytes(&mut dev, stg, va_vf, &f32_bytes(&vf))?;
+
+            // Quantize all `seq` K & V positions into Q8_G32 KV buffers on GPU!
+            let kv_stride = (nkv * d) as u32;
+            let mut pq = [0u8; 36];
+            pq[0..8].copy_from_slice(&va_kf.to_le_bytes());
+            pq[8..16].copy_from_slice(&va_kq.to_le_bytes());
+            pq[16..24].copy_from_slice(&va_ks.to_le_bytes());
+            pq[24..28].copy_from_slice(&0u32.to_le_bytes());
+            pq[28..32].copy_from_slice(&(nkv as u32).to_le_bytes());
+            pq[32..36].copy_from_slice(&kv_stride.to_le_bytes());
+            let _ = dev.launch_compute(p_q, None, k_q.regs, 0, 0, 0, (nkv as u32, seq as u16, 1), (32, 1, 1), &pq, 1)?;
+            pq[0..8].copy_from_slice(&va_vf.to_le_bytes());
+            pq[8..16].copy_from_slice(&va_vq.to_le_bytes());
+            pq[16..24].copy_from_slice(&va_vs.to_le_bytes());
+            let _ = dev.launch_compute(p_q, None, k_q.regs, 0, 0, 0, (nkv as u32, seq as u16, 1), (32, 1, 1), &pq, 1)?;
+
+            // Verify quantized K_q/K_s directly against exact CPU Q8_G32 quantization!
+            let mut kq_gpu = vec![0u8; seq * nkv * d];
+            let mut ks_gpu = vec![0u8; seq * nkv * (d / 32) * 4];
+            let mut vq_gpu = vec![0u8; seq * nkv * d];
+            let mut vs_gpu = vec![0u8; seq * nkv * (d / 32) * 4];
+            download_bytes(&mut dev, stg, va_kq, &mut kq_gpu)?;
+            download_bytes(&mut dev, stg, va_ks, &mut ks_gpu)?;
+            download_bytes(&mut dev, stg, va_vq, &mut vq_gpu)?;
+            download_bytes(&mut dev, stg, va_vs, &mut vs_gpu)?;
+            let ks_f32 = to_f32(&ks_gpu);
+            let vs_f32 = to_f32(&vs_gpu);
+            let mut max_q_err = 0.0f32;
+            for head_i in 0..seq * nkv {
+                for g in 0..4 {
+                    let base = head_i * d + g * 32;
+                    let amax = kf[base..base + 32].iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+                    let exp_s = amax / 127.0;
+                    max_q_err = max_q_err.max((ks_f32[head_i * 4 + g] - exp_s).abs());
+                    for j in 0..32 {
+                        let dec = (kq_gpu[base + j] as i8 as f32) * ks_f32[head_i * 4 + g];
+                        max_q_err = max_q_err.max((dec - kf[base + j]).abs());
+                    }
+                }
+            }
+            if max_q_err > 1.5e-2 {
+                return Err(format!("quantize_kv_q8g32_d128 mismatch (H={nh}/{nkv}): max_err={max_q_err:.3e}"));
+            }
+
+            // Launch Split-K Q8 and Br=8 Q8 attention!
+            let mut pa = [0u8; 68];
+            pa[0..8].copy_from_slice(&va_q.to_le_bytes());
+            pa[8..16].copy_from_slice(&va_kq.to_le_bytes());
+            pa[16..24].copy_from_slice(&va_ks.to_le_bytes());
+            pa[24..32].copy_from_slice(&va_vq.to_le_bytes());
+            pa[32..40].copy_from_slice(&va_vs.to_le_bytes());
+            pa[40..48].copy_from_slice(&va_o1.to_le_bytes());
+            pa[48..52].copy_from_slice(&(pos_base as u32).to_le_bytes());
+            pa[52..56].copy_from_slice(&(nkv as u32).to_le_bytes());
+            pa[56..60].copy_from_slice(&(gqa as u32).to_le_bytes());
+            pa[60..64].copy_from_slice(&scale.to_le_bytes());
+            pa[64..68].copy_from_slice(&(nh as u32).to_le_bytes());
+            let _ = dev.launch_compute(p_sk, None, k_sk.regs, 1, k_sk.smem_bytes, 0, (nh as u32, m as u16, 1), (256, 1, 1), &pa, 1)?;
+            pa[40..48].copy_from_slice(&va_o2.to_le_bytes());
+            pa[64..68].copy_from_slice(&((nh as u32) | ((m as u32) << 16)).to_le_bytes());
+            let _ = dev.launch_compute(p_br8, None, k_br8.regs, 1, k_br8.smem_bytes, 0, (nh as u32, ((m + 7) / 8) as u16, 1), (256, 1, 1), &pa, 1)?;
+
+            let mut ob1 = vec![0u8; m * nh * d * 4];
+            let mut ob2 = vec![0u8; m * nh * d * 4];
+            download_bytes(&mut dev, stg, va_o1, &mut ob1)?;
+            download_bytes(&mut dev, stg, va_o2, &mut ob2)?;
+            let o1 = to_f32(&ob1);
+            let o2 = to_f32(&ob2);
+
+            // Exact CPU reference using the GPU's quantized Q8_G32 KV!
+            let mut e_sk = 0.0f32;
+            let mut e_br8 = 0.0f32;
+            for t in 0..m {
+                let s_len = pos_base + t + 1;
+                for h in 0..nh {
+                    let kvh = h / gqa;
+                    let qh = &q[(t * nh + h) * d..(t * nh + h + 1) * d];
+                    let mut scores = vec![0.0f32; s_len];
+                    let mut mx = -1e30f32;
+                    for s in 0..s_len {
+                        let kh_i = s * nkv + kvh;
+                        let mut dot = 0.0f32;
+                        for j in 0..d {
+                            let kv = (kq_gpu[kh_i * d + j] as i8 as f32) * ks_f32[kh_i * 4 + (j / 32)];
+                            dot += qh[j] * kv;
+                        }
+                        scores[s] = dot * scale;
+                        mx = mx.max(scores[s]);
+                    }
+                    let mut denom = 0.0f32;
+                    for sc in &mut scores {
+                        *sc = (*sc - mx).exp();
+                        denom += *sc;
+                    }
+                    for j in 0..d {
+                        let mut acc = 0.0f32;
+                        for s in 0..s_len {
+                            let vh_i = s * nkv + kvh;
+                            let vv = (vq_gpu[vh_i * d + j] as i8 as f32) * vs_f32[vh_i * 4 + (j / 32)];
+                            acc += (scores[s] / denom) * vv;
+                        }
+                        let idx = (t * nh + h) * d + j;
+                        e_sk = e_sk.max((o1[idx] - acc).abs());
+                        e_br8 = e_br8.max((o2[idx] - acc).abs());
+                    }
+                }
+            }
+            if e_sk > 5e-5 || e_br8 > 5e-5 {
+                return Err(format!(
+                    "Q8 d=128 attn mismatch (H={nh}/{nkv} pos={pos_base} M={m}): splitk={e_sk:.3e} br8={e_br8:.3e}"
+                ));
+            }
+            println!(
+                "  [PASS] Self-test Q8_G32 d=128 KV (H={nh}/{nkv}, pos={pos_base}) | quant={max_q_err:.2e} splitk={e_sk:.2e} br8={e_br8:.2e}"
+            );
+        }
+    }
+
+    println!("[PASS] All 18 Blackwell (sm_120a) native-model, Q8 d=128 KV, & FP4/FP8 TC kernels verified LIVE on silicon!");
     Ok(())
 }
 
