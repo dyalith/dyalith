@@ -26,8 +26,10 @@ use dyalith_formats::gguf::{
 use dyalith_hal_nvrm::volta_dev::{BatchOp, VoltaDevice};
 use dyalith_isa_sm120::backend::Sm120Backend;
 use dyalith_isa_sm120::native_models_sm120::{
-    emit_attention_causal_br8_d128_f32_sm120, emit_attention_causal_splitk_d128_f32_sm120,
-    emit_head_rope_d128_multi_sm120, emit_vec_add_bias_multi_f32_sm120,
+    emit_attention_causal_br8_d128_f32_sm120, emit_attention_causal_q8_br8_d128_f32_sm120,
+    emit_attention_causal_q8_splitk_d128_f32_sm120, emit_attention_causal_splitk_d128_f32_sm120,
+    emit_head_rope_d128_multi_sm120, emit_quantize_kv_q8g32_d128_multi_sm120,
+    emit_vec_add_bias_multi_f32_sm120,
 };
 use dyalith_isa_sm120::ops_sm120::{emit_rmsnorm_f32_sm120, emit_swiglu_f32_sm120};
 use dyalith_isa_sm120::qwen35_batched_sm120::{
@@ -44,10 +46,13 @@ use dyalith_isa_sm120::qwen35_sm120::{
     emit_gemv_q6g16_bf16_f32_sm120, emit_gemv_q8g32_f32_sm120,
 };
 use dyalith_isa_sm120::sass_sm120::GeneratedKernelSm120;
-use dyalith_sampling::sampling::{sample_from_logits, Rng64};
+use dyalith_sampling::sampling::{sample_from_logits, Rng64, SamDrafter};
+
+use crate::qwen35_sm120_engine::{Qwen35SpecStats, Sm120KvFormat, Sm120StateSnapshot};
 
 const PREFILL_MAX_CHUNK: usize = 512;
 const PREFILL_IMMA_MIN_TOKENS: usize = 24;
+const SPEC_MAX_BATCH: usize = 8;
 
 #[inline]
 fn wc_store_fence() {
@@ -130,6 +135,9 @@ struct DenseGqaKernels {
     head_rope_d128: UploadedKernel,
     attn_splitk_d128: UploadedKernel,
     attn_br8_d128: UploadedKernel,
+    quantize_kv_q8_d128: UploadedKernel,
+    attn_q8_splitk_d128: UploadedKernel,
+    attn_q8_br8_d128: UploadedKernel,
     gemv_q4g32: UploadedKernel,
     gemv_q4g32_swiglu: UploadedKernel,
     gemv_q5g32: UploadedKernel,
@@ -171,19 +179,21 @@ struct DenseGqaLayerGpu {
     w_ffn_down: GpuMatrix,
     k_cache: u64,
     v_cache: u64,
+    k_scale: u64,
+    v_scale: u64,
 }
 
-type OpPlanEntry = (UploadedKernel, (u32, u16, u16), [u8; 64], usize, bool);
+type OpPlanEntry = (UploadedKernel, (u32, u16, u16), [u8; 96], usize, bool);
 
 #[derive(Clone, Copy)]
 struct LayerM1Patch {
-    v_op_idx: usize,
-    v_py_off: usize,
-    v_cache_base: u64,
+    v_op_idx: Option<(usize, usize, u64)>,
     v_bias_idx: Option<usize>,
     q_rope_idx: usize,
     k_rope_idx: usize,
+    quant_kv_idxs: Option<(usize, usize)>,
     attn_idx: usize,
+    attn_pos_off: usize,
 }
 
 struct CachedM1Plan {
@@ -493,6 +503,7 @@ pub struct Sm120DenseGqaEngine {
     pub tokenizer: GgufBpeTokenizer,
     gguf: GgufSet,
     max_seq: usize,
+    kv_format: Sm120KvFormat,
     stg_id: usize,
     in_toks_sys_id: usize,
     in_toks_sys_va: u64,
@@ -511,6 +522,7 @@ pub struct Sm120DenseGqaEngine {
     va_x_norm: u64,
     va_qkv: u64,
     va_k_tmp: u64,
+    va_v_tmp: u64,
     va_q_rot: u64,
     va_attn_out: u64,
     va_proj_out: u64,
@@ -560,9 +572,26 @@ impl Sm120DenseGqaEngine {
         let out_toks_sys_id = dev.alloc_sysmem(4096)?;
         let out_toks_sys_va = dev.buf(out_toks_sys_id).gpu_va;
 
-        // 1. Audit and upload all 29 pure-Rust sm_120a kernels
+        let kv_format = match std::env::var("DYALITH_SM120_KV_FORMAT")
+            .ok()
+            .as_deref()
+            .map(|s| s.to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("fp32") | Some("f32") => Sm120KvFormat::Fp32,
+            Some("q8") | Some("q8_g32") | Some("q8g32") => Sm120KvFormat::Q8G32,
+            _ => {
+                if max_seq > 4096 {
+                    Sm120KvFormat::Q8G32
+                } else {
+                    Sm120KvFormat::Fp32
+                }
+            }
+        };
+
+        // 1. Audit and upload all 32 pure-Rust sm_120a kernels
         let backend = Sm120Backend;
-        let raw_ks: [GeneratedKernelSm120; 29] = [
+        let raw_ks: [GeneratedKernelSm120; 32] = [
             emit_rmsnorm_f32_sm120(),
             emit_res_add_rmsnorm_f32_sm120(),
             emit_embed_lookup_q4g32_f32_sm120(),
@@ -572,6 +601,9 @@ impl Sm120DenseGqaEngine {
             emit_head_rope_d128_multi_sm120(),
             emit_attention_causal_splitk_d128_f32_sm120(),
             emit_attention_causal_br8_d128_f32_sm120(),
+            emit_quantize_kv_q8g32_d128_multi_sm120(),
+            emit_attention_causal_q8_splitk_d128_f32_sm120(),
+            emit_attention_causal_q8_br8_d128_f32_sm120(),
             emit_gemv_q4g32_bf16_f32_sm120(),
             emit_gemv_q4g32_swiglu_f32_sm120(),
             emit_gemv_q5g32_bf16_f32_sm120(),
@@ -594,7 +626,7 @@ impl Sm120DenseGqaEngine {
             emit_argmax_f32_stage2_multi_sm120(),
         ];
         let mut code_slab = Vec::new();
-        let mut k_offs = [0usize; 29];
+        let mut k_offs = [0usize; 32];
         for (i, k) in raw_ks.iter().enumerate() {
             backend
                 .audit_kernel(k)
@@ -626,26 +658,29 @@ impl Sm120DenseGqaEngine {
             head_rope_d128: mk_k(6),
             attn_splitk_d128: mk_k(7),
             attn_br8_d128: mk_k(8),
-            gemv_q4g32: mk_k(9),
-            gemv_q4g32_swiglu: mk_k(10),
-            gemv_q5g32: mk_k(11),
-            gemv_q6g16: mk_k(12),
-            gemv_q8g32: mk_k(13),
-            gemv_q4g32_m4: mk_k(14),
-            gemv_q5g32_m4: mk_k(15),
-            gemv_q6g16_m4: mk_k(16),
-            gemv_q8g32_m4: mk_k(17),
-            gemv_q4g32_m8: mk_k(18),
-            gemv_q5g32_m8: mk_k(19),
-            gemv_q6g16_m8: mk_k(20),
-            gemv_q8g32_m8: mk_k(21),
-            f32_to_q8_1_pad: mk_k(22),
-            imma_64x64x64_q4: mk_k(23),
-            imma_64x64x64_q5: mk_k(24),
-            imma_64x64x64_q6: mk_k(25),
-            imma_64x64x64_q8: mk_k(26),
-            argmax_s1_multi: mk_k(27),
-            argmax_s2_multi: mk_k(28),
+            quantize_kv_q8_d128: mk_k(9),
+            attn_q8_splitk_d128: mk_k(10),
+            attn_q8_br8_d128: mk_k(11),
+            gemv_q4g32: mk_k(12),
+            gemv_q4g32_swiglu: mk_k(13),
+            gemv_q5g32: mk_k(14),
+            gemv_q6g16: mk_k(15),
+            gemv_q8g32: mk_k(16),
+            gemv_q4g32_m4: mk_k(17),
+            gemv_q5g32_m4: mk_k(18),
+            gemv_q6g16_m4: mk_k(19),
+            gemv_q8g32_m4: mk_k(20),
+            gemv_q4g32_m8: mk_k(21),
+            gemv_q5g32_m8: mk_k(22),
+            gemv_q6g16_m8: mk_k(23),
+            gemv_q8g32_m8: mk_k(24),
+            f32_to_q8_1_pad: mk_k(25),
+            imma_64x64x64_q4: mk_k(26),
+            imma_64x64x64_q5: mk_k(27),
+            imma_64x64x64_q6: mk_k(28),
+            imma_64x64x64_q8: mk_k(29),
+            argmax_s1_multi: mk_k(30),
+            argmax_s2_multi: mk_k(31),
         };
 
         // 2. Allocate scratch activation + RoPE VRAM slab
@@ -663,6 +698,7 @@ impl Sm120DenseGqaEngine {
         let o_xn = slot(mc * cfg.hidden_dim * 4);
         let o_qkv = slot(mc * (q_dim + kv_dim) * 4);
         let o_ktmp = slot(mc * kv_dim * 4);
+        let o_vtmp = slot(mc * kv_dim * 4);
         let o_qrot = slot(mc * q_dim * 4);
         let o_attn = slot(mc * q_dim * 4);
         let o_proj = slot(mc * cfg.hidden_dim * 4);
@@ -670,9 +706,9 @@ impl Sm120DenseGqaEngine {
         let o_fa = slot(mc * cfg.inter_dim * 4);
         let o_aq8 = slot(mc * max_k);
         let o_aq8_ds = slot(mc * (max_k / 32) * 8);
-        let o_logits = slot(cfg.vocab_size * 4);
-        let o_av = slot(256 * 4);
-        let o_ai = slot(256 * 4);
+        let o_logits = slot(SPEC_MAX_BATCH * cfg.vocab_size * 4);
+        let o_av = slot(SPEC_MAX_BATCH * 256 * 4);
+        let o_ai = slot(SPEC_MAX_BATCH * 256 * 4);
         let rope_bytes = (max_seq + 128) * (cfg.rope_dim / 2) * 4;
         let o_cos = slot(rope_bytes);
         let o_sin = slot(rope_bytes);
@@ -692,8 +728,11 @@ impl Sm120DenseGqaEngine {
         upload_chunked(dev, stg_id, sb_va + o_cos as u64, f32_u8(&cos_tbl))?;
         upload_chunked(dev, stg_id, sb_va + o_sin as u64, f32_u8(&sin_tbl))?;
 
-        // 3. Allocate contiguous FP32 KV cache slab across all `num_layers` (+128 padding rows for padded Tensor Core prefill!)
-        let per_kv_bytes = (max_seq + 128) * kv_dim * 4;
+        // 3. Allocate contiguous FP32 or Q8_G32 (3.56x smaller) KV cache slab across all `num_layers` (+128 padding rows)
+        let (per_kv_bytes, per_sc_bytes) = match kv_format {
+            Sm120KvFormat::Fp32 => ((max_seq + 128) * kv_dim * 4, 0usize),
+            Sm120KvFormat::Q8G32 => ((max_seq + 128) * kv_dim, (max_seq + 128) * (kv_dim / 32) * 4),
+        };
         let mut kvs = 0usize;
         let mut kv_offs = Vec::with_capacity(cfg.num_layers);
         for _ in 0..cfg.num_layers {
@@ -701,7 +740,16 @@ impl Sm120DenseGqaEngine {
             kvs = ko + per_kv_bytes;
             let vo = (kvs + 255) & !255;
             kvs = vo + per_kv_bytes;
-            kv_offs.push((ko, vo));
+            let (kso, vso) = if per_sc_bytes > 0 {
+                let kso = (kvs + 255) & !255;
+                kvs = kso + per_sc_bytes;
+                let vso = (kvs + 255) & !255;
+                kvs = vso + per_sc_bytes;
+                (kso, vso)
+            } else {
+                (0, 0)
+            };
+            kv_offs.push((ko, vo, kso, vso));
         }
         let total_kv_bytes = ((kvs + 4095) & !4095).max(4096);
         let kv_vram = dev.alloc_vram(total_kv_bytes)?;
@@ -830,7 +878,7 @@ impl Sm120DenseGqaEngine {
             let base = dev.buf(id).gpu_va;
             upload_chunked(dev, stg_id, base, &ls.slab)?;
             total_weight_bytes += ls.slab.len();
-            let (ko, vo) = kv_offs[li];
+            let (ko, vo, kso, vso) = kv_offs[li];
             layers.push(DenseGqaLayerGpu {
                 attn_norm: base + ls.attn_norm as u64,
                 w_q_k: ls.w_q_k.map(|m| to_mat(base, m)),
@@ -850,6 +898,8 @@ impl Sm120DenseGqaEngine {
                 w_ffn_down: to_mat(base, ls.w_fd),
                 k_cache: va_kv_base + ko as u64,
                 v_cache: va_kv_base + vo as u64,
+                k_scale: if per_sc_bytes > 0 { va_kv_base + kso as u64 } else { 0 },
+                v_scale: if per_sc_bytes > 0 { va_kv_base + vso as u64 } else { 0 },
             });
         }
 
@@ -897,6 +947,7 @@ impl Sm120DenseGqaEngine {
             tokenizer,
             gguf,
             max_seq,
+            kv_format,
             stg_id,
             in_toks_sys_id,
             in_toks_sys_va,
@@ -915,6 +966,7 @@ impl Sm120DenseGqaEngine {
             va_x_norm: sb_va + o_xn as u64,
             va_qkv: sb_va + o_qkv as u64,
             va_k_tmp: sb_va + o_ktmp as u64,
+            va_v_tmp: sb_va + o_vtmp as u64,
             va_q_rot: sb_va + o_qrot as u64,
             va_attn_out: sb_va + o_attn as u64,
             va_proj_out: sb_va + o_proj as u64,
@@ -939,12 +991,109 @@ impl Sm120DenseGqaEngine {
         self.max_seq
     }
 
+    pub fn kv_format(&self) -> Sm120KvFormat {
+        self.kv_format
+    }
+
+    pub fn kv_format_label(&self) -> &'static str {
+        match self.kv_format {
+            Sm120KvFormat::Fp32 => "fp32",
+            Sm120KvFormat::Q8G32 => "q8_g32",
+        }
+    }
+
     pub fn has_gpu_embed(&self) -> bool {
         self.w_embed_q4.is_some()
     }
 
     pub fn ops_per_decode_token(&self) -> usize {
-        self.build_gemv_plan(0, 1, 1, true).len()
+        self.build_gemv_plan(0, 1, 1, 1).len()
+    }
+
+    /// Capture a host-RAM prefix checkpoint of all Dense GQA KV caches up to `used_seq`.
+    pub fn save_state_snapshot(
+        &self,
+        dev: &mut VoltaDevice,
+        used_seq: usize,
+    ) -> Result<Sm120StateSnapshot, String> {
+        if used_seq > self.max_seq {
+            return Err(format!("save_state_snapshot: used_seq={used_seq} > max_seq={}", self.max_seq));
+        }
+        let kv_dim = self.cfg.n_kv_heads * self.cfg.head_dim;
+        let (kv_bytes, sc_bytes) = match self.kv_format {
+            Sm120KvFormat::Fp32 => (used_seq * kv_dim * 4, 0usize),
+            Sm120KvFormat::Q8G32 => (used_seq * kv_dim, used_seq * (kv_dim / 32) * 4),
+        };
+        let mut gqa_k = Vec::with_capacity(self.layers.len());
+        let mut gqa_v = Vec::with_capacity(self.layers.len());
+        let mut gqa_ks = Vec::new();
+        let mut gqa_vs = Vec::new();
+        for layer in &self.layers {
+            let mut kb = vec![0u8; kv_bytes];
+            let mut vb = vec![0u8; kv_bytes];
+            if kv_bytes > 0 {
+                download_chunked(dev, self.stg_id, layer.k_cache, &mut kb)?;
+                download_chunked(dev, self.stg_id, layer.v_cache, &mut vb)?;
+            }
+            gqa_k.push(kb);
+            gqa_v.push(vb);
+            if sc_bytes > 0 {
+                let mut ksb = vec![0u8; sc_bytes];
+                let mut vsb = vec![0u8; sc_bytes];
+                download_chunked(dev, self.stg_id, layer.k_scale, &mut ksb)?;
+                download_chunked(dev, self.stg_id, layer.v_scale, &mut vsb)?;
+                gqa_ks.push(ksb);
+                gqa_vs.push(vsb);
+            }
+        }
+        Ok(Sm120StateSnapshot {
+            used_seq,
+            kv_format: self.kv_format,
+            delta_conv: Vec::new(),
+            delta_ssm: Vec::new(),
+            gqa_k,
+            gqa_v,
+            gqa_ks,
+            gqa_vs,
+        })
+    }
+
+    /// Restore a previously captured host-RAM prefix checkpoint directly into VRAM.
+    pub fn restore_state_snapshot(
+        &mut self,
+        dev: &mut VoltaDevice,
+        snap: &Sm120StateSnapshot,
+    ) -> Result<(), String> {
+        if snap.kv_format != self.kv_format {
+            return Err(format!(
+                "restore_state_snapshot: format mismatch {:?} vs {:?}",
+                snap.kv_format, self.kv_format
+            ));
+        }
+        if snap.used_seq > self.max_seq {
+            return Err(format!(
+                "restore_state_snapshot: used_seq={} > max_seq={}",
+                snap.used_seq, self.max_seq
+            ));
+        }
+        if snap.gqa_k.len() != self.layers.len() {
+            return Err(format!(
+                "restore_state_snapshot: layer mismatch {} vs {}",
+                snap.gqa_k.len(),
+                self.layers.len()
+            ));
+        }
+        for (li, layer) in self.layers.iter().enumerate() {
+            if !snap.gqa_k[li].is_empty() {
+                upload_chunked(dev, self.stg_id, layer.k_cache, &snap.gqa_k[li])?;
+                upload_chunked(dev, self.stg_id, layer.v_cache, &snap.gqa_v[li])?;
+            }
+            if !snap.gqa_ks.is_empty() && !snap.gqa_ks[li].is_empty() {
+                upload_chunked(dev, self.stg_id, layer.k_scale, &snap.gqa_ks[li])?;
+                upload_chunked(dev, self.stg_id, layer.v_scale, &snap.gqa_vs[li])?;
+            }
+        }
+        Ok(())
     }
 
     fn stage_input_tokens(&self, dev: &mut VoltaDevice, tokens: &[u32], m_pad: usize) -> Result<(), String> {
@@ -972,7 +1121,7 @@ impl Sm120DenseGqaEngine {
 
     fn push_embed_if_gpu(&self, plan: &mut Vec<OpPlanEntry>, m: u32) {
         if let Some(em) = self.w_embed_q4 {
-            let mut p = [0u8; 64];
+            let mut p = [0u8; 96];
             p[0..8].copy_from_slice(&em.qs_va.to_le_bytes());
             p[8..16].copy_from_slice(&em.aux_va.to_le_bytes());
             p[16..24].copy_from_slice(&self.in_toks_sys_va.to_le_bytes());
@@ -983,7 +1132,7 @@ impl Sm120DenseGqaEngine {
     }
 
     fn push_rmsnorm(&self, plan: &mut Vec<OpPlanEntry>, p_x: u64, p_w: u64, p_y: u64, m: u32, wait: bool) {
-        let mut p = [0u8; 64];
+        let mut p = [0u8; 96];
         p[0..8].copy_from_slice(&p_x.to_le_bytes());
         p[8..16].copy_from_slice(&p_w.to_le_bytes());
         p[16..24].copy_from_slice(&p_y.to_le_bytes());
@@ -1002,7 +1151,7 @@ impl Sm120DenseGqaEngine {
         m: u32,
         wait: bool,
     ) {
-        let mut p = [0u8; 64];
+        let mut p = [0u8; 96];
         p[0..8].copy_from_slice(&p_x.to_le_bytes());
         p[8..16].copy_from_slice(&p_delta.to_le_bytes());
         p[16..24].copy_from_slice(&p_w.to_le_bytes());
@@ -1013,11 +1162,34 @@ impl Sm120DenseGqaEngine {
     }
 
     fn push_bias(&self, plan: &mut Vec<OpPlanEntry>, p_x: u64, p_bias: u64, dim: u32, m: u16, wait: bool) {
-        let mut p = [0u8; 64];
+        let mut p = [0u8; 96];
         p[0..8].copy_from_slice(&p_x.to_le_bytes());
         p[8..16].copy_from_slice(&p_bias.to_le_bytes());
         p[16..20].copy_from_slice(&dim.to_le_bytes());
         plan.push((self.kernels.vec_add_bias, (((dim / 4) + 255) / 256, m, 1), p, 20, wait));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_quantize_kv_q8(
+        &self,
+        plan: &mut Vec<OpPlanEntry>,
+        p_src: u64,
+        p_dst_q: u64,
+        p_dst_s: u64,
+        pos_base: u32,
+        src_tok_stride: u32,
+        m_rows: u16,
+        wait: bool,
+    ) {
+        let nkv = self.cfg.n_kv_heads as u32;
+        let mut p = [0u8; 96];
+        p[0..8].copy_from_slice(&p_src.to_le_bytes());
+        p[8..16].copy_from_slice(&p_dst_q.to_le_bytes());
+        p[16..24].copy_from_slice(&p_dst_s.to_le_bytes());
+        p[24..28].copy_from_slice(&pos_base.to_le_bytes());
+        p[28..32].copy_from_slice(&nkv.to_le_bytes());
+        p[32..36].copy_from_slice(&src_tok_stride.to_le_bytes());
+        plan.push((self.kernels.quantize_kv_q8_d128, (nkv, m_rows, 1), p, 36, wait));
     }
 
     fn push_gemv_m(
@@ -1030,7 +1202,7 @@ impl Sm120DenseGqaEngine {
         grid_y: u16,
         wait: bool,
     ) {
-        let mut p = [0u8; 64];
+        let mut p = [0u8; 96];
         let gx = (mat.n_rows + 7) / 8;
         if mat.kind == QuantKind::Q6G16Bf16 {
             p[0..8].copy_from_slice(&mat.qs_va.to_le_bytes());
@@ -1071,7 +1243,7 @@ impl Sm120DenseGqaEngine {
     }
 
     fn push_f32_to_q8_1(&self, plan: &mut Vec<OpPlanEntry>, p_src: u64, m_real: u32, m_pad: u32, k_dim: u32, wait: bool) {
-        let mut p = [0u8; 64];
+        let mut p = [0u8; 96];
         p[0..8].copy_from_slice(&p_src.to_le_bytes());
         p[8..16].copy_from_slice(&self.va_a_q8.to_le_bytes());
         p[16..24].copy_from_slice(&self.va_a_q8_ds.to_le_bytes());
@@ -1092,7 +1264,7 @@ impl Sm120DenseGqaEngine {
     ) {
         if m_pad % 64 == 0 && mat.n_rows % 64 == 0 && mat.k_dim % 64 == 0 {
             let grid = (m_pad / 64, (mat.n_rows / 64) as u16, 1);
-            let mut p = [0u8; 64];
+            let mut p = [0u8; 96];
             if mat.kind == QuantKind::Q6G16Bf16 {
                 p[0..8].copy_from_slice(&mat.qs_va.to_le_bytes());
                 p[8..16].copy_from_slice(&mat.aux_va.to_le_bytes());
@@ -1124,19 +1296,19 @@ impl Sm120DenseGqaEngine {
         }
     }
 
-    fn push_argmax(&self, plan: &mut Vec<OpPlanEntry>) {
-        let mut p1 = [0u8; 64];
+    fn push_argmax_rows(&self, plan: &mut Vec<OpPlanEntry>, m_rows: u16) {
+        let mut p1 = [0u8; 96];
         p1[0..8].copy_from_slice(&self.va_logits.to_le_bytes());
         p1[8..16].copy_from_slice(&self.va_argmax_val.to_le_bytes());
         p1[16..24].copy_from_slice(&self.va_argmax_idx.to_le_bytes());
         p1[24..28].copy_from_slice(&(self.cfg.vocab_size as u32).to_le_bytes());
-        plan.push((self.kernels.argmax_s1_multi, (256, 1, 1), p1, 28, true));
+        plan.push((self.kernels.argmax_s1_multi, (256, m_rows, 1), p1, 28, true));
 
-        let mut p2 = [0u8; 64];
+        let mut p2 = [0u8; 96];
         p2[0..8].copy_from_slice(&self.va_argmax_val.to_le_bytes());
         p2[8..16].copy_from_slice(&self.va_argmax_idx.to_le_bytes());
         p2[16..24].copy_from_slice(&self.out_toks_sys_va.to_le_bytes());
-        plan.push((self.kernels.argmax_s2_multi, (1, 1, 1), p2, 24, true));
+        plan.push((self.kernels.argmax_s2_multi, (1, m_rows, 1), p2, 24, true));
     }
 
     fn rope_flags(&self) -> u32 {
@@ -1144,7 +1316,9 @@ impl Sm120DenseGqaEngine {
             | (if self.cfg.rope_interleaved { 2u32 } else { 0u32 })
     }
 
-    fn build_gemv_plan(&self, pos_base: u32, m_real: usize, m_pad: usize, compute_last_logits: bool) -> Vec<OpPlanEntry> {
+    /// Build a fused `M = 1`, `M = 4`, or `M = 8` forward plan.
+    /// `logits_mode`: `0` = no logits, `1` = last token only (`m_real - 1`), `2` = all `m_real` rows (speculative verify!).
+    fn build_gemv_plan(&self, pos_base: u32, m_real: usize, m_pad: usize, logits_mode: u8) -> Vec<OpPlanEntry> {
         let h = self.cfg.hidden_dim as u32;
         let inter = self.cfg.inter_dim as u32;
         let nh = self.cfg.n_heads as u32;
@@ -1157,21 +1331,27 @@ impl Sm120DenseGqaEngine {
         let flags = self.rope_flags();
         let m_u32 = m_pad as u32;
         let m_u16 = m_pad as u16;
+        let m_real_u16 = m_real as u16;
         let (gemv_m, gemv_gy) = if m_pad >= 8 { (8usize, (m_pad / 8) as u16) } else { (m_pad, 1u16) };
+        let is_q8 = self.kv_format == Sm120KvFormat::Q8G32;
 
-        let mut plan = Vec::with_capacity(self.cfg.num_layers * 12 + 8);
+        let mut plan = Vec::with_capacity(self.cfg.num_layers * 14 + 8);
         self.push_embed_if_gpu(&mut plan, m_u32);
         self.push_rmsnorm(&mut plan, self.va_x, self.layers[0].attn_norm, self.va_x_norm, m_u32, self.w_embed_q4.is_some());
 
         for (li, layer) in self.layers.iter().enumerate() {
             let next_norm = if li + 1 < self.cfg.num_layers {
                 Some(self.layers[li + 1].attn_norm)
-            } else if compute_last_logits {
+            } else if logits_mode > 0 {
                 Some(self.va_output_norm)
             } else {
                 None
             };
-            let v_dst = layer.v_cache + (pos_base as u64) * (kv_dim as u64) * 4;
+            let v_dst = if is_q8 {
+                self.va_v_tmp
+            } else {
+                layer.v_cache + (pos_base as u64) * (kv_dim as u64) * 4
+            };
             let (qk_stride, k_src_va) = if let Some(wqk) = layer.w_q_k {
                 self.push_gemv_m(&mut plan, wqk, self.va_x_norm, self.va_qkv, gemv_m, gemv_gy, true);
                 self.push_gemv_m(&mut plan, layer.w_v, self.va_x_norm, v_dst, gemv_m, gemv_gy, false);
@@ -1192,9 +1372,9 @@ impl Sm120DenseGqaEngine {
                     self.push_bias(&mut plan, v_dst, layer.v_bias, kv_dim, m_u16, false);
                 }
             }
-            // Concurrent Q RoPE (+ optional Q-norm) -> va_q_rot & K RoPE (+ optional K-norm) -> k_cache[pos]!
+            // Concurrent Q RoPE (+ optional Q-norm) -> va_q_rot & K RoPE (+ optional K-norm) -> k_cache[pos] (or va_k_tmp for Q8!)
             {
-                let mut p = [0u8; 64];
+                let mut p = [0u8; 96];
                 p[0..8].copy_from_slice(&self.va_qkv.to_le_bytes());
                 p[8..16].copy_from_slice(&layer.q_norm.to_le_bytes());
                 p[16..24].copy_from_slice(&self.va_cos_tbl.to_le_bytes());
@@ -1210,22 +1390,40 @@ impl Sm120DenseGqaEngine {
             }
             {
                 let k_stride = if layer.w_q_k.is_some() { q_dim + kv_dim } else { kv_dim };
-                let mut p = [0u8; 64];
+                let k_dst = if is_q8 { self.va_k_tmp } else { layer.k_cache };
+                let k_dst_pos = if is_q8 { 0u32 } else { pos_base };
+                let mut p = [0u8; 96];
                 p[0..8].copy_from_slice(&k_src_va.to_le_bytes());
                 p[8..16].copy_from_slice(&layer.k_norm.to_le_bytes());
                 p[16..24].copy_from_slice(&self.va_cos_tbl.to_le_bytes());
                 p[24..32].copy_from_slice(&self.va_sin_tbl.to_le_bytes());
-                p[32..40].copy_from_slice(&layer.k_cache.to_le_bytes());
+                p[32..40].copy_from_slice(&k_dst.to_le_bytes());
                 p[40..44].copy_from_slice(&k_stride.to_le_bytes());
                 p[44..48].copy_from_slice(&kv_dim.to_le_bytes());
                 p[48..52].copy_from_slice(&pos_base.to_le_bytes());
-                p[52..56].copy_from_slice(&pos_base.to_le_bytes());
+                p[52..56].copy_from_slice(&k_dst_pos.to_le_bytes());
                 p[56..60].copy_from_slice(&eps.to_le_bytes());
                 p[60..64].copy_from_slice(&flags.to_le_bytes());
                 plan.push((self.kernels.head_rope_d128, (nkv, m_u16, 1), p, 64, false));
             }
-            {
-                let mut p = [0u8; 64];
+            if is_q8 {
+                self.push_quantize_kv_q8(&mut plan, self.va_k_tmp, layer.k_cache, layer.k_scale, pos_base, kv_dim, m_real_u16, true);
+                self.push_quantize_kv_q8(&mut plan, self.va_v_tmp, layer.v_cache, layer.v_scale, pos_base, kv_dim, m_real_u16, false);
+                let mut p = [0u8; 96];
+                p[0..8].copy_from_slice(&self.va_q_rot.to_le_bytes());
+                p[8..16].copy_from_slice(&layer.k_cache.to_le_bytes());
+                p[16..24].copy_from_slice(&layer.k_scale.to_le_bytes());
+                p[24..32].copy_from_slice(&layer.v_cache.to_le_bytes());
+                p[32..40].copy_from_slice(&layer.v_scale.to_le_bytes());
+                p[40..48].copy_from_slice(&self.va_attn_out.to_le_bytes());
+                p[48..52].copy_from_slice(&pos_base.to_le_bytes());
+                p[52..56].copy_from_slice(&nkv.to_le_bytes());
+                p[56..60].copy_from_slice(&gqa.to_le_bytes());
+                p[60..64].copy_from_slice(&scale.to_le_bytes());
+                p[64..68].copy_from_slice(&nh.to_le_bytes());
+                plan.push((self.kernels.attn_q8_splitk_d128, (nh, m_real_u16, 1), p, 68, true));
+            } else {
+                let mut p = [0u8; 96];
                 p[0..8].copy_from_slice(&self.va_q_rot.to_le_bytes());
                 p[8..16].copy_from_slice(&layer.k_cache.to_le_bytes());
                 p[16..24].copy_from_slice(&layer.v_cache.to_le_bytes());
@@ -1242,7 +1440,7 @@ impl Sm120DenseGqaEngine {
 
             if let Some(wfgu) = layer.w_ffn_gate_up {
                 if m_pad == 1 && wfgu.kind == QuantKind::Q4G32Bf16 {
-                    let mut p = [0u8; 64];
+                    let mut p = [0u8; 96];
                     p[0..8].copy_from_slice(&wfgu.qs_va.to_le_bytes());
                     p[8..16].copy_from_slice(&wfgu.aux_va.to_le_bytes());
                     p[16..24].copy_from_slice(&self.va_x_norm.to_le_bytes());
@@ -1252,7 +1450,7 @@ impl Sm120DenseGqaEngine {
                     plan.push((self.kernels.gemv_q4g32_swiglu, ((inter + 7) / 8, 1, 1), p, 40, true));
                 } else {
                     self.push_gemv_m(&mut plan, wfgu, self.va_x_norm, self.va_ffn_gate_up, gemv_m, gemv_gy, true);
-                    let mut p = [0u8; 64];
+                    let mut p = [0u8; 96];
                     p[0..8].copy_from_slice(&self.va_ffn_gate_up.to_le_bytes());
                     p[8..16].copy_from_slice(&self.va_ffn_act.to_le_bytes());
                     p[16..20].copy_from_slice(&inter.to_le_bytes());
@@ -1262,7 +1460,7 @@ impl Sm120DenseGqaEngine {
                 let up_va = self.va_ffn_gate_up + (m_pad as u64) * (inter as u64) * 4;
                 self.push_gemv_m(&mut plan, layer.w_ffn_gate, self.va_x_norm, self.va_ffn_gate_up, gemv_m, gemv_gy, true);
                 self.push_gemv_m(&mut plan, layer.w_ffn_up, self.va_x_norm, up_va, gemv_m, gemv_gy, false);
-                let mut p = [0u8; 64];
+                let mut p = [0u8; 96];
                 p[0..8].copy_from_slice(&self.va_ffn_gate_up.to_le_bytes());
                 p[8..16].copy_from_slice(&up_va.to_le_bytes());
                 p[16..24].copy_from_slice(&self.va_ffn_act.to_le_bytes());
@@ -1274,10 +1472,13 @@ impl Sm120DenseGqaEngine {
                 self.push_res_add_rmsnorm(&mut plan, self.va_x, self.va_proj_out, nn, self.va_x_norm, m_u32, true);
             }
         }
-        if compute_last_logits {
+        if logits_mode == 1 {
             let last_x = self.va_x_norm + ((m_real - 1) as u64) * (h as u64) * 4;
             self.push_gemv_m(&mut plan, self.w_output, last_x, self.va_logits, 1, 1, true);
-            self.push_argmax(&mut plan);
+            self.push_argmax_rows(&mut plan, 1);
+        } else if logits_mode == 2 {
+            self.push_gemv_m(&mut plan, self.w_output, self.va_x_norm, self.va_logits, gemv_m, gemv_gy, true);
+            self.push_argmax_rows(&mut plan, m_real_u16);
         }
         plan
     }
@@ -1296,8 +1497,9 @@ impl Sm120DenseGqaEngine {
         let scale = 1.0f32 / (self.cfg.head_dim as f32).sqrt();
         let eps = self.cfg.rms_norm_eps;
         let flags = self.rope_flags();
+        let is_q8 = self.kv_format == Sm120KvFormat::Q8G32;
 
-        let mut plan = Vec::with_capacity(self.cfg.num_layers * 16 + 8);
+        let mut plan = Vec::with_capacity(self.cfg.num_layers * 18 + 8);
         self.push_embed_if_gpu(&mut plan, m_real_u32);
         self.push_rmsnorm(&mut plan, self.va_x, self.layers[0].attn_norm, self.va_x_norm, m_real_u32, self.w_embed_q4.is_some());
 
@@ -1310,7 +1512,11 @@ impl Sm120DenseGqaEngine {
                 None
             };
             self.push_f32_to_q8_1(&mut plan, self.va_x_norm, m_real_u32, m_pad, h, true);
-            let v_dst = layer.v_cache + (pos_base as u64) * (kv_dim as u64) * 4;
+            let v_dst = if is_q8 {
+                self.va_v_tmp
+            } else {
+                layer.v_cache + (pos_base as u64) * (kv_dim as u64) * 4
+            };
             let (qk_stride, k_src_va) = if let Some(wqk) = layer.w_q_k {
                 self.push_imma_or_gemv(&mut plan, wqk, self.va_x_norm, self.va_qkv, m_pad, true);
                 self.push_imma_or_gemv(&mut plan, layer.w_v, self.va_x_norm, v_dst, m_pad, false);
@@ -1332,7 +1538,7 @@ impl Sm120DenseGqaEngine {
                 }
             }
             {
-                let mut p = [0u8; 64];
+                let mut p = [0u8; 96];
                 p[0..8].copy_from_slice(&self.va_qkv.to_le_bytes());
                 p[8..16].copy_from_slice(&layer.q_norm.to_le_bytes());
                 p[16..24].copy_from_slice(&self.va_cos_tbl.to_le_bytes());
@@ -1348,22 +1554,40 @@ impl Sm120DenseGqaEngine {
             }
             {
                 let k_stride = if layer.w_q_k.is_some() { q_dim + kv_dim } else { kv_dim };
-                let mut p = [0u8; 64];
+                let k_dst = if is_q8 { self.va_k_tmp } else { layer.k_cache };
+                let k_dst_pos = if is_q8 { 0u32 } else { pos_base };
+                let mut p = [0u8; 96];
                 p[0..8].copy_from_slice(&k_src_va.to_le_bytes());
                 p[8..16].copy_from_slice(&layer.k_norm.to_le_bytes());
                 p[16..24].copy_from_slice(&self.va_cos_tbl.to_le_bytes());
                 p[24..32].copy_from_slice(&self.va_sin_tbl.to_le_bytes());
-                p[32..40].copy_from_slice(&layer.k_cache.to_le_bytes());
+                p[32..40].copy_from_slice(&k_dst.to_le_bytes());
                 p[40..44].copy_from_slice(&k_stride.to_le_bytes());
                 p[44..48].copy_from_slice(&kv_dim.to_le_bytes());
                 p[48..52].copy_from_slice(&pos_base.to_le_bytes());
-                p[52..56].copy_from_slice(&pos_base.to_le_bytes());
+                p[52..56].copy_from_slice(&k_dst_pos.to_le_bytes());
                 p[56..60].copy_from_slice(&eps.to_le_bytes());
                 p[60..64].copy_from_slice(&flags.to_le_bytes());
                 plan.push((self.kernels.head_rope_d128, (nkv, m_real_u16, 1), p, 64, false));
             }
-            {
-                let mut p = [0u8; 64];
+            if is_q8 {
+                self.push_quantize_kv_q8(&mut plan, self.va_k_tmp, layer.k_cache, layer.k_scale, pos_base, kv_dim, m_real_u16, true);
+                self.push_quantize_kv_q8(&mut plan, self.va_v_tmp, layer.v_cache, layer.v_scale, pos_base, kv_dim, m_real_u16, false);
+                let mut p = [0u8; 96];
+                p[0..8].copy_from_slice(&self.va_q_rot.to_le_bytes());
+                p[8..16].copy_from_slice(&layer.k_cache.to_le_bytes());
+                p[16..24].copy_from_slice(&layer.k_scale.to_le_bytes());
+                p[24..32].copy_from_slice(&layer.v_cache.to_le_bytes());
+                p[32..40].copy_from_slice(&layer.v_scale.to_le_bytes());
+                p[40..48].copy_from_slice(&self.va_attn_out.to_le_bytes());
+                p[48..52].copy_from_slice(&pos_base.to_le_bytes());
+                p[52..56].copy_from_slice(&nkv.to_le_bytes());
+                p[56..60].copy_from_slice(&gqa.to_le_bytes());
+                p[60..64].copy_from_slice(&scale.to_le_bytes());
+                p[64..68].copy_from_slice(&(nh | (m_real_u32 << 16)).to_le_bytes());
+                plan.push((self.kernels.attn_q8_br8_d128, (nh, ((m_real + 7) / 8) as u16, 1), p, 68, true));
+            } else {
+                let mut p = [0u8; 96];
                 p[0..8].copy_from_slice(&self.va_q_rot.to_le_bytes());
                 p[8..16].copy_from_slice(&layer.k_cache.to_le_bytes());
                 p[16..24].copy_from_slice(&layer.v_cache.to_le_bytes());
@@ -1382,7 +1606,7 @@ impl Sm120DenseGqaEngine {
             self.push_f32_to_q8_1(&mut plan, self.va_x_norm, m_real_u32, m_pad, h, true);
             if let Some(wfgu) = layer.w_ffn_gate_up {
                 self.push_imma_or_gemv(&mut plan, wfgu, self.va_x_norm, self.va_ffn_gate_up, m_pad, true);
-                let mut p = [0u8; 64];
+                let mut p = [0u8; 96];
                 p[0..8].copy_from_slice(&self.va_ffn_gate_up.to_le_bytes());
                 p[8..16].copy_from_slice(&self.va_ffn_act.to_le_bytes());
                 p[16..20].copy_from_slice(&inter.to_le_bytes());
@@ -1391,7 +1615,7 @@ impl Sm120DenseGqaEngine {
                 let up_va = self.va_ffn_gate_up + (m_pad as u64) * (inter as u64) * 4;
                 self.push_imma_or_gemv(&mut plan, layer.w_ffn_gate, self.va_x_norm, self.va_ffn_gate_up, m_pad, true);
                 self.push_imma_or_gemv(&mut plan, layer.w_ffn_up, self.va_x_norm, up_va, m_pad, false);
-                let mut p = [0u8; 64];
+                let mut p = [0u8; 96];
                 p[0..8].copy_from_slice(&self.va_ffn_gate_up.to_le_bytes());
                 p[8..16].copy_from_slice(&up_va.to_le_bytes());
                 p[16..24].copy_from_slice(&self.va_ffn_act.to_le_bytes());
@@ -1407,7 +1631,7 @@ impl Sm120DenseGqaEngine {
         if compute_last_logits {
             let last_x = self.va_x_norm + ((m_real - 1) as u64) * (h as u64) * 4;
             self.push_gemv_m(&mut plan, self.w_output, last_x, self.va_logits, 1, 1, true);
-            self.push_argmax(&mut plan);
+            self.push_argmax_rows(&mut plan, 1);
         }
         plan
     }
@@ -1469,13 +1693,24 @@ impl Sm120DenseGqaEngine {
                 };
                 let v_py_off = if layer.w_v.kind == QuantKind::Q6G16Bf16 { 32 } else { 24 };
                 out.push(LayerM1Patch {
-                    v_op_idx,
-                    v_py_off,
-                    v_cache_base: layer.v_cache,
+                    v_op_idx: Some((v_op_idx, v_py_off, layer.v_cache)),
                     v_bias_idx,
                     q_rope_idx,
                     k_rope_idx,
+                    quant_kv_idxs: None,
                     attn_idx: i,
+                    attn_pos_off: 32,
+                });
+            } else if op.0.va == self.kernels.attn_q8_splitk_d128.va {
+                li += 1;
+                out.push(LayerM1Patch {
+                    v_op_idx: None,
+                    v_bias_idx: None,
+                    q_rope_idx: i - 4,
+                    k_rope_idx: i - 3,
+                    quant_kv_idxs: Some((i - 2, i - 1)),
+                    attn_idx: i,
+                    attn_pos_off: 48,
                 });
             }
         }
@@ -1486,6 +1721,14 @@ impl Sm120DenseGqaEngine {
     fn read_out_token(&self, dev: &VoltaDevice) -> u32 {
         let sl = dev.buf(self.out_toks_sys_id).as_slice();
         u32::from_le_bytes(sl[0..4].try_into().unwrap())
+    }
+
+    #[inline]
+    fn read_out_tokens(&self, dev: &VoltaDevice, n: usize) -> Vec<u32> {
+        let sl = dev.buf(self.out_toks_sys_id).as_slice();
+        (0..n)
+            .map(|i| u32::from_le_bytes(sl[i * 4..i * 4 + 4].try_into().unwrap()))
+            .collect()
     }
 
     pub fn read_logits_f32(&self, dev: &mut VoltaDevice, dst: &mut [f32]) -> Result<(), String> {
@@ -1513,7 +1756,7 @@ impl Sm120DenseGqaEngine {
             None => true,
         };
         if rebuild {
-            let plan = self.build_gemv_plan(pos, 1, 1, compute_logits);
+            let plan = self.build_gemv_plan(pos, 1, 1, if compute_logits { 1 } else { 0 });
             let patches = self.index_m1_patches(&plan);
             *cache = Some(CachedM1Plan {
                 compute_logits,
@@ -1525,19 +1768,66 @@ impl Sm120DenseGqaEngine {
             let pos_le = pos.to_le_bytes();
             let v_off = (pos as u64) * kv_dim * 4;
             for gp in &c.patches {
-                let v_dst = (gp.v_cache_base + v_off).to_le_bytes();
-                c.plan[gp.v_op_idx].2[gp.v_py_off..gp.v_py_off + 8].copy_from_slice(&v_dst);
-                if let Some(vbi) = gp.v_bias_idx {
-                    c.plan[vbi].2[0..8].copy_from_slice(&v_dst);
+                if let Some((v_op_idx, v_py_off, v_cache_base)) = gp.v_op_idx {
+                    let v_dst = (v_cache_base + v_off).to_le_bytes();
+                    c.plan[v_op_idx].2[v_py_off..v_py_off + 8].copy_from_slice(&v_dst);
+                    if let Some(vbi) = gp.v_bias_idx {
+                        c.plan[vbi].2[0..8].copy_from_slice(&v_dst);
+                    }
                 }
                 c.plan[gp.q_rope_idx].2[48..52].copy_from_slice(&pos_le);
                 c.plan[gp.k_rope_idx].2[48..52].copy_from_slice(&pos_le);
-                c.plan[gp.k_rope_idx].2[52..56].copy_from_slice(&pos_le);
-                c.plan[gp.attn_idx].2[32..36].copy_from_slice(&pos_le);
+                if let Some((qk_idx, qv_idx)) = gp.quant_kv_idxs {
+                    c.plan[qk_idx].2[24..28].copy_from_slice(&pos_le);
+                    c.plan[qv_idx].2[24..28].copy_from_slice(&pos_le);
+                } else {
+                    c.plan[gp.k_rope_idx].2[52..56].copy_from_slice(&pos_le);
+                }
+                c.plan[gp.attn_idx].2[gp.attn_pos_off..gp.attn_pos_off + 4].copy_from_slice(&pos_le);
             }
         }
         let gpu_ns = Self::execute_plan(dev, &cache.as_ref().unwrap().plan, use_fast)?;
         Ok((if compute_logits { self.read_out_token(dev) } else { 0 }, gpu_ns))
+    }
+
+    /// 100% lossless speculative verification for Dense GQA (`M = 4` or `M = 8` batched single weight read):
+    /// verifies `[cur_tok, draft_toks[0..k]]` in ONE GDDR7 weight pass with **0.00 ms rollback**
+    /// (causal attention only reads KV `< pos_new`, so rejected tail KV slots are naturally overwritten!).
+    pub fn step_speculative(
+        &mut self,
+        dev: &mut VoltaDevice,
+        cur_tok: u32,
+        draft_toks: &[u32],
+        pos: u32,
+    ) -> Result<(Vec<u32>, bool), String> {
+        let k = draft_toks.len().min(SPEC_MAX_BATCH - 1);
+        if k == 0 {
+            let (nt, _) = self.step_token(dev, cur_tok, pos, true, true)?;
+            return Ok((vec![nt], false));
+        }
+        let m_real = k + 1;
+        let m_pad = if m_real <= 4 { 4usize } else { 8usize };
+        if (pos as usize) + m_pad > self.max_seq {
+            let (nt, _) = self.step_token(dev, cur_tok, pos, true, true)?;
+            return Ok((vec![nt], false));
+        }
+        let mut batch = Vec::with_capacity(m_real);
+        batch.push(cur_tok);
+        batch.extend_from_slice(&draft_toks[..k]);
+        self.stage_input_tokens(dev, &batch, m_pad)?;
+        let plan = self.build_gemv_plan(pos, m_real, m_pad, 2);
+        Self::execute_plan(dev, &plan, true)?;
+        let out_toks = self.read_out_tokens(dev, m_real);
+
+        let mut accepted = Vec::with_capacity(m_real);
+        let mut n_match = 0usize;
+        while n_match < k && out_toks[n_match] == draft_toks[n_match] {
+            accepted.push(draft_toks[n_match]);
+            n_match += 1;
+        }
+        accepted.push(out_toks[n_match]);
+        let did_rollback = n_match < k;
+        Ok((accepted, did_rollback))
     }
 
     pub fn prefill_tokens(
@@ -1574,7 +1864,7 @@ impl Sm120DenseGqaEngine {
                 let chunk = rem.min(8);
                 let is_last = off + chunk == tokens.len();
                 self.stage_input_tokens(dev, &tokens[off..off + chunk], 8)?;
-                let plan = self.build_gemv_plan(pos, chunk, 8, is_last && compute_last_logits);
+                let plan = self.build_gemv_plan(pos, chunk, 8, if is_last && compute_last_logits { 1 } else { 0 });
                 Self::execute_plan(dev, &plan, true)?;
                 if is_last && compute_last_logits {
                     next_tok = self.read_out_token(dev);
@@ -1584,7 +1874,7 @@ impl Sm120DenseGqaEngine {
                 let chunk = rem.min(4);
                 let is_last = off + chunk == tokens.len();
                 self.stage_input_tokens(dev, &tokens[off..off + chunk], 4)?;
-                let plan = self.build_gemv_plan(pos, chunk, 4, is_last && compute_last_logits);
+                let plan = self.build_gemv_plan(pos, chunk, 4, if is_last && compute_last_logits { 1 } else { 0 });
                 Self::execute_plan(dev, &plan, true)?;
                 if is_last && compute_last_logits {
                     next_tok = self.read_out_token(dev);
@@ -1714,5 +2004,332 @@ impl Sm120DenseGqaEngine {
             decode_tok_s: (gen.len() as f64) / decode_s.max(1e-9),
         };
         Ok((finish_reason, content, stats))
+    }
+
+    /// Streaming OpenAI-ready generation resuming from a restored prefix snapshot at `prefix_matched`:
+    /// supports lossless `SamDrafter` speculative decoding (`M = 4` / `M = 8` single-pass verify,
+    /// 0.00 ms rollback), OpenAI `prediction`, `<think>...</think>` separation (Qwen3),
+    /// full sampling (`temperature`/`top_k`/`top_p`/`min_p`/penalties/`seed`), `stop` strings, and cancellation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_stream_sampled_from_prefix<F>(
+        &mut self,
+        dev: &mut VoltaDevice,
+        prompt_tokens: &[u32],
+        prefix_matched: usize,
+        sampling: &SamplingParams,
+        use_spec: bool,
+        start_in_think: bool,
+        prediction_tokens: Option<&[u32]>,
+        cancel: &AtomicBool,
+        mut on_delta: F,
+    ) -> Result<(String, String, String, Qwen35SpecStats), String>
+    where
+        F: FnMut(&str, bool),
+    {
+        if prefix_matched >= prompt_tokens.len() {
+            return Err(format!(
+                "prefix_matched={prefix_matched} must be < prompt_tokens.len()={}",
+                prompt_tokens.len()
+            ));
+        }
+        let max_new = sampling.max_tokens.max(1);
+        let greedy_fast = sampling.temperature <= 1e-6 && !sampling.has_penalties();
+        let mut rng = Rng64::from_seed(sampling.seed.unwrap_or_else(|| {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(0x9E37_79B9_7F4A_7C15)
+        }));
+        let mut logits_buf = if greedy_fast {
+            Vec::new()
+        } else {
+            vec![0.0f32; self.cfg.vocab_size]
+        };
+
+        if prefix_matched == 0 {
+            self.reset_state(dev)?;
+        }
+        let tail_tokens = &prompt_tokens[prefix_matched..];
+        let (mut next_tok, pf_ns) =
+            self.prefill_tokens(dev, tail_tokens, prefix_matched as u32, true, true)?;
+        let prefill_ms = pf_ns as f64 / 1e6;
+        let mut pos = prompt_tokens.len() as u32;
+
+        let mut history = Vec::with_capacity(prompt_tokens.len() + max_new + 8);
+        history.extend_from_slice(prompt_tokens);
+        if !greedy_fast {
+            self.read_logits_f32(dev, &mut logits_buf)?;
+            next_tok = sample_from_logits(&mut logits_buf, sampling, &history, &mut rng);
+        }
+
+        let mut sam = SamDrafter::new();
+        if let Some(pt) = prediction_tokens {
+            sam.set_prediction(pt);
+        }
+        let mut consec_misses = 0u32;
+        let mut generated: Vec<u32> = Vec::with_capacity(max_new.min(4096));
+        let mut decoded_len = 0usize;
+        let mut in_think = start_in_think;
+        let mut pending_tag = String::new();
+        let mut reasoning_text = String::new();
+        let mut content_text = String::new();
+        let mut finish_reason = "length".to_string();
+
+        let mut stats = Qwen35SpecStats {
+            prompt_tokens: prompt_tokens.len(),
+            prefill_ms,
+            prefill_tok_s: (tail_tokens.len() as f64) / (prefill_ms * 1e-3).max(1e-9),
+            ..Default::default()
+        };
+
+        let emit_text = |chunk: &str,
+                         in_think: &mut bool,
+                         pending_tag: &mut String,
+                         reasoning_text: &mut String,
+                         content_text: &mut String,
+                         on_delta: &mut F| {
+            if chunk.is_empty() {
+                return;
+            }
+            if !*in_think {
+                content_text.push_str(chunk);
+                on_delta(chunk, false);
+                return;
+            }
+            pending_tag.push_str(chunk);
+            if let Some(idx) = pending_tag.find("</think>") {
+                let before = &pending_tag[..idx];
+                if !before.is_empty() {
+                    reasoning_text.push_str(before);
+                    on_delta(before, true);
+                }
+                let after = pending_tag[idx + "</think>".len()..].trim_start_matches('\n').to_string();
+                pending_tag.clear();
+                *in_think = false;
+                if !after.is_empty() {
+                    content_text.push_str(&after);
+                    on_delta(&after, false);
+                }
+            } else {
+                let keep = (1..pending_tag.len().min("</think>".len()))
+                    .rev()
+                    .find(|&k| {
+                        pending_tag.is_char_boundary(pending_tag.len() - k)
+                            && "</think>".starts_with(&pending_tag[pending_tag.len() - k..])
+                    })
+                    .unwrap_or(0);
+                let safe_end = pending_tag.len() - keep;
+                if safe_end > 0 {
+                    let out = pending_tag[..safe_end].to_string();
+                    pending_tag.drain(..safe_end);
+                    reasoning_text.push_str(&out);
+                    on_delta(&out, true);
+                }
+            }
+        };
+
+        let flush_new_tokens = |tok: &GgufBpeTokenizer,
+                                generated: &[u32],
+                                decoded_len: &mut usize,
+                                in_think: &mut bool,
+                                pending_tag: &mut String,
+                                reasoning_text: &mut String,
+                                content_text: &mut String,
+                                on_delta: &mut F|
+         -> bool {
+            let full = tok.decode(generated);
+            if full.len() > *decoded_len {
+                let mut end = full.len();
+                while end > *decoded_len && full[..end].ends_with('\u{FFFD}') {
+                    end -= '\u{FFFD}'.len_utf8();
+                }
+                if end > *decoded_len {
+                    let piece = &full[*decoded_len..end];
+                    *decoded_len = end;
+                    emit_text(piece, in_think, pending_tag, reasoning_text, content_text, on_delta);
+                }
+            }
+            if !sampling.stop.is_empty() {
+                for s in &sampling.stop {
+                    if !s.is_empty() && content_text.ends_with(s.as_str()) {
+                        let new_len = content_text.len() - s.len();
+                        content_text.truncate(new_len);
+                        return true;
+                    }
+                }
+            }
+            false
+        };
+
+        let t_dec = Instant::now();
+        while generated.len() < max_new && (pos as usize) < self.max_seq {
+            if cancel.load(Ordering::Relaxed) {
+                finish_reason = "cancelled".to_string();
+                break;
+            }
+            if self.cfg.eos_token_ids.contains(&next_tok) {
+                finish_reason = "stop".to_string();
+                break;
+            }
+            generated.push(next_tok);
+            history.push(next_tok);
+            if flush_new_tokens(
+                &self.tokenizer,
+                &generated,
+                &mut decoded_len,
+                &mut in_think,
+                &mut pending_tag,
+                &mut reasoning_text,
+                &mut content_text,
+                &mut on_delta,
+            ) {
+                finish_reason = "stop".to_string();
+                break;
+            }
+            if generated.len() >= max_new || (pos as usize) + 1 >= self.max_seq {
+                break;
+            }
+
+            let remaining = max_new - generated.len();
+            let draft = if greedy_fast
+                && use_spec
+                && remaining >= 2
+                && (pos as usize) + SPEC_MAX_BATCH <= self.max_seq
+            {
+                let max_d = remaining.min(SPEC_MAX_BATCH - 1);
+                let pred_draft = prediction_tokens.and_then(|pt| {
+                    if history.len() < 3 || pt.len() < 4 {
+                        return None;
+                    }
+                    let max_m = history.len().min(32).min(pt.len());
+                    for mlen in (3..=max_m).rev() {
+                        let tail = &history[history.len() - mlen..];
+                        if let Some(idx) = pt.windows(mlen).position(|w| w == tail) {
+                            let start = idx + mlen;
+                            let avail = (pt.len() - start).min(max_d);
+                            if avail >= 2 {
+                                return Some(pt[start..start + avail].to_vec());
+                            }
+                        }
+                    }
+                    None
+                });
+                if pred_draft.is_some() {
+                    pred_draft
+                } else if let Some(toks) = sam.draft_for_dspark(&history, max_d, max_d) {
+                    Some(toks)
+                } else if let Some(cf) = sam.draft_copy_first(&history, max_d, true) {
+                    Some(cf.tokens)
+                } else if consec_misses == 0 && history.len() >= 6 {
+                    let tail3 = &history[history.len() - 3..];
+                    let search = &history[..history.len() - 3];
+                    search.windows(3).rposition(|w| w == tail3).and_then(|idx| {
+                        let start = idx + 3;
+                        let avail = (history.len() - start).min(max_d);
+                        if avail >= 2 {
+                            Some(history[start..start + avail].to_vec())
+                        } else {
+                            None
+                        }
+                    })
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            if let Some(draft_toks) = draft {
+                let k = draft_toks.len().min(SPEC_MAX_BATCH - 1);
+                let (accepted, did_rb) = self.step_speculative(dev, next_tok, &draft_toks[..k], pos)?;
+                stats.total_steps += 1;
+                stats.spec_m16_steps += 1;
+                if did_rb {
+                    stats.rollbacks += 1;
+                }
+                stats.spec_tokens_accepted += accepted.len();
+                if accepted.len() >= 2 {
+                    consec_misses = 0;
+                } else {
+                    consec_misses = consec_misses.saturating_add(1);
+                }
+                pos += accepted.len() as u32;
+                let n_acc = accepted.len();
+                let mut stopped = false;
+                for &tok in &accepted[..n_acc - 1] {
+                    if self.cfg.eos_token_ids.contains(&tok) {
+                        finish_reason = "stop".to_string();
+                        stopped = true;
+                        break;
+                    }
+                    if generated.len() >= max_new {
+                        stopped = true;
+                        break;
+                    }
+                    generated.push(tok);
+                    history.push(tok);
+                }
+                if flush_new_tokens(
+                    &self.tokenizer,
+                    &generated,
+                    &mut decoded_len,
+                    &mut in_think,
+                    &mut pending_tag,
+                    &mut reasoning_text,
+                    &mut content_text,
+                    &mut on_delta,
+                ) {
+                    finish_reason = "stop".to_string();
+                    stopped = true;
+                }
+                if stopped {
+                    break;
+                }
+                next_tok = accepted[n_acc - 1];
+            } else {
+                let (nt_arg, _) = self.step_token(dev, next_tok, pos, true, true)?;
+                let nt = if greedy_fast {
+                    nt_arg
+                } else {
+                    self.read_logits_f32(dev, &mut logits_buf)?;
+                    sample_from_logits(&mut logits_buf, sampling, &history, &mut rng)
+                };
+                stats.total_steps += 1;
+                stats.m1_steps += 1;
+                if consec_misses > 0 {
+                    consec_misses -= 1;
+                }
+                pos += 1;
+                next_tok = nt;
+            }
+        }
+
+        if !pending_tag.is_empty() {
+            let rem = std::mem::take(&mut pending_tag);
+            if in_think {
+                reasoning_text.push_str(&rem);
+                on_delta(&rem, true);
+            } else {
+                content_text.push_str(&rem);
+                on_delta(&rem, false);
+            }
+        }
+
+        let decode_s = t_dec.elapsed().as_secs_f64();
+        stats.generated_tokens = generated.len();
+        stats.decode_ms = decode_s * 1e3;
+        stats.decode_tok_s = (generated.len() as f64) / decode_s.max(1e-9);
+        let spec_steps = stats.spec_m16_steps + stats.spec_m32_steps;
+        stats.mean_accept_per_spec_step = if spec_steps > 0 {
+            (stats.spec_tokens_accepted as f64) / (spec_steps as f64)
+        } else {
+            1.0
+        };
+        stats.mean_tokens_per_step = if stats.total_steps > 0 {
+            (generated.len() as f64) / (stats.total_steps as f64)
+        } else {
+            1.0
+        };
+        Ok((finish_reason, reasoning_text, content_text, stats))
     }
 }

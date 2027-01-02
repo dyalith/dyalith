@@ -2341,7 +2341,7 @@ fn main() {
                 "Usage: dyalith [MODE] [OPTIONS]\n\n",
                 "Primary Modes:\n",
                 "  --serve                      Start OpenAI-compatible HTTP/SSE server & embedded WebUI (auto-detects Volta / Blackwell GGUF)\n",
-                "  --serve-sm120 <GGUF>         Start Blackwell sm_120a OpenAI/SSE + WebUI + dyatop server for Qwen3.5 GGUF (0 CUDA)\n",
+                "  --serve-sm120 <PATH>         Start Blackwell sm_120a OpenAI/SSE + WebUI + dyatop server (Qwen3.5 GGUF, Dense GQA GGUF, or NVFP4/FP8 dir; 0 CUDA)\n",
                 "  --ds4-gen                    Run single-prompt or interactive CLI generation\n",
                 "  --budget                     Print JSON VRAM/RAM budget plan for the given config\n",
                 "  --audit-sass                 Run static Volta sm_70 SASS verifier (zero CUDA/nvdisasm)\n",

@@ -648,6 +648,586 @@ pub fn emit_attention_causal_br8_d128_f32_sm120() -> GeneratedKernelSm120 {
     }
 }
 
+fn emit_unpack_4i8_to_f32(
+    a: &mut Sm120Asm,
+    w_reg: u8,
+    bias_reg: u8,
+    tmp_xor: u8,
+    dst0: u8,
+    c0: Ctrl,
+) {
+    a.lop3_imm(tmp_xor, w_reg, 0x8080_8080, RZ, 0x3C, c0);
+    a.shf_l_imm(dst0, tmp_xor, 15, Ctrl::stall(1));
+    a.shf_l_imm(dst0 + 1, tmp_xor, 7, Ctrl::stall(1));
+    a.shf_r_u32_imm(dst0 + 2, tmp_xor, 1, Ctrl::stall(1));
+    a.shf_r_u32_imm(dst0 + 3, tmp_xor, 9, Ctrl::stall(3));
+    a.lop3_imm(dst0, dst0, 0x007F_8000, bias_reg, 0xEA, Ctrl::stall(1));
+    a.lop3_imm(dst0 + 1, dst0 + 1, 0x007F_8000, bias_reg, 0xEA, Ctrl::stall(1));
+    a.lop3_imm(dst0 + 2, dst0 + 2, 0x007F_8000, bias_reg, 0xEA, Ctrl::stall(1));
+    a.lop3_imm(dst0 + 3, dst0 + 3, 0x007F_8000, bias_reg, 0xEA, Ctrl::stall(3));
+    a.fadd_imm(dst0, dst0, -384.0, Ctrl::stall(1));
+    a.fadd_imm(dst0 + 1, dst0 + 1, -384.0, Ctrl::stall(1));
+    a.fadd_imm(dst0 + 2, dst0 + 2, -384.0, Ctrl::stall(1));
+    a.fadd_imm(dst0 + 3, dst0 + 3, -384.0, Ctrl::stall(3));
+}
+
+/// Quantize multi-token FP32 K or V heads (`[M, n_kv, 128]`) into compressed `Q8_G32` KV cache:
+/// - `p_dst_q[pos_base + t, h, 128]` (`i8`, 128 B/head)
+/// - `p_dst_s[pos_base + t, h, 4]`   (`f32` per-32-elem symmetric scale, 16 B/head)
+///
+/// 3.56x smaller than FP32 KV -> fits 32K+ context for 28-36 layer Dense GQA models in 16 GiB VRAM!
+/// Launch with `grid = (n_kv, M, 1)`, `block = (32, 1, 1)` (1 warp per `(h, t)`, 4 floats/lane).
+/// Params (36 bytes): `[p_src: u64, p_dst_q: u64, p_dst_s: u64, pos_base: u32, n_kv: u32, src_tok_stride: u32]`.
+pub fn emit_quantize_kv_q8g32_d128_multi_sm120() -> GeneratedKernelSm120 {
+    let mut a = Sm120Asm::new();
+    let desc_ur = 4u8;
+    a.emit_prologue(desc_ur);
+
+    a.ldc64(2, SM120_CBUF0_PARAM_BASE, Ctrl::stall(1).wr(1)); // p_src
+    a.ldc64(4, SM120_CBUF0_PARAM_BASE + 8, Ctrl::stall(1).wr(1)); // p_dst_q
+    a.ldc64(6, SM120_CBUF0_PARAM_BASE + 16, Ctrl::stall(1).wr(1)); // p_dst_s
+    a.ldc(8, SM120_CBUF0_PARAM_BASE + 24, Ctrl::stall(1).wr(1)); // pos_base
+    a.ldc(9, SM120_CBUF0_PARAM_BASE + 28, Ctrl::stall(1).wr(1)); // n_kv
+    a.ldc(10, SM120_CBUF0_PARAM_BASE + 32, Ctrl::stall(1).wr(1)); // src_tok_stride
+    a.s2r(11, SReg::TidX, Ctrl::stall(1).wr(2)); // lane (0..31)
+    a.s2r(12, SReg::CtaIdX, Ctrl::stall(1).wr(2)); // h (0..n_kv-1)
+    a.s2r(13, SReg::CtaIdY, Ctrl::stall(2).wr(2)); // t (0..M-1)
+
+    // grp = lane >> 3 (R14, 0..3), sub = lane & 7 (R15, 0..7), P2 = (sub == 0)
+    a.shf_r_u32_imm(14, 11, 3, Ctrl::stall(1).wait_bar(2));
+    a.lop3_imm(15, 11, 7, RZ, 0xC0, Ctrl::alu_stall());
+    a.isetp_imm(CmpOp::Eq, false, 2, 15, 0, Ctrl::stall(1));
+
+    // p_src += (t * src_tok_stride + h * 128 + lane * 4) * 4
+    a.shf_l_imm(24, 12, 7, Ctrl::alu_stall().wait_bar(1)); // h * 128
+    a.imad_imm(24, 11, 4, 24, Ctrl::alu_stall()); // + lane * 4
+    a.imad(24, 13, 10, 24, Ctrl::alu_stall()); // + t * src_tok_stride
+    a.imad_imm(26, 24, 4, RZ, Ctrl::stall(1));
+    a.imad_hi_imm(27, 24, 4, RZ, Ctrl::alu_stall());
+    a.iadd64(2, 2, 26, Ctrl::addr_stall());
+
+    // Load 4 contiguous floats [lane*4..lane*4+4] into R16..19
+    a.ldg(MemWidth::B128, 16, 2, desc_ur, 0, Ctrl::stall(2).wait_bar(0).wr(3));
+
+    // dst_head = (pos_base + t) * n_kv + h (R25)
+    a.iadd(25, 8, 13, Ctrl::alu_stall());
+    a.imad(25, 25, 9, 12, Ctrl::alu_stall());
+
+    // p_dst_q += dst_head * 128 + lane * 4 (64-bit safe)
+    a.imad_imm(26, 25, 128, RZ, Ctrl::stall(1));
+    a.imad_hi_imm(27, 25, 128, RZ, Ctrl::alu_stall());
+    a.iadd64(4, 4, 26, Ctrl::addr_stall());
+    a.shf_l_imm(26, 11, 2, Ctrl::alu_stall());
+    a.mov_imm(27, 0, Ctrl::alu_stall());
+    a.iadd64(4, 4, 26, Ctrl::addr_stall());
+
+    // p_dst_s += dst_head * 16 + grp * 4 (64-bit safe)
+    a.imad_imm(26, 25, 16, RZ, Ctrl::stall(1));
+    a.imad_hi_imm(27, 25, 16, RZ, Ctrl::alu_stall());
+    a.iadd64(6, 6, 26, Ctrl::addr_stall());
+    a.shf_l_imm(26, 14, 2, Ctrl::alu_stall());
+    a.mov_imm(27, 0, Ctrl::alu_stall());
+    a.iadd64(6, 6, 26, Ctrl::addr_stall());
+
+    // Local amax (R24) across R16..19
+    a.lop3_imm(24, 16, 0x7FFF_FFFF, RZ, 0xC0, Ctrl::stall(1).wait_bar(3));
+    a.lop3_imm(26, 17, 0x7FFF_FFFF, RZ, 0xC0, Ctrl::stall(1));
+    a.lop3_imm(27, 18, 0x7FFF_FFFF, RZ, 0xC0, Ctrl::stall(1));
+    a.lop3_imm(28, 19, 0x7FFF_FFFF, RZ, 0xC0, Ctrl::alu_stall());
+    a.fmnmx(24, 24, 26, true, Ctrl::stall(1));
+    a.fmnmx(27, 27, 28, true, Ctrl::alu_stall());
+    a.fmnmx(24, 24, 27, true, Ctrl::alu_stall());
+
+    // 8-lane subgroup max (xor 1, 2, 4) -> exact 32-elem group amax in R24
+    for &delta in &[1u8, 2u8, 4u8] {
+        a.shfl_bfly(26, 24, delta, Ctrl::stall(2).wr(4));
+        a.fmnmx(24, 24, 26, true, Ctrl::alu_stall().wait_bar(4));
+    }
+
+    // scale = amax / 127 (R26), inv_s = (amax > 0) ? rcp(scale) : 0 (R28)
+    a.fmul_imm(26, 24, 1.0f32 / 127.0f32, Ctrl::alu_stall());
+    a.fsetp_imm(CmpOp::Gt, 3, 24, 0.0f32, Ctrl::pred_stall());
+    a.mufu(MufuOp::Rcp, 28, 26, Ctrl::stall(2).wr(4));
+    a.stg_p(Pred::P(2), MemWidth::B32, 6, 26, desc_ur, 0, Ctrl::stall(1).rd(0));
+    a.mov_imm(29, 127.0f32.to_bits(), Ctrl::stall(1));
+    a.mov_imm(30, (-127.0f32).to_bits(), Ctrl::alu_stall());
+    a.sel(28, 28, RZ, 3, false, Ctrl::alu_stall().wait_bar(4));
+
+    // Quantize R16..19 -> exact i8 via clamp([-127, 127]) + 0x4B40_0000 (ZERO F2I!)
+    for r in 16..20u8 {
+        a.fmul(r, r, 28, Ctrl::stall(if r == 19 { 6 } else { 1 }));
+    }
+    for r in 16..20u8 {
+        a.fmnmx(r, r, 29, false, Ctrl::stall(if r == 19 { 6 } else { 1 }));
+    }
+    for r in 16..20u8 {
+        a.fmnmx(r, r, 30, true, Ctrl::stall(if r == 19 { 6 } else { 1 }));
+    }
+    for r in 16..20u8 {
+        a.fadd_imm(r, r, 12_582_912.0f32, Ctrl::stall(if r == 19 { 6 } else { 1 }));
+    }
+    a.prmt(24, 16, 0x0040, 17, Ctrl::stall(1).wait_bar(0));
+    a.prmt(25, 18, 0x0040, 19, Ctrl::alu_stall());
+    a.prmt(32, 24, 0x5410, 25, Ctrl::alu_stall());
+    a.stg(MemWidth::B32, 4, 32, desc_ur, 0, Ctrl::stall(5));
+
+    a.exit(Ctrl::stall(5));
+    a.bra_self();
+
+    GeneratedKernelSm120 {
+        name: "quantize_kv_q8g32_d128_multi_sm120".into(),
+        code: a.finish(),
+        regs: 40,
+        barriers: 0,
+        smem_bytes: 0,
+        block_x: 32,
+    }
+}
+
+/// Multi-token 8-warp Split-K causal GQA FlashDecoding (`d = 128`, non-gated `Q8_G32` KV, 3.56x less KV VRAM).
+///
+/// Launch with `grid = (n_heads, M, 1)`, `block = (256, 1, 1)`, `smem = 4224 B`, `barriers = 1`, `regs = 64`.
+/// Params (68 bytes):
+/// `[p_q: u64, p_kq: u64, p_ks: u64, p_vq: u64, p_vs: u64, p_o: u64,
+///   pos_base: u32, n_kv: u32, gqa_ratio: u32, scale: f32, n_heads: u32]`.
+pub fn emit_attention_causal_q8_splitk_d128_f32_sm120() -> GeneratedKernelSm120 {
+    let mut a = Sm120Asm::new();
+    let desc_ur = 4u8;
+    a.emit_prologue(desc_ur);
+
+    a.ldc64(34, SM120_CBUF0_PARAM_BASE, Ctrl::stall(1).wr(1)); // p_q (prologue only)
+    a.ldc64(2, SM120_CBUF0_PARAM_BASE + 8, Ctrl::stall(1).wr(1)); // p_kq
+    a.ldc64(4, SM120_CBUF0_PARAM_BASE + 16, Ctrl::stall(1).wr(1)); // p_ks
+    a.ldc64(6, SM120_CBUF0_PARAM_BASE + 24, Ctrl::stall(1).wr(1)); // p_vq
+    a.ldc64(8, SM120_CBUF0_PARAM_BASE + 32, Ctrl::stall(1).wr(1)); // p_vs
+    a.ldc64(24, SM120_CBUF0_PARAM_BASE + 40, Ctrl::stall(1).wr(1)); // p_o (preserved!)
+    a.ldc(11, SM120_CBUF0_PARAM_BASE + 48, Ctrl::stall(1).wr(1)); // pos_base
+    a.ldc(14, SM120_CBUF0_PARAM_BASE + 52, Ctrl::stall(1).wr(1)); // n_kv
+    a.ldc(15, SM120_CBUF0_PARAM_BASE + 56, Ctrl::stall(1).wr(1)); // gqa_ratio
+    a.ldc(19, SM120_CBUF0_PARAM_BASE + 60, Ctrl::stall(1).wr(1)); // scale
+    a.ldc(50, SM120_CBUF0_PARAM_BASE + 64, Ctrl::stall(1).wr(1)); // n_heads
+    a.s2r(13, SReg::TidX, Ctrl::stall(1).wr(2)); // tid (0..255)
+    a.s2r(51, SReg::CtaIdX, Ctrl::stall(1).wr(2)); // h
+    a.s2r(52, SReg::CtaIdY, Ctrl::stall(2).wr(2)); // t_tok
+
+    // seq_len = pos_base + t_tok + 1 (R11), warp = tid >> 5 (R12), lane = tid & 31 (R13)
+    a.iadd(11, 11, 52, Ctrl::alu_stall().wait_bar(1).wait_bar(2));
+    a.iadd_imm(11, 11, 1, Ctrl::stall(1));
+    a.shf_r_u32_imm(12, 13, 5, Ctrl::stall(1)); // warp
+    a.lop3_imm(13, 13, 31, RZ, 0xC0, Ctrl::alu_stall()); // lane
+
+    // kv_h = h / gqa_ratio (R53)
+    a.mov_imm(53, 0, Ctrl::stall(1));
+    a.mov_reg(38, 51, Ctrl::alu_stall());
+    let l_div = a.new_label();
+    let l_div_done = a.new_label();
+    a.bind_label(l_div);
+    a.isetp(CmpOp::Lt, false, 0, 38, 15, Ctrl::pred_stall());
+    a.bra_p(Pred::P(0), l_div_done, Ctrl::stall(5));
+    a.lop3_imm(39, 15, 0xFFFF_FFFF, RZ, 0x3C, Ctrl::alu_stall());
+    a.iadd_imm(39, 39, 1, Ctrl::alu_stall());
+    a.iadd(38, 38, 39, Ctrl::stall(1));
+    a.iadd_imm(53, 53, 1, Ctrl::alu_stall());
+    a.bra(l_div, Ctrl::stall(5));
+    a.bind_label(l_div_done);
+
+    // Load Q[t_tok, h, lane*4..+4] -> R20..23 AND advance p_o -> R24:25
+    a.imad(38, 52, 50, 51, Ctrl::alu_stall()); // t_tok * n_heads + h
+    a.shf_l_imm(38, 38, 7, Ctrl::alu_stall()); // * 128
+    a.imad_imm(38, 13, 4, 38, Ctrl::alu_stall()); // + lane * 4
+    a.imad_imm(40, 38, 4, RZ, Ctrl::stall(1));
+    a.imad_hi_imm(41, 38, 4, RZ, Ctrl::alu_stall());
+    a.iadd64(34, 34, 40, Ctrl::stall(1));
+    a.iadd64(24, 24, 40, Ctrl::addr_stall());
+    a.ldg(MemWidth::B128, 20, 34, desc_ur, 0, Ctrl::stall(1).wait_bar(0).wr(3));
+
+    // Initial KV pointers at s = warp (64-bit safe!)
+    a.imad(38, 12, 14, 53, Ctrl::alu_stall()); // head0 = warp * n_kv + kv_h
+    a.imad_imm(40, 38, 128, RZ, Ctrl::stall(1));
+    a.imad_hi_imm(41, 38, 128, RZ, Ctrl::alu_stall());
+    a.iadd64(2, 2, 40, Ctrl::stall(1));
+    a.iadd64(6, 6, 40, Ctrl::addr_stall());
+    a.shf_l_imm(40, 13, 2, Ctrl::alu_stall()); // lane * 4
+    a.mov_imm(41, 0, Ctrl::alu_stall());
+    a.iadd64(2, 2, 40, Ctrl::stall(1));
+    a.iadd64(6, 6, 40, Ctrl::addr_stall());
+
+    a.shf_r_u32_imm(42, 13, 3, Ctrl::stall(1)); // grp = lane >> 3
+    a.imad_imm(40, 38, 16, RZ, Ctrl::stall(1));
+    a.imad_hi_imm(41, 38, 16, RZ, Ctrl::alu_stall());
+    a.iadd64(4, 4, 40, Ctrl::stall(1));
+    a.iadd64(8, 8, 40, Ctrl::addr_stall());
+    a.shf_l_imm(40, 42, 2, Ctrl::alu_stall()); // grp * 4
+    a.mov_imm(41, 0, Ctrl::alu_stall());
+    a.iadd64(4, 4, 40, Ctrl::stall(1));
+    a.iadd64(8, 8, 40, Ctrl::addr_stall());
+
+    // Strides for +8 KV positions: R16:17 = n_kv << 7 (scales), R14:15 = n_kv << 10 (quants)
+    a.shf_l_imm(16, 14, 7, Ctrl::stall(1));
+    a.mov_imm(17, 0, Ctrl::stall(1));
+    a.shf_l_imm(14, 14, 10, Ctrl::stall(1));
+    a.mov_imm(15, 0, Ctrl::stall(1));
+    a.mov_imm(18, 0x4380_0000, Ctrl::stall(1)); // 256.0f bias
+    a.fmul_imm(19, 19, std::f32::consts::LOG2_E, Ctrl::stall(1));
+
+    for r in 28..32u8 {
+        a.mov_imm(r, 0, Ctrl::stall(1));
+    }
+    a.mov_imm(32, (-1.0e30f32).to_bits(), Ctrl::stall(1)); // m
+    a.mov_imm(33, 0, Ctrl::stall(1)); // l
+    a.mov_reg(10, 12, Ctrl::alu_stall().wait_bar(3)); // s = warp
+
+    for r in 20..24u8 {
+        a.fmul(r, r, 19, Ctrl::stall(if r == 23 { 6 } else { 1 }));
+    }
+
+    // Strided Split-K loop: s = warp, warp + 8, ... < seq_len
+    let l_loop = a.new_label();
+    let l_done = a.new_label();
+    a.bind_label(l_loop);
+    a.isetp(CmpOp::Ge, false, 0, 10, 11, Ctrl::pred_stall());
+    a.bra_p(Pred::P(0), l_done, Ctrl::stall(5));
+
+    a.ldg(MemWidth::B32, 38, 2, desc_ur, 0, Ctrl::stall(1).wr(3).rd(0)); // kq (4 i8)
+    a.ldg(MemWidth::B32, 40, 4, desc_ur, 0, Ctrl::stall(1).wr(3).rd(0)); // ks (f32)
+    a.ldg(MemWidth::B32, 42, 6, desc_ur, 0, Ctrl::stall(1).wr(4).rd(0)); // vq (4 i8)
+    a.ldg(MemWidth::B32, 41, 8, desc_ur, 0, Ctrl::stall(2).wr(4).rd(0)); // vs (f32)
+    a.iadd_imm(10, 10, 8, Ctrl::stall(1).wait_bar(0));
+    a.iadd64(2, 2, 14, Ctrl::stall(1));
+    a.iadd64(4, 4, 16, Ctrl::stall(1));
+    a.iadd64(6, 6, 14, Ctrl::stall(1));
+    a.iadd64(8, 8, 16, Ctrl::stall(1));
+
+    emit_unpack_4i8_to_f32(&mut a, 38, 18, 48, 44, Ctrl::alu_stall().wait_bar(3));
+    a.fmul(49, 20, 44, Ctrl::stall(1));
+    a.fmul(50, 21, 45, Ctrl::stall(1));
+    a.fmul(51, 22, 46, Ctrl::stall(1));
+    a.fmul(52, 23, 47, Ctrl::alu_stall());
+    a.fadd(49, 49, 50, false, Ctrl::stall(1));
+    a.fadd(51, 51, 52, false, Ctrl::alu_stall());
+    a.fadd(49, 49, 51, false, Ctrl::alu_stall());
+    a.fmul(49, 49, 40, Ctrl::alu_stall());
+    emit_warp_sum_f32(&mut a, 49, 50);
+
+    a.fmnmx(50, 32, 49, true, Ctrl::alu_stall()); // m_new
+    a.fadd(51, 50, 32, true, Ctrl::stall(1));
+    a.fadd(52, 50, 49, true, Ctrl::alu_stall());
+    a.mufu(MufuOp::Ex2, 51, 51, Ctrl::stall(1).wr(3));
+    a.mufu(MufuOp::Ex2, 52, 52, Ctrl::stall(4).wr(3));
+    a.mov_reg(32, 50, Ctrl::stall(1));
+    a.ffma(33, 33, 51, 52, Ctrl::stall(1).wait_bar(3));
+    for i in 0..4u8 {
+        a.fmul(28 + i, 28 + i, 51, Ctrl::stall(if i == 3 { 6 } else { 1 }));
+    }
+
+    a.fmul(52, 52, 41, Ctrl::alu_stall().wait_bar(4)); // p * v_s
+    emit_unpack_4i8_to_f32(&mut a, 42, 18, 48, 44, Ctrl::alu_stall());
+    for i in 0..4u8 {
+        a.ffma(28 + i, 52, 44 + i, 28 + i, Ctrl::stall(if i == 3 { 3 } else { 1 }));
+    }
+    a.bra(l_loop, Ctrl::stall(5));
+
+    a.bind_label(l_done);
+    // 8-warp log-sum-exp merge via 4224 B SMEM (preserves p_o in R24:25!)
+    a.shf_l_imm(34, 12, 2, Ctrl::alu_stall()); // warp * 4
+    a.isetp_imm(CmpOp::Eq, false, 0, 13, 0, Ctrl::pred_stall());
+    a.sts_p(Pred::P(0), MemWidth::B32, 34, 32, 0, Ctrl::stall(2).rd(0));
+    a.nop(Ctrl::stall(1).wait_bar(0));
+    a.bar_sync(Ctrl::stall(6));
+    a.nop(Ctrl::stall(6));
+
+    a.mov_imm(34, 0, Ctrl::alu_stall());
+    a.lds(MemWidth::B128, 36, 34, 0, Ctrl::stall(1).wr(3));
+    a.lds(MemWidth::B128, 40, 34, 16, Ctrl::stall(2).wr(3));
+    a.fmnmx(44, 36, 37, true, Ctrl::alu_stall().wait_bar(3));
+    a.fmnmx(45, 38, 39, true, Ctrl::alu_stall());
+    a.fmnmx(44, 44, 45, true, Ctrl::alu_stall());
+    a.fmnmx(45, 40, 41, true, Ctrl::alu_stall());
+    a.fmnmx(46, 42, 43, true, Ctrl::alu_stall());
+    a.fmnmx(45, 45, 46, true, Ctrl::alu_stall());
+    a.fmnmx(44, 44, 45, true, Ctrl::alu_stall()); // m_max
+
+    a.fadd(45, 44, 32, true, Ctrl::alu_stall());
+    a.mufu(MufuOp::Ex2, 45, 45, Ctrl::stall(4).wr(3));
+    a.fmul(33, 33, 45, Ctrl::alu_stall().wait_bar(3));
+    for i in 0..4u8 {
+        a.fmul(28 + i, 28 + i, 45, Ctrl::stall(if i == 3 { 6 } else { 1 }));
+    }
+    a.shf_l_imm(34, 12, 2, Ctrl::alu_stall());
+    a.isetp_imm(CmpOp::Eq, false, 0, 13, 0, Ctrl::pred_stall());
+    a.sts_p(Pred::P(0), MemWidth::B32, 34, 33, 32, Ctrl::stall(1).rd(0));
+    a.shf_l_imm(35, 12, 9, Ctrl::alu_stall()); // warp * 512
+    a.imad_imm(35, 13, 16, 35, Ctrl::alu_stall()); // + lane * 16
+    a.sts(MemWidth::B128, 35, 28, 128, Ctrl::stall(2).rd(0));
+    a.nop(Ctrl::stall(1).wait_bar(0));
+    a.bar_sync(Ctrl::stall(6));
+    a.nop(Ctrl::stall(6));
+
+    let l_exit = a.new_label();
+    a.isetp_imm(CmpOp::Ne, false, 0, 12, 0, Ctrl::pred_stall());
+    a.bra_p(Pred::P(0), l_exit, Ctrl::stall(5));
+
+    a.mov_imm(34, 32, Ctrl::alu_stall());
+    a.lds(MemWidth::B128, 36, 34, 0, Ctrl::stall(1).wr(3));
+    a.lds(MemWidth::B128, 40, 34, 16, Ctrl::stall(2).wr(3));
+    a.fadd(33, 36, 37, false, Ctrl::alu_stall().wait_bar(3));
+    a.fadd(44, 38, 39, false, Ctrl::alu_stall());
+    a.fadd(33, 33, 44, false, Ctrl::alu_stall());
+    a.fadd(45, 40, 41, false, Ctrl::alu_stall());
+    a.fadd(46, 42, 43, false, Ctrl::alu_stall());
+    a.fadd(45, 45, 46, false, Ctrl::alu_stall());
+    a.fadd(33, 33, 45, false, Ctrl::alu_stall());
+    a.mufu(MufuOp::Rcp, 33, 33, Ctrl::stall(4).wr(2));
+
+    a.shf_l_imm(34, 13, 4, Ctrl::alu_stall()); // lane * 16
+    for w in 1..8i32 {
+        a.lds(MemWidth::B128, 36, 34, 128 + w * 512, Ctrl::stall(2).wr(3));
+        a.nop(Ctrl::stall(1).wait_bar(3));
+        for i in 0..4u8 {
+            a.fadd(28 + i, 28 + i, 36 + i, false, Ctrl::stall(if i == 3 { 6 } else { 1 }));
+        }
+    }
+    a.nop(Ctrl::stall(1).wait_bar(2));
+    for i in 0..4u8 {
+        a.fmul(28 + i, 28 + i, 33, Ctrl::stall(if i == 3 { 6 } else { 1 }));
+    }
+    a.stg(MemWidth::B128, 24, 28, desc_ur, 0, Ctrl::stall(5));
+
+    a.bind_label(l_exit);
+    a.exit(Ctrl::stall(5));
+    a.bra_self();
+
+    GeneratedKernelSm120 {
+        name: "attention_causal_q8_splitk_d128_f32_sm120".into(),
+        code: a.finish(),
+        regs: 64,
+        barriers: 1,
+        smem_bytes: 4224,
+        block_x: 256,
+    }
+}
+
+/// SMEM-tiled `Br = 8` causal GQA FlashAttention (`d = 128`, non-gated `Q8_G32` KV, `2,304 B` SMEM, 8x KV reuse).
+///
+/// Launch with `grid = (n_heads, (m_real + 7) / 8, 1)`, `block = (256, 1, 1)`, `smem = 2304 B`, `barriers = 1`, `regs = 64`.
+/// Params (68 bytes):
+/// `[p_q: u64, p_kq: u64, p_ks: u64, p_vq: u64, p_vs: u64, p_o: u64,
+///   pos_base: u32, n_kv: u32, gqa_ratio: u32, scale: f32, n_heads | (m_real << 16)]`.
+pub fn emit_attention_causal_q8_br8_d128_f32_sm120() -> GeneratedKernelSm120 {
+    let mut a = Sm120Asm::new();
+    let desc_ur = 4u8;
+    a.emit_prologue(desc_ur);
+
+    a.ldc64(38, SM120_CBUF0_PARAM_BASE, Ctrl::stall(1).wr(1)); // p_q (prologue only)
+    a.ldc64(2, SM120_CBUF0_PARAM_BASE + 8, Ctrl::stall(1).wr(1)); // p_kq
+    a.ldc64(4, SM120_CBUF0_PARAM_BASE + 16, Ctrl::stall(1).wr(1)); // p_ks
+    a.ldc64(6, SM120_CBUF0_PARAM_BASE + 24, Ctrl::stall(1).wr(1)); // p_vq
+    a.ldc64(8, SM120_CBUF0_PARAM_BASE + 32, Ctrl::stall(1).wr(1)); // p_vs
+    a.ldc64(24, SM120_CBUF0_PARAM_BASE + 40, Ctrl::stall(1).wr(1)); // p_o (preserved!)
+    a.ldc(12, SM120_CBUF0_PARAM_BASE + 48, Ctrl::stall(1).wr(1)); // pos_base
+    a.ldc(14, SM120_CBUF0_PARAM_BASE + 52, Ctrl::stall(1).wr(1)); // n_kv
+    a.ldc(15, SM120_CBUF0_PARAM_BASE + 56, Ctrl::stall(1).wr(1)); // gqa
+    a.ldc(18, SM120_CBUF0_PARAM_BASE + 60, Ctrl::stall(1).wr(1)); // scale
+    a.ldc(50, SM120_CBUF0_PARAM_BASE + 64, Ctrl::stall(1).wr(1)); // n_heads | (m_real << 16)
+    a.s2r(19, SReg::TidX, Ctrl::stall(1).wr(2)); // tid
+    a.s2r(51, SReg::CtaIdX, Ctrl::stall(1).wr(2)); // h
+    a.s2r(52, SReg::CtaIdY, Ctrl::stall(2).wr(2)); // cta_y
+
+    a.shf_r_u32_imm(13, 19, 5, Ctrl::stall(1).wait_bar(2)); // warp (0..7)
+    a.lop3_imm(19, 19, 31, RZ, 0xC0, Ctrl::stall(1)); // lane (0..31)
+    a.lop3_imm(53, 50, 0xFFFF, RZ, 0xC0, Ctrl::stall(1).wait_bar(1)); // n_heads
+    a.shf_r_u32_imm(50, 50, 16, Ctrl::alu_stall()); // m_real
+
+    // t_tok = cta_y * 8 + warp (R10), P1 = (t_tok < m_real)
+    a.shf_l_imm(10, 52, 3, Ctrl::alu_stall());
+    a.iadd_imm(0, 10, 7, Ctrl::stall(1));
+    a.iadd(10, 10, 13, Ctrl::alu_stall());
+    a.isetp(CmpOp::Lt, false, 1, 10, 50, Ctrl::pred_stall());
+
+    // blk_max_seq = pos_base + min(cta_y * 8 + 7, m_real - 1) + 1 (R11)
+    a.iadd_imm(52, 50, -1, Ctrl::alu_stall());
+    a.isetp(CmpOp::Lt, false, 0, 52, 0, Ctrl::pred_stall());
+    a.sel(0, 52, 0, 0, false, Ctrl::alu_stall());
+    a.iadd(0, 0, 12, Ctrl::alu_stall());
+    a.iadd_imm(11, 0, 1, Ctrl::stall(1));
+
+    // my_seq_len = P1 ? (pos_base + t_tok + 1) : 0 (R12)
+    a.iadd(12, 12, 10, Ctrl::alu_stall());
+    a.iadd_imm(12, 12, 1, Ctrl::alu_stall());
+    a.sel(12, 12, RZ, 1, false, Ctrl::stall(1));
+
+    // P3 = ((lane & 7) == 0) for deduplicated K_s/V_s SMEM stores
+    a.lop3_imm(0, 19, 7, RZ, 0xC0, Ctrl::alu_stall());
+    a.isetp_imm(CmpOp::Eq, false, 3, 0, 0, Ctrl::stall(1));
+
+    // kv_h = h / gqa (R0)
+    a.mov_imm(0, 0, Ctrl::stall(1));
+    a.mov_reg(44, 51, Ctrl::alu_stall());
+    let l_div = a.new_label();
+    let l_div_done = a.new_label();
+    a.bind_label(l_div);
+    a.isetp(CmpOp::Lt, false, 0, 44, 15, Ctrl::pred_stall());
+    a.bra_p(Pred::P(0), l_div_done, Ctrl::stall(5));
+    a.lop3_imm(45, 15, 0xFFFF_FFFF, RZ, 0x3C, Ctrl::alu_stall());
+    a.iadd_imm(45, 45, 1, Ctrl::alu_stall());
+    a.iadd(44, 44, 45, Ctrl::stall(1));
+    a.iadd_imm(0, 0, 1, Ctrl::alu_stall());
+    a.bra(l_div, Ctrl::stall(5));
+    a.bind_label(l_div_done);
+
+    // Load Q[t_tok, h, lane*4..+4] -> R20..23 (predicated on P1) AND advance p_o -> R24:25
+    a.imad(44, 10, 53, 51, Ctrl::alu_stall());
+    a.shf_l_imm(44, 44, 7, Ctrl::alu_stall());
+    a.imad_imm(44, 19, 4, 44, Ctrl::alu_stall());
+    a.imad_imm(46, 44, 4, RZ, Ctrl::stall(1));
+    a.imad_hi_imm(47, 44, 4, RZ, Ctrl::alu_stall());
+    a.iadd64(38, 38, 46, Ctrl::stall(1));
+    a.iadd64(24, 24, 46, Ctrl::addr_stall());
+    a.ldg_p(Pred::P(1), MemWidth::B128, 20, 38, desc_ur, 0, Ctrl::stall(1).wait_bar(0).wr(3));
+
+    // Cooperative K/V pointers at s = warp (64-bit safe!)
+    a.imad(44, 13, 14, 0, Ctrl::alu_stall()); // warp * n_kv + kv_h
+    a.imad_imm(46, 44, 128, RZ, Ctrl::stall(1));
+    a.imad_hi_imm(47, 44, 128, RZ, Ctrl::alu_stall());
+    a.iadd64(2, 2, 46, Ctrl::stall(1));
+    a.iadd64(6, 6, 46, Ctrl::addr_stall());
+    a.shf_l_imm(46, 19, 2, Ctrl::alu_stall()); // lane * 4
+    a.mov_imm(47, 0, Ctrl::alu_stall());
+    a.iadd64(2, 2, 46, Ctrl::stall(1));
+    a.iadd64(6, 6, 46, Ctrl::addr_stall());
+
+    a.shf_r_u32_imm(37, 19, 3, Ctrl::stall(1)); // grp = lane >> 3
+    a.imad_imm(46, 44, 16, RZ, Ctrl::stall(1));
+    a.imad_hi_imm(47, 44, 16, RZ, Ctrl::alu_stall());
+    a.iadd64(4, 4, 46, Ctrl::stall(1));
+    a.iadd64(8, 8, 46, Ctrl::addr_stall());
+    a.shf_l_imm(46, 37, 2, Ctrl::alu_stall()); // grp * 4
+    a.mov_imm(47, 0, Ctrl::alu_stall());
+    a.iadd64(4, 4, 46, Ctrl::stall(1));
+    a.iadd64(8, 8, 46, Ctrl::addr_stall());
+
+    // SMEM addresses:
+    //   R35 = lane * 4 (rd_q),  R34 = warp * 128 + lane * 4 (wr_q)
+    //   R37 = grp * 4  (rd_s),  R36 = warp * 16  + grp * 4  (wr_s)
+    a.shf_l_imm(35, 19, 2, Ctrl::stall(1));
+    a.shf_l_imm(37, 37, 2, Ctrl::alu_stall());
+    a.imad_imm(34, 13, 128, 35, Ctrl::stall(1));
+    a.imad_imm(36, 13, 16, 37, Ctrl::stall(1));
+
+    // Strides for +8 KV positions: R16:17 = n_kv << 7, R14:15 = n_kv << 10
+    a.shf_l_imm(16, 14, 7, Ctrl::stall(1));
+    a.mov_imm(17, 0, Ctrl::stall(1));
+    a.shf_l_imm(14, 14, 10, Ctrl::stall(1));
+    a.mov_imm(15, 0, Ctrl::stall(1));
+    a.fmul_imm(52, 18, std::f32::consts::LOG2_E, Ctrl::stall(1)); // scale * LOG2_E
+    a.mov_imm(18, 0x4380_0000, Ctrl::stall(1)); // 256.0f bias
+
+    for r in 28..32u8 {
+        a.mov_imm(r, 0, Ctrl::stall(1));
+    }
+    a.mov_imm(32, (-1.0e30f32).to_bits(), Ctrl::stall(1)); // m
+    a.mov_imm(33, 0, Ctrl::stall(1)); // l
+    a.mov_imm(10, 0, Ctrl::alu_stall().wait_bar(3)); // s_blk = 0
+
+    for r in 20..24u8 {
+        a.fmul(r, r, 52, Ctrl::stall(if r == 23 { 6 } else { 1 }));
+    }
+
+    // Outer KV tile loop: 8 Q8_G32 KV positions per step in 2,304 B SMEM!
+    let l_blk = a.new_label();
+    let l_blk_done = a.new_label();
+    a.bind_label(l_blk);
+    a.isetp(CmpOp::Ge, false, 0, 10, 11, Ctrl::pred_stall());
+    a.bra_p(Pred::P(0), l_blk_done, Ctrl::stall(5));
+
+    a.iadd(52, 10, 13, Ctrl::alu_stall());
+    a.isetp(CmpOp::Lt, false, 2, 52, 11, Ctrl::pred_stall());
+    a.ldg_p(Pred::P(2), MemWidth::B32, 38, 2, desc_ur, 0, Ctrl::stall(1).wr(3));
+    a.ldg_p(Pred::P(2), MemWidth::B32, 40, 4, desc_ur, 0, Ctrl::stall(1).wr(3));
+    a.ldg_p(Pred::P(2), MemWidth::B32, 42, 6, desc_ur, 0, Ctrl::stall(1).wr(4));
+    a.ldg_p(Pred::P(2), MemWidth::B32, 41, 8, desc_ur, 0, Ctrl::stall(2).wr(4));
+    a.sts_p(Pred::P(2), MemWidth::B32, 34, 38, 0, Ctrl::stall(1).wait_bar(3).rd(0));
+    a.sts_p(Pred::P(3), MemWidth::B32, 36, 40, 2048, Ctrl::stall(1).rd(0));
+    a.sts_p(Pred::P(2), MemWidth::B32, 34, 42, 1024, Ctrl::stall(1).wait_bar(4).rd(0));
+    a.sts_p(Pred::P(3), MemWidth::B32, 36, 41, 2176, Ctrl::stall(2).rd(0));
+    a.iadd64(2, 2, 14, Ctrl::stall(1).wait_bar(0));
+    a.iadd64(4, 4, 16, Ctrl::stall(1));
+    a.iadd64(6, 6, 14, Ctrl::stall(1));
+    a.iadd64(8, 8, 16, Ctrl::addr_stall());
+    a.bar_sync(Ctrl::stall(6));
+
+    let l_tile_end = a.new_label();
+    for k in 0..8i32 {
+        let q_off = k * 128;
+        let s_off = k * 16;
+        a.iadd_imm(52, 10, k, Ctrl::alu_stall());
+        a.isetp(CmpOp::Ge, false, 0, 52, 12, Ctrl::pred_stall());
+        a.bra_p(Pred::P(0), l_tile_end, Ctrl::stall(5));
+
+        a.lds(MemWidth::B32, 38, 35, q_off, Ctrl::stall(1).wr(3));
+        a.lds(MemWidth::B32, 40, 37, 2048 + s_off, Ctrl::stall(1).wr(3));
+        a.lds(MemWidth::B32, 42, 35, 1024 + q_off, Ctrl::stall(1).wr(4));
+        a.lds(MemWidth::B32, 41, 37, 2176 + s_off, Ctrl::stall(2).wr(4));
+
+        emit_unpack_4i8_to_f32(&mut a, 38, 18, 48, 44, Ctrl::alu_stall().wait_bar(3));
+        a.fmul(49, 20, 44, Ctrl::stall(1));
+        a.fmul(50, 21, 45, Ctrl::stall(1));
+        a.fmul(51, 22, 46, Ctrl::stall(1));
+        a.fmul(52, 23, 47, Ctrl::alu_stall());
+        a.fadd(49, 49, 50, false, Ctrl::stall(1));
+        a.fadd(51, 51, 52, false, Ctrl::alu_stall());
+        a.fadd(49, 49, 51, false, Ctrl::alu_stall());
+        a.fmul(49, 49, 40, Ctrl::alu_stall());
+        emit_warp_sum_f32(&mut a, 49, 50);
+
+        a.fmnmx(50, 32, 49, true, Ctrl::alu_stall());
+        a.fadd(51, 50, 32, true, Ctrl::stall(1));
+        a.fadd(52, 50, 49, true, Ctrl::alu_stall());
+        a.mufu(MufuOp::Ex2, 51, 51, Ctrl::stall(1).wr(3));
+        a.mufu(MufuOp::Ex2, 52, 52, Ctrl::stall(4).wr(3));
+        a.mov_reg(32, 50, Ctrl::stall(1));
+        a.ffma(33, 33, 51, 52, Ctrl::stall(1).wait_bar(3));
+        for i in 0..4u8 {
+            a.fmul(28 + i, 28 + i, 51, Ctrl::stall(if i == 3 { 6 } else { 1 }));
+        }
+
+        a.fmul(52, 52, 41, Ctrl::alu_stall().wait_bar(4));
+        emit_unpack_4i8_to_f32(&mut a, 42, 18, 48, 44, Ctrl::alu_stall());
+        for i in 0..4u8 {
+            a.ffma(28 + i, 52, 44 + i, 28 + i, Ctrl::stall(if i == 3 { 2 } else { 1 }));
+        }
+    }
+
+    a.bind_label(l_tile_end);
+    a.iadd_imm(10, 10, 8, Ctrl::stall(1));
+    a.bar_sync(Ctrl::stall(6));
+    a.bra(l_blk, Ctrl::stall(5));
+
+    a.bind_label(l_blk_done);
+    let l_exit = a.new_label();
+    a.bra_p(Pred::NotP(1), l_exit, Ctrl::stall(5));
+
+    a.mufu(MufuOp::Rcp, 33, 33, Ctrl::stall(4).wr(3));
+    a.nop(Ctrl::stall(1).wait_bar(3));
+    for i in 0..4u8 {
+        a.fmul(28 + i, 28 + i, 33, Ctrl::stall(if i == 3 { 6 } else { 1 }));
+    }
+    a.stg(MemWidth::B128, 24, 28, desc_ur, 0, Ctrl::stall(5));
+
+    a.bind_label(l_exit);
+    a.exit(Ctrl::stall(5));
+    a.bra_self();
+
+    GeneratedKernelSm120 {
+        name: "attention_causal_q8_br8_d128_f32_sm120".into(),
+        code: a.finish(),
+        regs: 64,
+        barriers: 1,
+        smem_bytes: 2304,
+        block_x: 256,
+    }
+}
+
 // =============================================================================
 // Part B: Native W4A16_NVFP4 + FP8_E4M3 + BF16 SafeTensors Kernels
 // =============================================================================
@@ -1717,13 +2297,16 @@ pub fn emit_gemv_nvfp4_swiglu_f32_sm120() -> GeneratedKernelSm120 {
     }
 }
 
-/// List all 13 native-model (`Dense GQA` + `NVFP4`/`FP8`/`BF16` + hardware `F2FP` quantizers & fused SwiGLU) `sm_120a` kernels for static SASS auditing.
+/// List all 16 native-model (`Dense GQA` + `Q8_G32` `d=128` KV + `NVFP4`/`FP8`/`BF16` + hardware `F2FP` quantizers & fused SwiGLU) `sm_120a` kernels for static SASS auditing.
 pub fn all_sm120_native_model_kernels() -> Vec<GeneratedKernelSm120> {
     vec![
         emit_vec_add_bias_multi_f32_sm120(),
         emit_head_rope_d128_multi_sm120(),
         emit_attention_causal_splitk_d128_f32_sm120(),
         emit_attention_causal_br8_d128_f32_sm120(),
+        emit_quantize_kv_q8g32_d128_multi_sm120(),
+        emit_attention_causal_q8_splitk_d128_f32_sm120(),
+        emit_attention_causal_q8_br8_d128_f32_sm120(),
         emit_embed_lookup_bf16_f32_sm120(),
         emit_gemv_bf16_multi_f32_sm120(),
         emit_gemv_nvfp4_e4m3_f32_sm120(),
@@ -1744,7 +2327,7 @@ mod tests {
     #[test]
     fn test_all_sm120_native_model_kernels_pass_static_audit() {
         let ks = all_sm120_native_model_kernels();
-        assert_eq!(ks.len(), 13);
+        assert_eq!(ks.len(), 16);
         for k in &ks {
             let r = audit_kernel_sm120(k);
             assert!(r.ok(), "sm_120a audit failed for {}: {:?}", k.name, r.violations);

@@ -24,10 +24,14 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use dyalith_config::maya_config::{json_quote, MayaConfig, ReasoningEffort, SamplingParams};
+use dyalith_engine::dense_gqa_sm120_engine::Sm120DenseGqaEngine;
 use dyalith_engine::ds4_engine::{ChatMessage, PromptInput, RECENT_REQUESTS_CAP};
+use dyalith_engine::nvfp4_sm120_engine::Sm120Nvfp4Qwen35Engine;
 use dyalith_engine::qwen35_sm120_engine::{
     Qwen35SpecStats, Sm120Qwen35Engine, Sm120StateSnapshot,
 };
+use dyalith_formats::dense_gqa_loader::{is_dense_gqa_arch, DenseGqaFamily};
+use dyalith_formats::qwen35_loader::{detect_model_arch, DetectedModelArch};
 use dyalith_hal_nvrm::volta_dev::VoltaDevice;
 
 use crate::prompt_guard::{
@@ -123,13 +127,173 @@ pub fn format_qwen35_chat_prompt(messages: &[ChatMessage], enable_thinking: bool
     format_qwen35_chat_prompt_with_tools(messages, &[], enable_thinking).0
 }
 
-/// Derive a clean OpenAI model identifier from a `.gguf` file path.
+/// Chat prompt template family served by Blackwell `Sm120Server`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sm120PromptFamily {
+    Qwen35,
+    Qwen3,
+    Qwen2,
+    Llama3,
+    Mistral,
+}
+
+impl Sm120PromptFamily {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Qwen35 => "qwen35",
+            Self::Qwen3 => "qwen3",
+            Self::Qwen2 => "qwen2",
+            Self::Llama3 => "llama3",
+            Self::Mistral => "mistral",
+        }
+    }
+}
+
+/// Format OpenAI `ChatMessage` turns + optional `tools` schemas for ANY Blackwell `sm_120a` model family:
+/// returns `(full_prompt, root_end_byte, turn_prefix_end_byte, start_in_think)`.
+pub fn format_sm120_chat_prompt(
+    family: Sm120PromptFamily,
+    messages: &[ChatMessage],
+    tools: &[String],
+    enable_thinking: bool,
+) -> (String, Option<usize>, Option<usize>, bool) {
+    match family {
+        Sm120PromptFamily::Qwen35 | Sm120PromptFamily::Qwen3 => {
+            let (prompt, root_end, turn_end) =
+                format_qwen35_chat_prompt_with_tools(messages, tools, enable_thinking);
+            (prompt, root_end, turn_end, enable_thinking)
+        }
+        Sm120PromptFamily::Qwen2 => {
+            let (mut prompt, root_end, _) =
+                format_qwen35_chat_prompt_with_tools(messages, tools, false);
+            if let Some(stripped) = prompt.strip_suffix("<think>\n\n</think>\n\n") {
+                prompt = stripped.to_string();
+            }
+            let turn_end = prompt
+                .strip_suffix("<|im_start|>assistant\n")
+                .map(|p| p.len())
+                .filter(|&len| len > 0);
+            (prompt, root_end, turn_end, false)
+        }
+        Sm120PromptFamily::Llama3 => {
+            let mut out = String::from("<|begin_of_text|>");
+            let mut sys_parts: Vec<&str> = Vec::new();
+            let mut rest: Vec<&ChatMessage> = Vec::with_capacity(messages.len());
+            let mut seen_non_sys = false;
+            for m in messages {
+                let is_sys = m.role.eq_ignore_ascii_case("system")
+                    || m.role.eq_ignore_ascii_case("developer");
+                if is_sys && !seen_non_sys {
+                    if !m.content.is_empty() {
+                        sys_parts.push(m.content.as_str());
+                    }
+                } else {
+                    seen_non_sys = true;
+                    rest.push(m);
+                }
+            }
+            let mut root_end = None;
+            if !sys_parts.is_empty() || !tools.is_empty() {
+                out.push_str("<|start_header_id|>system<|end_header_id|>\n\n");
+                if !sys_parts.is_empty() {
+                    out.push_str(&sys_parts.join("\n\n"));
+                }
+                if !tools.is_empty() {
+                    if !sys_parts.is_empty() {
+                        out.push_str("\n\n");
+                    }
+                    out.push_str("Available tools:\n");
+                    for t in tools {
+                        out.push_str(t);
+                        out.push('\n');
+                    }
+                }
+                out.push_str("<|eot_id|>");
+                root_end = Some(out.len());
+            }
+            for m in rest {
+                let role = if m.role.eq_ignore_ascii_case("developer") {
+                    "system"
+                } else {
+                    m.role.as_str()
+                };
+                out.push_str("<|start_header_id|>");
+                out.push_str(role);
+                out.push_str("<|end_header_id|>\n\n");
+                out.push_str(&m.content);
+                out.push_str("<|eot_id|>");
+            }
+            let turn_end = if out.len() > "<|begin_of_text|>".len() {
+                Some(out.len())
+            } else {
+                None
+            };
+            out.push_str("<|start_header_id|>assistant<|end_header_id|>\n\n");
+            (out, root_end, turn_end, false)
+        }
+        Sm120PromptFamily::Mistral => {
+            let mut out = String::from("<s>");
+            let mut sys_parts: Vec<&str> = Vec::new();
+            let mut turns: Vec<&ChatMessage> = Vec::with_capacity(messages.len());
+            for m in messages {
+                let is_sys = m.role.eq_ignore_ascii_case("system")
+                    || m.role.eq_ignore_ascii_case("developer");
+                if is_sys && turns.is_empty() {
+                    if !m.content.is_empty() {
+                        sys_parts.push(m.content.as_str());
+                    }
+                } else {
+                    turns.push(m);
+                }
+            }
+            let mut sys_prefix = sys_parts.join("\n\n");
+            if !tools.is_empty() {
+                if !sys_prefix.is_empty() {
+                    sys_prefix.push_str("\n\n");
+                }
+                sys_prefix.push_str("[AVAILABLE_TOOLS] [");
+                sys_prefix.push_str(&tools.join(","));
+                sys_prefix.push_str("] [/AVAILABLE_TOOLS]");
+            }
+            let mut first_user = true;
+            let mut last_turn_end = None;
+            for m in turns {
+                if m.role.eq_ignore_ascii_case("assistant") {
+                    out.push_str(&m.content);
+                    out.push_str("</s>");
+                    last_turn_end = Some(out.len());
+                } else {
+                    out.push_str("[INST] ");
+                    if first_user && !sys_prefix.is_empty() {
+                        out.push_str(&sys_prefix);
+                        out.push_str("\n\n");
+                    }
+                    first_user = false;
+                    out.push_str(&m.content);
+                    out.push_str(" [/INST]");
+                }
+            }
+            if first_user && !sys_prefix.is_empty() {
+                out.push_str("[INST] ");
+                out.push_str(&sys_prefix);
+                out.push_str(" [/INST]");
+            }
+            (out, None, last_turn_end, false)
+        }
+    }
+}
+
+/// Derive a clean OpenAI model identifier from a `.gguf` file path or SafeTensors directory path.
 pub fn model_id_from_gguf_path(path: &Path) -> String {
-    path.file_stem()
-        .and_then(|s| s.to_str())
-        .filter(|s| !s.is_empty())
-        .unwrap_or("Qwen3.5-sm120")
-        .to_string()
+    if let Some(name) = path.file_name().and_then(|s| s.to_str()).filter(|s| !s.is_empty()) {
+        if let Some(stem) = name.strip_suffix(".gguf").or_else(|| name.strip_suffix(".GGUF")) {
+            if !stem.is_empty() {
+                return stem.to_string();
+            }
+        }
+        return name.to_string();
+    }
+    "dyalith-sm120".to_string()
 }
 
 fn format_tool_call_json(tc: &ParsedToolCall, include_index: bool) -> String {
@@ -399,6 +563,8 @@ struct Sm120ServerState {
     cfg: MayaConfig,
     model_id: String,
     arch_label: String,
+    engine_kind: String,
+    prompt_family: Sm120PromptFamily,
     kv_format_label: String,
     max_seq: usize,
     total_weight_bytes: usize,
@@ -484,7 +650,9 @@ impl Sm120ServerState {
         let uptime = self.metrics.started_at.elapsed().as_secs_f64();
         let queued = self.metrics.queued_requests.load(Ordering::Relaxed);
         format!(
-            "{{\"status\":\"ok\",\"engine\":\"dyalith-sm120\",\"arch\":\"sm_120a\",\"gpu\":{},\"model\":{},\"tp\":1,\"allreduce\":\"none(tp1)\",\"engine_ready\":true,\"zero_cuda\":true,\"gpus\":1,\"max_context\":{},\"max_seq\":{},\"native_max_context\":{},\"kv_mode\":\"resident\",\"kv_format\":{},\"tools\":true,\"prefix_cache\":true,\"queued_requests\":{},\"uptime_sec\":{:.1}}}",
+            "{{\"status\":\"ok\",\"engine\":\"dyalith-sm120\",\"engine_kind\":{},\"model_family\":{},\"arch\":\"sm_120a\",\"gpu\":{},\"model\":{},\"tp\":1,\"allreduce\":\"none(tp1)\",\"engine_ready\":true,\"zero_cuda\":true,\"gpus\":1,\"max_context\":{},\"max_seq\":{},\"native_max_context\":{},\"kv_mode\":\"resident\",\"kv_format\":{},\"tools\":true,\"prefix_cache\":true,\"queued_requests\":{},\"uptime_sec\":{:.1}}}",
+            json_quote(&self.engine_kind),
+            json_quote(self.prompt_family.as_str()),
             json_quote(&self.arch_label),
             json_quote(&self.model_id),
             self.max_seq,
@@ -658,8 +826,8 @@ fn handle_sm120_connection(mut stream: TcpStream, state: Arc<Sm120ServerState>) 
             }
 
             let enable_thinking = !matches!(gen_req.reasoning_effort, ReasoningEffort::None);
-            let (prompt_text, root_end_byte, turn_prefix_end_byte) =
-                format_qwen35_chat_prompt_with_tools(msgs, &gen_req.tools, enable_thinking);
+            let (prompt_text, root_end_byte, turn_prefix_end_byte, start_in_think) =
+                format_sm120_chat_prompt(state.prompt_family, msgs, &gen_req.tools, enable_thinking);
             let req_seq = REQ_COUNTER.fetch_add(1, Ordering::Relaxed);
             let id = format!("chatcmpl-sm120-{req_seq}");
             let created = unix_ts();
@@ -675,7 +843,7 @@ fn handle_sm120_connection(mut stream: TcpStream, state: Arc<Sm120ServerState>) 
                 parse_tools: true,
                 sampling: gen_req.sampling,
                 use_spec,
-                start_in_think: enable_thinking,
+                start_in_think,
                 reasoning_effort_label: match gen_req.reasoning_effort {
                     ReasoningEffort::None => "none".to_string(),
                     ReasoningEffort::Low => "low".to_string(),
@@ -1048,12 +1216,211 @@ fn handle_sm120_connection(mut stream: TcpStream, state: Arc<Sm120ServerState>) 
     }
 }
 
+/// Unified Blackwell (`sm_120a`) served engine covering ALL native Blackwell architectures:
+/// - `Qwen35Gguf`: Qwen3.5 hybrid DeltaNet + GQA GGUF (`Sm120Qwen35Engine`)
+/// - `DenseGqaGguf`: Qwen2.5, Qwen3, Llama-3, Mistral GGUF (`Sm120DenseGqaEngine`, `Q8_G32` KV + `SamDrafter`)
+/// - `Nvfp4Qwen35`: Native `W4A16_NVFP4` / `FP8_E4M3` / `BF16` SafeTensors (`Sm120Nvfp4Qwen35Engine`, `OMMA`/`QMMA` prefill)
+enum Sm120ServedEngine {
+    Qwen35Gguf(Box<Sm120Qwen35Engine>),
+    DenseGqaGguf(Box<Sm120DenseGqaEngine>),
+    Nvfp4Qwen35(Box<Sm120Nvfp4Qwen35Engine>),
+}
+
+impl Sm120ServedEngine {
+    fn load_auto(dev: &mut VoltaDevice, path: &Path, max_seq: usize) -> Result<Self, String> {
+        let is_gguf_file = path.is_file()
+            && path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.eq_ignore_ascii_case("gguf"))
+                .unwrap_or(false);
+        if path.is_dir() || !is_gguf_file {
+            let dir = if path.is_dir() {
+                path
+            } else {
+                path.parent().unwrap_or(path)
+            };
+            let arch = detect_model_arch(dir)?;
+            if arch == DetectedModelArch::Qwen35 {
+                return Ok(Self::Nvfp4Qwen35(Box::new(
+                    Sm120Nvfp4Qwen35Engine::load_safetensors_dir(dev, dir, max_seq)?,
+                )));
+            }
+            return Err(format!(
+                "Blackwell sm_120a SafeTensors serving currently supports Qwen3.5 (NVFP4/FP8/BF16); got {arch:?} at {}",
+                dir.display()
+            ));
+        }
+        let arch = detect_model_arch(path)?;
+        if arch == DetectedModelArch::Qwen35 {
+            Ok(Self::Qwen35Gguf(Box::new(Sm120Qwen35Engine::load_gguf(dev, path, max_seq)?)))
+        } else if is_dense_gqa_arch(&arch) {
+            Ok(Self::DenseGqaGguf(Box::new(Sm120DenseGqaEngine::load_gguf(dev, path, max_seq)?)))
+        } else {
+            Err(format!(
+                "Blackwell sm_120a serving supports Qwen3.5 GGUF, Dense GQA GGUF (Qwen2.5/Qwen3/Llama-3/Mistral), and NVFP4/FP8 SafeTensors; got {arch:?}"
+            ))
+        }
+    }
+
+    fn prompt_family(&self) -> Sm120PromptFamily {
+        match self {
+            Self::Qwen35Gguf(_) | Self::Nvfp4Qwen35(_) => Sm120PromptFamily::Qwen35,
+            Self::DenseGqaGguf(e) => match e.cfg.family {
+                DenseGqaFamily::Qwen3 => Sm120PromptFamily::Qwen3,
+                DenseGqaFamily::Qwen2 => Sm120PromptFamily::Qwen2,
+                DenseGqaFamily::Llama => Sm120PromptFamily::Llama3,
+                DenseGqaFamily::Mistral => Sm120PromptFamily::Mistral,
+            },
+        }
+    }
+
+    fn engine_kind_label(&self) -> &'static str {
+        match self {
+            Self::Qwen35Gguf(_) => "qwen35-gguf",
+            Self::DenseGqaGguf(_) => "dense-gqa-gguf",
+            Self::Nvfp4Qwen35(_) => "nvfp4-qwen35-safetensors",
+        }
+    }
+
+    fn kv_format_label(&self) -> &'static str {
+        match self {
+            Self::Qwen35Gguf(e) => e.kv_format().as_str(),
+            Self::DenseGqaGguf(e) => e.kv_format_label(),
+            Self::Nvfp4Qwen35(e) => e.kv_format_label(),
+        }
+    }
+
+    fn max_seq(&self) -> usize {
+        match self {
+            Self::Qwen35Gguf(e) => e.max_seq(),
+            Self::DenseGqaGguf(e) => e.max_seq(),
+            Self::Nvfp4Qwen35(e) => e.max_seq(),
+        }
+    }
+
+    fn total_weight_bytes(&self) -> usize {
+        match self {
+            Self::Qwen35Gguf(e) => e.total_weight_bytes,
+            Self::DenseGqaGguf(e) => e.total_weight_bytes,
+            Self::Nvfp4Qwen35(e) => e.total_weight_bytes,
+        }
+    }
+
+    fn ops_per_decode_token(&self) -> usize {
+        match self {
+            Self::Qwen35Gguf(e) => e.ops_per_decode_token(),
+            Self::DenseGqaGguf(e) => e.ops_per_decode_token(),
+            Self::Nvfp4Qwen35(e) => e.ops_per_decode_token(),
+        }
+    }
+
+    fn load_time_s(&self) -> f64 {
+        match self {
+            Self::Qwen35Gguf(e) => e.load_time_s,
+            Self::DenseGqaGguf(e) => e.load_time_s,
+            Self::Nvfp4Qwen35(e) => e.load_time_s,
+        }
+    }
+
+    fn encode(&self, text: &str) -> Vec<u32> {
+        match self {
+            Self::Qwen35Gguf(e) => e.tokenizer.encode(text),
+            Self::DenseGqaGguf(e) => e.tokenizer.encode(text),
+            Self::Nvfp4Qwen35(e) => e.tokenizer.encode(text),
+        }
+    }
+
+    fn reset_state(&mut self, dev: &mut VoltaDevice) -> Result<(), String> {
+        match self {
+            Self::Qwen35Gguf(e) => e.reset_state(dev),
+            Self::DenseGqaGguf(e) => e.reset_state(dev),
+            Self::Nvfp4Qwen35(e) => e.reset_state(dev),
+        }
+    }
+
+    fn prefill_tokens(&mut self, dev: &mut VoltaDevice, tokens: &[u32], start_pos: u32) -> Result<(u32, u64), String> {
+        match self {
+            Self::Qwen35Gguf(e) => e.prefill_tokens(dev, tokens, start_pos, false, true),
+            Self::DenseGqaGguf(e) => e.prefill_tokens(dev, tokens, start_pos, false, true),
+            Self::Nvfp4Qwen35(e) => e.prefill_tokens(dev, tokens, start_pos, false, true),
+        }
+    }
+
+    fn save_state_snapshot(&self, dev: &mut VoltaDevice, used_seq: usize) -> Result<Sm120StateSnapshot, String> {
+        match self {
+            Self::Qwen35Gguf(e) => e.save_state_snapshot(dev, used_seq),
+            Self::DenseGqaGguf(e) => e.save_state_snapshot(dev, used_seq),
+            Self::Nvfp4Qwen35(e) => e.save_state_snapshot(dev, used_seq),
+        }
+    }
+
+    fn restore_state_snapshot(&mut self, dev: &mut VoltaDevice, snap: &Sm120StateSnapshot) -> Result<(), String> {
+        match self {
+            Self::Qwen35Gguf(e) => e.restore_state_snapshot(dev, snap),
+            Self::DenseGqaGguf(e) => e.restore_state_snapshot(dev, snap),
+            Self::Nvfp4Qwen35(e) => e.restore_state_snapshot(dev, snap),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn generate_stream_sampled_from_prefix<F>(
+        &mut self,
+        dev: &mut VoltaDevice,
+        prompt_tokens: &[u32],
+        prefix_matched: usize,
+        sampling: &SamplingParams,
+        use_spec: bool,
+        start_in_think: bool,
+        prediction_tokens: Option<&[u32]>,
+        cancel: &AtomicBool,
+        on_delta: F,
+    ) -> Result<(String, String, String, Qwen35SpecStats), String>
+    where
+        F: FnMut(&str, bool),
+    {
+        match self {
+            Self::Qwen35Gguf(e) => e.generate_stream_sampled_from_prefix(
+                dev,
+                prompt_tokens,
+                prefix_matched,
+                sampling,
+                use_spec,
+                start_in_think,
+                prediction_tokens,
+                cancel,
+                on_delta,
+            ),
+            Self::DenseGqaGguf(e) => e.generate_stream_sampled_from_prefix(
+                dev,
+                prompt_tokens,
+                prefix_matched,
+                sampling,
+                use_spec,
+                start_in_think,
+                prediction_tokens,
+                cancel,
+                on_delta,
+            ),
+            Self::Nvfp4Qwen35(e) => e.generate_stream_sampled_from_prefix(
+                dev,
+                prompt_tokens,
+                prefix_matched,
+                sampling,
+                start_in_think,
+                cancel,
+                on_delta,
+            ),
+        }
+    }
+}
+
 /// Prepare GPU prefix state from host-RAM `Sm120PrefixCache` (restoring the longest matched prefix
 /// snapshot and pinning fresh `system + tools` / multi-turn checkpoints when beneficial).
 /// Returns `(cur_gpu_pos, prefix_reused_tokens, extra_prefill_ms)`.
 #[allow(clippy::too_many_arguments)]
 fn prepare_sm120_prefix(
-    eng: &mut Sm120Qwen35Engine,
+    eng: &mut Sm120ServedEngine,
     dev: &mut VoltaDevice,
     cache: &mut Sm120PrefixCache,
     tenant_id: u64,
@@ -1080,7 +1447,7 @@ fn prepare_sm120_prefix(
             && rlen < prompt_tokens.len()
             && !cache.has_exact(tenant_id, &prompt_tokens[..rlen])
         {
-            let _ = eng.prefill_tokens(dev, &prompt_tokens[cur_pos..rlen], cur_pos as u32, false, true)?;
+            let _ = eng.prefill_tokens(dev, &prompt_tokens[cur_pos..rlen], cur_pos as u32)?;
             if let Ok(rsnap) = eng.save_state_snapshot(dev, rlen) {
                 cache.insert(tenant_id, prompt_tokens[..rlen].to_vec(), Arc::new(rsnap), true);
             }
@@ -1088,14 +1455,14 @@ fn prepare_sm120_prefix(
         }
     }
 
-    // Cache full multi-turn prefix right up to `<|im_start|>assistant\n` so Turn N+1 reuses 100% of prior history!
+    // Cache full multi-turn prefix right up to assistant header so Turn N+1 reuses 100% of prior history!
     if let Some(tlen) = turn_tok_len {
         let min_gain = if cur_pos == 0 { 16 } else { 8 };
         if tlen >= cur_pos + min_gain
             && tlen < prompt_tokens.len()
             && !cache.has_exact(tenant_id, &prompt_tokens[..tlen])
         {
-            let _ = eng.prefill_tokens(dev, &prompt_tokens[cur_pos..tlen], cur_pos as u32, false, true)?;
+            let _ = eng.prefill_tokens(dev, &prompt_tokens[cur_pos..tlen], cur_pos as u32)?;
             if let Ok(tsnap) = eng.save_state_snapshot(dev, tlen) {
                 cache.insert(tenant_id, prompt_tokens[..tlen].to_vec(), Arc::new(tsnap), false);
             }
@@ -1111,8 +1478,9 @@ fn prepare_sm120_prefix(
     Ok((cur_pos, reused, extra_ms))
 }
 
-/// Boot the bare-metal Blackwell (`sm_120a`) `Sm120Qwen35Engine` on a dedicated GPU worker thread
-/// and run the multi-threaded OpenAI HTTP/1.1 + SSE + WebUI + `dyatop` server (0 CUDA, 0 crates).
+/// Boot the bare-metal Blackwell (`sm_120a`) server on a dedicated GPU worker thread for ANY supported
+/// Blackwell model (`Qwen3.5` GGUF, `Dense GQA` GGUF [Qwen2.5/Qwen3/Llama-3/Mistral], or `NVFP4/FP8`
+/// SafeTensors) and run the multi-threaded OpenAI HTTP/1.1 + SSE + WebUI + `dyatop` server (0 CUDA, 0 crates).
 pub fn run_sm120_http_server(
     cfg: MayaConfig,
     gguf_path: &Path,
@@ -1123,16 +1491,17 @@ pub fn run_sm120_http_server(
     let bind_addr = format!("{}:{}", cfg.host, cfg.port);
     let model_id = model_id_from_gguf_path(gguf_path);
     let max_seq_clamped = max_seq.clamp(512, 131_072);
-    let gguf_owned = gguf_path.to_path_buf();
+    let model_owned = gguf_path.to_path_buf();
 
     println!("=== Dyalith Blackwell (sm_120a) Pure-Rust OpenAI + SSE Server (ZERO CUDA, ZERO Crates) ===");
     println!(
-        "  Bind: http://{bind_addr} | GGUF: {} | max_seq={max_seq_clamped} | SamDrafter={}",
-        gguf_owned.display(),
+        "  Bind: http://{bind_addr} | Model: {} | max_seq={max_seq_clamped} | SamDrafter={}",
+        model_owned.display(),
         cfg.use_dspark,
     );
 
-    let (ready_tx, ready_rx) = mpsc::channel::<Result<(String, String, usize, usize, f64), String>>();
+    type ReadyInfo = (String, String, Sm120PromptFamily, String, usize, usize, f64);
+    let (ready_tx, ready_rx) = mpsc::channel::<Result<ReadyInfo, String>>();
     let (job_tx, job_rx) = mpsc::channel::<Sm120Job>();
     let metrics = Arc::new(Sm120MetricsState {
         started_at: Instant::now(),
@@ -1164,7 +1533,7 @@ pub fn run_sm120_http_server(
         // Enable Blackwell ReplayTemplate + DEPENDENT_QMD hardware chaining by default!
         dev.set_replay_mode(true, true);
         let arch_label = format!("/dev/nvidia{} ({})", dev.card.minor, dev.card.arch_label());
-        let mut eng = match Sm120Qwen35Engine::load_gguf(&mut dev, &gguf_owned, max_seq_clamped) {
+        let mut eng = match Sm120ServedEngine::load_auto(&mut dev, &model_owned, max_seq_clamped) {
             Ok(e) => e,
             Err(e) => {
                 let _ = ready_tx.send(Err(e));
@@ -1172,14 +1541,18 @@ pub fn run_sm120_http_server(
             }
         };
         let ops_per_tok = eng.ops_per_decode_token();
-        let kv_format_label = eng.kv_format().as_str().to_string();
+        let kv_format_label = eng.kv_format_label().to_string();
+        let engine_kind = eng.engine_kind_label().to_string();
+        let prompt_family = eng.prompt_family();
         let mut prefix_cache = Sm120PrefixCache::from_env();
         let _ = ready_tx.send(Ok((
             arch_label,
+            engine_kind,
+            prompt_family,
             kv_format_label,
-            eng.total_weight_bytes,
+            eng.total_weight_bytes(),
             ops_per_tok,
-            eng.load_time_s,
+            eng.load_time_s(),
         )));
 
         while let Ok(job) = job_rx.recv() {
@@ -1191,7 +1564,7 @@ pub fn run_sm120_http_server(
             worker_metrics.active_requests.fetch_add(1, Ordering::Relaxed);
             worker_metrics.total_requests.fetch_add(1, Ordering::Relaxed);
 
-            let prompt_tokens = eng.tokenizer.encode(&job.prompt_text);
+            let prompt_tokens = eng.encode(&job.prompt_text);
             if prompt_tokens.is_empty() {
                 let _ = job.tx.send(Sm120StreamMsg::Error("empty prompt after tokenization".into()));
                 worker_metrics.active_requests.fetch_sub(1, Ordering::Relaxed);
@@ -1208,7 +1581,7 @@ pub fn run_sm120_http_server(
             }
 
             let root_tok_len = job.root_end_byte.and_then(|b| {
-                let rids = eng.tokenizer.encode(&job.prompt_text[..b]);
+                let rids = eng.encode(&job.prompt_text[..b]);
                 if !rids.is_empty()
                     && rids.len() < prompt_tokens.len()
                     && prompt_tokens[..rids.len()] == rids[..]
@@ -1219,7 +1592,7 @@ pub fn run_sm120_http_server(
                 }
             });
             let turn_tok_len = job.turn_prefix_end_byte.and_then(|b| {
-                let tids = eng.tokenizer.encode(&job.prompt_text[..b]);
+                let tids = eng.encode(&job.prompt_text[..b]);
                 if !tids.is_empty()
                     && tids.len() < prompt_tokens.len()
                     && prompt_tokens[..tids.len()] == tids[..]
@@ -1262,7 +1635,7 @@ pub fn run_sm120_http_server(
             let pred_tokens = job
                 .prediction_text
                 .as_deref()
-                .map(|s| eng.tokenizer.encode(s));
+                .map(|s| eng.encode(s));
             let tx_stream = job.tx.clone();
             let mut tool_parser =
                 ToolStreamParser::with_call_id_prefix(format!("call_sm120_{}_", job.req_id));
@@ -1418,12 +1791,13 @@ pub fn run_sm120_http_server(
         }
     });
 
-    let (arch_label, kv_format_label, total_weight_bytes, ops_per_tok, load_s) = ready_rx
+    let (arch_label, engine_kind, prompt_family, kv_format_label, total_weight_bytes, ops_per_tok, load_s) = ready_rx
         .recv()
         .map_err(|_| "Blackwell GPU worker panicked during startup".to_string())??;
 
     println!(
-        "  [OK] Loaded {model_id} on {arch_label} in {load_s:.2}s ({:.2} GiB VRAM, kv={kv_format_label}, {ops_per_tok} fused sm_120a ops/doorbell)",
+        "  [OK] Loaded {model_id} [{engine_kind}, family={}] on {arch_label} in {load_s:.2}s ({:.2} GiB VRAM, kv={kv_format_label}, {ops_per_tok} fused sm_120a ops/doorbell)",
+        prompt_family.as_str(),
         total_weight_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
     );
 
@@ -1431,6 +1805,8 @@ pub fn run_sm120_http_server(
         cfg,
         model_id,
         arch_label,
+        engine_kind,
+        prompt_family,
         kv_format_label,
         max_seq: max_seq_clamped,
         total_weight_bytes,
@@ -1671,6 +2047,8 @@ mod tests {
             cfg: MayaConfig::default(),
             model_id: "Qwen3.5-9B-Q4_K_M".to_string(),
             arch_label: "/dev/nvidia0 (sm_120a)".to_string(),
+            engine_kind: "qwen35-gguf".to_string(),
+            prompt_family: Sm120PromptFamily::Qwen35,
             kv_format_label: "q8_g32+deltanet".to_string(),
             max_seq: 8192,
             total_weight_bytes: 5_583_457_484,
@@ -1717,5 +2095,47 @@ mod tests {
         assert_eq!(m.get("prefix_cache_bytes").and_then(|v| v.as_f64()), Some((1024 * 1024) as f64));
         assert_eq!(m.get("total_tool_calls").and_then(|v| v.as_f64()), Some(3.0));
         assert_eq!(m.get("tool_calls_total").and_then(|v| v.as_f64()), Some(3.0));
+    }
+
+    #[test]
+    fn test_sm120_multi_family_chat_prompt_and_model_id() {
+        let msgs = vec![
+            ChatMessage::simple("system", "Be concise."),
+            ChatMessage::simple("user", "Hi!"),
+        ];
+        // Qwen2.5: ChatML without <think> suffix, start_in_think = false
+        let (p2, r2, t2, th2) = format_sm120_chat_prompt(Sm120PromptFamily::Qwen2, &msgs, &[], true);
+        assert!(p2.ends_with("<|im_start|>assistant\n"));
+        assert!(!p2.contains("<think>"));
+        assert!(!th2);
+        assert!(r2.is_some() && t2.is_some());
+        assert!(p2[..t2.unwrap()].ends_with("<|im_end|>\n"));
+
+        // Qwen3: ChatML with <think> when enabled
+        let (p3, _, _, th3) = format_sm120_chat_prompt(Sm120PromptFamily::Qwen3, &msgs, &[], true);
+        assert!(p3.ends_with("<|im_start|>assistant\n<think>\n"));
+        assert!(th3);
+
+        // Llama-3 header format
+        let (pl, rl, tl, thl) = format_sm120_chat_prompt(Sm120PromptFamily::Llama3, &msgs, &[], false);
+        assert!(pl.starts_with("<|begin_of_text|><|start_header_id|>system<|end_header_id|>\n\nBe concise.<|eot_id|>"));
+        assert!(pl.ends_with("<|start_header_id|>assistant<|end_header_id|>\n\n"));
+        assert!(!thl);
+        assert!(rl.is_some() && tl.is_some());
+
+        // Mistral [INST] format
+        let (pm, _, _, thm) = format_sm120_chat_prompt(Sm120PromptFamily::Mistral, &msgs, &[], false);
+        assert_eq!(pm, "<s>[INST] Be concise.\n\nHi! [/INST]");
+        assert!(!thm);
+
+        // Directory names with dots must NOT be truncated!
+        assert_eq!(
+            model_id_from_gguf_path(Path::new("/models/Ornith-1.5-9B-NVFP4/")),
+            "Ornith-1.5-9B-NVFP4"
+        );
+        assert_eq!(
+            model_id_from_gguf_path(Path::new("/models/Qwen3-8B-Q4_K_M.gguf")),
+            "Qwen3-8B-Q4_K_M"
+        );
     }
 }

@@ -15,8 +15,10 @@
 
 use std::cell::RefCell;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
+use dyalith_config::maya_config::SamplingParams;
 use dyalith_core::ir_contract::IsaBackend;
 use dyalith_formats::gguf::GgufBpeTokenizer;
 use dyalith_formats::qwen35_loader::{Qwen35ArchConfig, Qwen35ModelSource, Qwen35Source};
@@ -43,8 +45,11 @@ use dyalith_isa_sm120::qwen35_batched_sm120::{
     emit_rmsnorm_gated_d128_multi_f32_sm120, emit_swiglu_packed_f32_sm120,
 };
 use dyalith_isa_sm120::sass_sm120::GeneratedKernelSm120;
+use dyalith_sampling::sampling::{sample_from_logits, Rng64};
 
-use crate::qwen35_sm120_engine::build_partial_rope_tables;
+use crate::qwen35_sm120_engine::{
+    build_partial_rope_tables, Qwen35SpecStats, Sm120KvFormat, Sm120StateSnapshot,
+};
 
 const PREFILL_MAX_CHUNK: usize = 512;
 const PREFILL_HMMA_MIN_TOKENS: usize = 64;
@@ -213,6 +218,19 @@ fn upload_chunked(dev: &mut VoltaDevice, stg_id: usize, dst_va: u64, src: &[u8])
         let len = (src.len() - off).min(cap);
         dev.buf_mut(stg_id).as_mut_slice()[..len].copy_from_slice(&src[off..off + len]);
         dev.dma_copy(dst_va + off as u64, stg_va, len)?;
+        off += len;
+    }
+    Ok(())
+}
+
+fn download_chunked(dev: &mut VoltaDevice, stg_id: usize, src_va: u64, dst: &mut [u8]) -> Result<(), String> {
+    let cap = dev.buf(stg_id).size;
+    let stg_va = dev.buf(stg_id).gpu_va;
+    let mut off = 0usize;
+    while off < dst.len() {
+        let len = (dst.len() - off).min(cap);
+        dev.dma_copy(stg_va, src_va + off as u64, len)?;
+        dst[off..off + len].copy_from_slice(&dev.buf(stg_id).as_slice()[..len]);
         off += len;
     }
     Ok(())
@@ -882,8 +900,118 @@ impl Sm120Nvfp4Qwen35Engine {
         zero_vram_chunked(dev, self.stg_id, self.va_state_base, self.total_state_bytes)
     }
 
+    pub fn max_seq(&self) -> usize {
+        self.max_seq
+    }
+
+    pub fn kv_format_label(&self) -> &'static str {
+        if self.use_bf16_hmma_prefill {
+            "fp32+deltanet(nvfp4/hmma)"
+        } else {
+            "fp32+deltanet(nvfp4/omma)"
+        }
+    }
+
     pub fn ops_per_decode_token(&self) -> usize {
         self.build_gemv_plan(0, 1, true).len()
+    }
+
+    pub fn read_logits_f32(&self, dev: &mut VoltaDevice, dst: &mut [f32]) -> Result<(), String> {
+        let v = self.cfg.vocab_size;
+        if dst.len() < v {
+            return Err(format!("read_logits_f32 buffer too small: {} < {v}", dst.len()));
+        }
+        let bytes = unsafe { std::slice::from_raw_parts_mut(dst.as_mut_ptr() as *mut u8, v * 4) };
+        download_chunked(dev, self.stg_id, self.va_logits, bytes)
+    }
+
+    /// Capture a host-RAM prefix checkpoint of all 24 DeltaNet states + 8 Full-GQA KV caches up to `used_seq`.
+    pub fn save_state_snapshot(
+        &self,
+        dev: &mut VoltaDevice,
+        used_seq: usize,
+    ) -> Result<Sm120StateSnapshot, String> {
+        if used_seq > self.max_seq {
+            return Err(format!("save_state_snapshot: used_seq={used_seq} > max_seq={}", self.max_seq));
+        }
+        let conv_ch = self.cfg.conv_channels();
+        let conv_bytes = (self.cfg.ssm_conv_kernel - 1) * conv_ch * 4;
+        let ssm_bytes = self.cfg.ssm_time_step_rank * self.cfg.ssm_state_size * self.cfg.ssm_state_size * 4;
+        let kv_bytes = used_seq * self.cfg.n_kv_heads * self.cfg.head_dim * 4;
+        let bank = self.state_bank;
+        let mut delta_conv = Vec::new();
+        let mut delta_ssm = Vec::new();
+        let mut gqa_k = Vec::new();
+        let mut gqa_v = Vec::new();
+        for layer in &self.layers {
+            match layer {
+                Nvfp4LayerGpu::DeltaNet(dn) => {
+                    let mut c = vec![0u8; conv_bytes];
+                    let mut s = vec![0u8; ssm_bytes];
+                    download_chunked(dev, self.stg_id, dn.conv_state[bank], &mut c)?;
+                    download_chunked(dev, self.stg_id, dn.ssm_state[bank], &mut s)?;
+                    delta_conv.push(c);
+                    delta_ssm.push(s);
+                }
+                Nvfp4LayerGpu::FullGqa(g) => {
+                    let mut kb = vec![0u8; kv_bytes];
+                    let mut vb = vec![0u8; kv_bytes];
+                    if kv_bytes > 0 {
+                        download_chunked(dev, self.stg_id, g.k_cache, &mut kb)?;
+                        download_chunked(dev, self.stg_id, g.v_cache, &mut vb)?;
+                    }
+                    gqa_k.push(kb);
+                    gqa_v.push(vb);
+                }
+            }
+        }
+        Ok(Sm120StateSnapshot {
+            used_seq,
+            kv_format: Sm120KvFormat::Fp32,
+            delta_conv,
+            delta_ssm,
+            gqa_k,
+            gqa_v,
+            gqa_ks: Vec::new(),
+            gqa_vs: Vec::new(),
+        })
+    }
+
+    /// Restore a previously captured host-RAM prefix checkpoint directly into VRAM (bank 0).
+    pub fn restore_state_snapshot(
+        &mut self,
+        dev: &mut VoltaDevice,
+        snap: &Sm120StateSnapshot,
+    ) -> Result<(), String> {
+        if snap.kv_format != Sm120KvFormat::Fp32 {
+            return Err(format!("restore_state_snapshot: expected Fp32, got {:?}", snap.kv_format));
+        }
+        if snap.used_seq > self.max_seq {
+            return Err(format!(
+                "restore_state_snapshot: used_seq={} > max_seq={}",
+                snap.used_seq, self.max_seq
+            ));
+        }
+        self.state_bank = 0;
+        let mut d_idx = 0usize;
+        let mut g_idx = 0usize;
+        for layer in &self.layers {
+            match layer {
+                Nvfp4LayerGpu::DeltaNet(dn) => {
+                    upload_chunked(dev, self.stg_id, dn.conv_state[0], &snap.delta_conv[d_idx])?;
+                    upload_chunked(dev, self.stg_id, dn.ssm_state[0], &snap.delta_ssm[d_idx])?;
+                    d_idx += 1;
+                }
+                Nvfp4LayerGpu::FullGqa(g) => {
+                    if !snap.gqa_k[g_idx].is_empty() {
+                        upload_chunked(dev, self.stg_id, g.k_cache, &snap.gqa_k[g_idx])?;
+                        upload_chunked(dev, self.stg_id, g.v_cache, &snap.gqa_v[g_idx])?;
+                    }
+                    g_idx += 1;
+                }
+            }
+        }
+        Ok(())
     }
 
     fn stage_tokens(&self, dev: &mut VoltaDevice, tokens: &[u32]) {
@@ -1717,5 +1845,201 @@ impl Sm120Nvfp4Qwen35Engine {
             decode_tok_s: (gen.len() as f64) / decode_s.max(1e-9),
         };
         Ok((gen, stats))
+    }
+
+    /// Streaming OpenAI-ready generation resuming from a restored prefix snapshot at `prefix_matched`:
+    /// supports native `OMMA.SF` FP4 + `QMMA` FP8 prefill, fused `M=1` NVFP4 SwiGLU decode,
+    /// full sampling (`temperature`/`top_k`/`top_p`/`min_p`/penalties/`seed`), `<think>...</think>`
+    /// separation, custom `stop` strings, and live `AtomicBool` disconnect cancellation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_stream_sampled_from_prefix<F>(
+        &mut self,
+        dev: &mut VoltaDevice,
+        prompt_tokens: &[u32],
+        prefix_matched: usize,
+        sampling: &SamplingParams,
+        start_in_think: bool,
+        cancel: &AtomicBool,
+        mut on_delta: F,
+    ) -> Result<(String, String, String, Qwen35SpecStats), String>
+    where
+        F: FnMut(&str, bool),
+    {
+        if prefix_matched >= prompt_tokens.len() {
+            return Err(format!(
+                "prefix_matched={prefix_matched} must be < prompt_tokens.len()={}",
+                prompt_tokens.len()
+            ));
+        }
+        let max_new = sampling.max_tokens.max(1);
+        let greedy_fast = sampling.temperature <= 1e-6 && !sampling.has_penalties();
+        let mut rng = Rng64::from_seed(sampling.seed.unwrap_or_else(|| {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(0x9E37_79B9_7F4A_7C15)
+        }));
+        let mut logits_buf = if greedy_fast {
+            Vec::new()
+        } else {
+            vec![0.0f32; self.cfg.vocab_size]
+        };
+
+        if prefix_matched == 0 {
+            self.reset_state(dev)?;
+        }
+        let tail_tokens = &prompt_tokens[prefix_matched..];
+        let (mut next_tok, pf_ns) =
+            self.prefill_tokens(dev, tail_tokens, prefix_matched as u32, true, true)?;
+        let prefill_ms = pf_ns as f64 / 1e6;
+        let mut pos = prompt_tokens.len() as u32;
+
+        let mut history = Vec::with_capacity(prompt_tokens.len() + max_new + 8);
+        history.extend_from_slice(prompt_tokens);
+        if !greedy_fast {
+            self.read_logits_f32(dev, &mut logits_buf)?;
+            next_tok = sample_from_logits(&mut logits_buf, sampling, &history, &mut rng);
+        }
+
+        let mut generated: Vec<u32> = Vec::with_capacity(max_new.min(4096));
+        let mut decoded_len = 0usize;
+        let mut in_think = start_in_think;
+        let mut pending_tag = String::new();
+        let mut reasoning_text = String::new();
+        let mut content_text = String::new();
+        let mut finish_reason = "length".to_string();
+
+        let mut stats = Qwen35SpecStats {
+            prompt_tokens: prompt_tokens.len(),
+            prefill_ms,
+            prefill_tok_s: (tail_tokens.len() as f64) / (prefill_ms * 1e-3).max(1e-9),
+            ..Default::default()
+        };
+
+        let emit_text = |chunk: &str,
+                         in_think: &mut bool,
+                         pending_tag: &mut String,
+                         reasoning_text: &mut String,
+                         content_text: &mut String,
+                         on_delta: &mut F| {
+            if chunk.is_empty() {
+                return;
+            }
+            if !*in_think {
+                content_text.push_str(chunk);
+                on_delta(chunk, false);
+                return;
+            }
+            pending_tag.push_str(chunk);
+            if let Some(idx) = pending_tag.find("</think>") {
+                let before = &pending_tag[..idx];
+                if !before.is_empty() {
+                    reasoning_text.push_str(before);
+                    on_delta(before, true);
+                }
+                let after = pending_tag[idx + "</think>".len()..].trim_start_matches('\n').to_string();
+                pending_tag.clear();
+                *in_think = false;
+                if !after.is_empty() {
+                    content_text.push_str(&after);
+                    on_delta(&after, false);
+                }
+            } else {
+                let keep = (1..pending_tag.len().min("</think>".len()))
+                    .rev()
+                    .find(|&k| {
+                        pending_tag.is_char_boundary(pending_tag.len() - k)
+                            && "</think>".starts_with(&pending_tag[pending_tag.len() - k..])
+                    })
+                    .unwrap_or(0);
+                let safe_end = pending_tag.len() - keep;
+                if safe_end > 0 {
+                    let out = pending_tag[..safe_end].to_string();
+                    pending_tag.drain(..safe_end);
+                    reasoning_text.push_str(&out);
+                    on_delta(&out, true);
+                }
+            }
+        };
+
+        let t_dec = Instant::now();
+        while generated.len() < max_new && (pos as usize) < self.max_seq {
+            if cancel.load(Ordering::Relaxed) {
+                finish_reason = "cancelled".to_string();
+                break;
+            }
+            if self.cfg.eos_token_ids.contains(&next_tok) {
+                finish_reason = "stop".to_string();
+                break;
+            }
+            generated.push(next_tok);
+            history.push(next_tok);
+            let full = self.tokenizer.decode(&generated);
+            if full.len() > decoded_len {
+                let mut end = full.len();
+                while end > decoded_len && full[..end].ends_with('\u{FFFD}') {
+                    end -= '\u{FFFD}'.len_utf8();
+                }
+                if end > decoded_len {
+                    let piece = &full[decoded_len..end];
+                    decoded_len = end;
+                    emit_text(
+                        piece,
+                        &mut in_think,
+                        &mut pending_tag,
+                        &mut reasoning_text,
+                        &mut content_text,
+                        &mut on_delta,
+                    );
+                }
+            }
+            if !sampling.stop.is_empty() {
+                let mut hit_stop = false;
+                for s in &sampling.stop {
+                    if !s.is_empty() && content_text.ends_with(s.as_str()) {
+                        let new_len = content_text.len() - s.len();
+                        content_text.truncate(new_len);
+                        hit_stop = true;
+                        break;
+                    }
+                }
+                if hit_stop {
+                    finish_reason = "stop".to_string();
+                    break;
+                }
+            }
+            if generated.len() >= max_new || (pos as usize) + 1 >= self.max_seq {
+                break;
+            }
+            let (nt_arg, _) = self.step_token(dev, next_tok, pos, true, true)?;
+            next_tok = if greedy_fast {
+                nt_arg
+            } else {
+                self.read_logits_f32(dev, &mut logits_buf)?;
+                sample_from_logits(&mut logits_buf, sampling, &history, &mut rng)
+            };
+            stats.total_steps += 1;
+            stats.m1_steps += 1;
+            pos += 1;
+        }
+
+        if !pending_tag.is_empty() {
+            let rem = std::mem::take(&mut pending_tag);
+            if in_think {
+                reasoning_text.push_str(&rem);
+                on_delta(&rem, true);
+            } else {
+                content_text.push_str(&rem);
+                on_delta(&rem, false);
+            }
+        }
+
+        let decode_s = t_dec.elapsed().as_secs_f64();
+        stats.generated_tokens = generated.len();
+        stats.decode_ms = decode_s * 1e3;
+        stats.decode_tok_s = (generated.len() as f64) / decode_s.max(1e-9);
+        stats.mean_accept_per_spec_step = 1.0;
+        stats.mean_tokens_per_step = 1.0;
+        Ok((finish_reason, reasoning_text, content_text, stats))
     }
 }
