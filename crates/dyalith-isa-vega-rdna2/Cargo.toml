@@ -1,0 +1,10 @@
+[package]
+name = "dyalith-isa-vega-rdna2"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Pure-Rust AMD Vega 20 / GCN 5 (gfx906: Instinct MI50/MI60/Radeon VII, Wave64) & RDNA 2 (gfx1030: RX 6800/6900 XT/W6800, Wave32) AMDGPU ISA assembler, AMDHSA V3 ELF64 emitter, static waitcnt auditor, and LLM inference kernel suite (0 external crates)"
+
+[dependencies]

@@ -33,6 +33,7 @@ use dyalith_formats::safetensors::SafeTensorsSet;
 
 use super::{ActiveStagingDma, PendingPromo, RankCtx};
 use super::super::constants::{
+    ds4_vocab_shard,
     CTRL_COMP_POS_OFF, CTRL_EMBED_OFF, CTRL_MKV_OFF, CTRL_PRE_OFF, CTRL_SLOT_TBL_OFF, DSPARK_BLOCK,
     DSPARK_MARKOV_RANK, EXACT_MOE_MAX_M, HC_MULT, HIDDEN_DIM, MAX_BATCH_M, N_ROUTED_EXPERTS, VOCAB_SIZE,
 };
@@ -257,7 +258,8 @@ impl RankCtx {
             self.push_rms_f32(head_m, self.sc.sub_f32, self.final_norm, self.sc.norm_f16, HIDDEN_DIM as u32, true);
         }
 
-        let v_loc = (VOCAB_SIZE / self.tp) as u32;
+        let (_, v_loc_u) = ds4_vocab_shard(self.rank, self.tp);
+        let v_loc = v_loc_u as u32;
         self.push_bf16(head_m, self.sc.norm_f16, self.head_w, self.sc.head_logits, v_loc, HIDDEN_DIM as u32, 1.0, 0.0, true);
         Ok((head_m, v_loc, t_hd))
     }
@@ -290,8 +292,8 @@ impl RankCtx {
             ablate_scale,
             Some(tm),
         )?;
-        let v_loc_u = v_loc as usize;
-        let v_base = (self.rank * v_loc_u) as u32;
+        let (v_start_u, v_loc_u) = ds4_vocab_shard(self.rank, self.tp);
+        let v_base = v_start_u as u32;
 
         if sampling.is_greedy() {
             self.push_argmax(head_m, self.sc.head_logits, self.ar_out_va, v_loc, v_loc, true);
@@ -509,14 +511,9 @@ impl RankCtx {
                 // Single-row exact fallback (`129 KB/GPU` ONLY for the rejected/tail node!)
                 let mi = fb_row as usize;
                 let row_va = self.sc.head_logits + (mi * v_loc_u * 4) as u64;
-                self.dev.dma_copy(self.ar_out_va, row_va, v_loc_u * 4)?;
-                let t_ar2 = Instant::now();
-                self.hub.all_gather_f32(self.rank, v_loc_u);
-                self.allreduce_us += t_ar2.elapsed().as_secs_f64() * 1e6;
+                self.gather_vocab_logits_row(row_va, &mut row_logits)?;
                 if self.rank == 0 {
                     let ht = hybrid_tree_rank0.expect("Rank 0 must provide HybridDraftTree");
-                    let flat = self.read_ar_in_f32(self.tp * v_loc_u);
-                    row_logits.copy_from_slice(&flat[..VOCAB_SIZE]);
                     if fb_kind == 2 {
                         next_tok_r0 = sample_from_tail_logits(&row_logits, sampling, fb_tail_floor, rng);
                         done = true;
@@ -550,23 +547,16 @@ impl RankCtx {
             } else {
                 self.cmd.exec(&mut self.dev)?;
             }
-            self.dev.dma_copy(self.ar_out_va, self.sc.head_logits, head_m * v_loc_u * 4)?;
-            let t_ar = Instant::now();
-            self.hub.all_gather_f32(self.rank, head_m * v_loc_u);
-            self.allreduce_us += t_ar.elapsed().as_secs_f64() * 1e6;
+            let v_stride = self.gather_vocab_logits_batch(self.sc.head_logits, head_m)?;
             if self.rank == 0 {
                 let ht = hybrid_tree_rank0.expect("Rank 0 must provide HybridDraftTree");
-                let flat = self.read_ar_in_f32(self.tp * head_m * v_loc_u);
+                let flat = self.read_ar_in_f32(self.tp * head_m * v_stride);
                 let mut ext_hist = compact_penalty_history(history, sampling, head_m);
                 let mut row_logits = vec![0.0f32; VOCAB_SIZE];
                 let mut cur = 0usize;
                 win_nodes_r0.push(0);
                 loop {
-                    for r in 0..self.tp {
-                        let s_off = (r * head_m + cur) * v_loc_u;
-                        row_logits[r * v_loc_u..(r + 1) * v_loc_u]
-                            .copy_from_slice(&flat[s_off..s_off + v_loc_u]);
-                    }
+                    Self::unpack_gathered_vocab_row(flat, head_m, cur, v_stride, self.tp, &mut row_logits);
                     let target_p = build_target_distribution(&mut row_logits, sampling, &ext_hist);
                     let (acc_child, bonus_tok, mut outs) = if self.univer_enabled {
                         verify_node_children_univer(&target_p, ht, cur, 0, rng)
@@ -657,8 +647,8 @@ impl RankCtx {
         let (_hm, v_loc, _t_hd) = run_res?;
 
         // Reuse `push_vocab_shard_topk64_lse` (`528 B/row/shard`, `qids_va`) for exact `log P(target_id)`!
-        let v_loc_u = v_loc as usize;
-        let v_base = (self.rank * v_loc_u) as u32;
+        let (v_start_u, _v_loc_u) = ds4_vocab_shard(self.rank, self.tp);
+        let v_base = v_start_u as u32;
         self.write_sys_ctrl(CTRL_MKV_OFF, u32_bytes(&target_ids[..head_m]));
         let qids_va = self.sys_ctrl_va(CTRL_MKV_OFF);
         self.push_vocab_shard_topk64_lse(
@@ -793,7 +783,7 @@ impl RankCtx {
             } else {
                 self.cmd.exec(&mut self.dev)?;
             }
-            let v_base = (self.rank * v_loc as usize) as u32;
+            let v_base = ds4_vocab_shard(self.rank, self.tp).0 as u32;
             self.last_verify_top4.clear();
             let mut out = Vec::with_capacity(head_m);
             if self.token_recycle_enabled {
@@ -848,11 +838,7 @@ impl RankCtx {
             } else {
                 self.cmd.exec(&mut self.dev)?;
             }
-            let v_loc_u = v_loc as usize;
-            self.dev.dma_copy(self.ar_out_va, self.sc.head_logits, head_m * v_loc_u * 4)?;
-            let t_ar = Instant::now();
-            self.hub.all_gather_f32(self.rank, head_m * v_loc_u);
-            self.allreduce_us += t_ar.elapsed().as_secs_f64() * 1e6;
+            let v_stride = self.gather_vocab_logits_batch(self.sc.head_logits, head_m)?;
             let (drafts, _) = coupled.unwrap();
             let req_seed = sampling.seed.unwrap_or(0);
             if self.rank == 0 {
@@ -861,13 +847,9 @@ impl RankCtx {
                 let mut next_tok = 0u32;
                 let mut rejected = false;
                 {
-                    let flat = self.read_ar_in_f32(self.tp * head_m * v_loc_u);
+                    let flat = self.read_ar_in_f32(self.tp * head_m * v_stride);
                     for mi in 0..head_m {
-                        for r in 0..self.tp {
-                            let s_off = (r * head_m + mi) * v_loc_u;
-                            row_logits[r * v_loc_u..(r + 1) * v_loc_u]
-                                .copy_from_slice(&flat[s_off..s_off + v_loc_u]);
-                        }
+                        Self::unpack_gathered_vocab_row(flat, head_m, mi, v_stride, self.tp, &mut row_logits);
                         let tok_pos = start_pos + mi;
                         if mi < drafts.len() {
                             match ds4_zero_entropy_verify_step(
@@ -914,8 +896,8 @@ impl RankCtx {
             // PR #32 Pillar 1: Zero-Bias GPU Vocab-Shard `Top-64 + LogSumExp` (`528 B/row/shard`, 245× less PCIe,
             // 0 `history.to_vec()` clone, single-row `all_gather_f32` fallback ONLY on rare uncertified tail draws!).
             self.last_verify_top4.clear();
-            let v_loc_u = v_loc as usize;
-            let v_base = (self.rank * v_loc_u) as u32;
+            let (v_start_u, v_loc_u) = ds4_vocab_shard(self.rank, self.tp);
+            let v_base = v_start_u as u32;
             let qids_va = if let Some((drafts, _)) = coupled {
                 let mut qids = vec![u32::MAX; head_m];
                 for mi in 0..head_m {
@@ -1057,13 +1039,8 @@ impl RankCtx {
                     // Rare single-row exact fallback (`129 KB/GPU` instead of `776 KB/GPU`!):
                     let mi = fb_row as usize;
                     let row_va = self.sc.head_logits + (mi * v_loc_u * 4) as u64;
-                    self.dev.dma_copy(self.ar_out_va, row_va, v_loc_u * 4)?;
-                    let t_ar2 = Instant::now();
-                    self.hub.all_gather_f32(self.rank, v_loc_u);
-                    self.allreduce_us += t_ar2.elapsed().as_secs_f64() * 1e6;
+                    self.gather_vocab_logits_row(row_va, &mut row_logits)?;
                     if self.rank == 0 {
-                        let flat = self.read_ar_in_f32(self.tp * v_loc_u);
-                        row_logits.copy_from_slice(&flat[..VOCAB_SIZE]);
                         if mi < drafts.len() {
                             let target_p = build_target_distribution(&mut row_logits, sampling, &[]);
                             let fallback_pm;
@@ -1135,13 +1112,8 @@ impl RankCtx {
                 }
                 let mi = fb_row as usize;
                 let row_va = self.sc.head_logits + (mi * v_loc_u * 4) as u64;
-                self.dev.dma_copy(self.ar_out_va, row_va, v_loc_u * 4)?;
-                let t_ar2 = Instant::now();
-                self.hub.all_gather_f32(self.rank, v_loc_u);
-                self.allreduce_us += t_ar2.elapsed().as_secs_f64() * 1e6;
+                self.gather_vocab_logits_row(row_va, &mut row_logits)?;
                 if self.rank == 0 {
-                    let flat = self.read_ar_in_f32(self.tp * v_loc_u);
-                    row_logits.copy_from_slice(&flat[..VOCAB_SIZE]);
                     sampled[mi] = if let Some(floor) = fb_tail {
                         sample_from_tail_logits(&row_logits, sampling, floor, rng)
                     } else {
@@ -1171,11 +1143,7 @@ impl RankCtx {
             } else {
                 self.cmd.exec(&mut self.dev)?;
             }
-            let v_loc_u = v_loc as usize;
-            self.dev.dma_copy(self.ar_out_va, self.sc.head_logits, head_m * v_loc_u * 4)?;
-            let t_ar = Instant::now();
-            self.hub.all_gather_f32(self.rank, head_m * v_loc_u);
-            self.allreduce_us += t_ar.elapsed().as_secs_f64() * 1e6;
+            let v_stride = self.gather_vocab_logits_batch(self.sc.head_logits, head_m)?;
 
             if let Some((drafts, draft_dists)) = coupled {
                 // Track 9 (`arXiv:2612.25280`): Deterministic Zero-Entropy Gumbel-max coupled verification
@@ -1194,13 +1162,9 @@ impl RankCtx {
                         let mut next_tok = 0u32;
                         let mut rejected = false;
                         {
-                            let flat = self.read_ar_in_f32(self.tp * head_m * v_loc_u);
+                            let flat = self.read_ar_in_f32(self.tp * head_m * v_stride);
                             for mi in 0..head_m {
-                                for r in 0..self.tp {
-                                    let s_off = (r * head_m + mi) * v_loc_u;
-                                    row_logits[r * v_loc_u..(r + 1) * v_loc_u]
-                                        .copy_from_slice(&flat[s_off..s_off + v_loc_u]);
-                                }
+                                Self::unpack_gathered_vocab_row(flat, head_m, mi, v_stride, self.tp, &mut row_logits);
                                 let tok_pos = start_pos + mi;
                                 if mi < drafts.len() {
                                     match ds4_zero_entropy_verify_step(
@@ -1245,18 +1209,14 @@ impl RankCtx {
                     return Ok((Vec::new(), Some((acc_n, nt))));
                 }
                 if self.rank == 0 {
-                    let flat = self.read_ar_in_f32(self.tp * head_m * v_loc_u);
+                    let flat = self.read_ar_in_f32(self.tp * head_m * v_stride);
                     let mut ext_hist = compact_penalty_history(history, sampling, head_m);
                     let mut row_logits = vec![0.0f32; VOCAB_SIZE];
                     let mut accepted_drafts = 0usize;
                     let mut next_tok = 0u32;
                     let mut rejected = false;
                     for mi in 0..head_m {
-                        for r in 0..self.tp {
-                            let s_off = (r * head_m + mi) * v_loc_u;
-                            row_logits[r * v_loc_u..(r + 1) * v_loc_u]
-                                .copy_from_slice(&flat[s_off..s_off + v_loc_u]);
-                        }
+                        Self::unpack_gathered_vocab_row(flat, head_m, mi, v_stride, self.tp, &mut row_logits);
                         let target_p = build_target_distribution(&mut row_logits, sampling, &ext_hist);
                         if mi < drafts.len() {
                             let fallback_pm;
@@ -1298,7 +1258,7 @@ impl RankCtx {
             }
 
             if self.rank == 0 {
-                let flat = self.read_ar_in_f32(self.tp * head_m * v_loc_u);
+                let flat = self.read_ar_in_f32(self.tp * head_m * v_stride);
                 let mut sampled = Vec::with_capacity(head_m);
                 let mut ext_hist = compact_penalty_history(history, sampling, head_m);
                 let mut row_logits = vec![0.0f32; VOCAB_SIZE];
@@ -1306,11 +1266,7 @@ impl RankCtx {
                     if mi > 0 && mi < input_ids.len() && sampling.has_penalties() {
                         ext_hist.push(input_ids[mi]);
                     }
-                    for r in 0..self.tp {
-                        let s_off = (r * head_m + mi) * v_loc_u;
-                        row_logits[r * v_loc_u..(r + 1) * v_loc_u]
-                            .copy_from_slice(&flat[s_off..s_off + v_loc_u]);
-                    }
+                    Self::unpack_gathered_vocab_row(flat, head_m, mi, v_stride, self.tp, &mut row_logits);
                     if let Some((ref q_spec, ref q_state, ref q_tok)) = self.active_quarantine {
                         dyalith_shield::apply_quarantine_logit_mask(
                             &mut row_logits,
@@ -1454,15 +1410,15 @@ impl RankCtx {
             self.cmd.push(&k_hp, ((HIDDEN_DIM / 256) as u32, m as u16, 1), p, true);
             self.push_rms_f32(m, self.sc.sub_f32, self.final_norm, self.sc.norm_f16, HIDDEN_DIM as u32, true);
         }
-        let v_loc = (VOCAB_SIZE / self.tp) as u32;
-        let v_loc_u = v_loc as usize;
+        let (v_start_u, v_loc_u) = ds4_vocab_shard(self.rank, self.tp);
+        let v_loc = v_loc_u as u32;
         self.push_bf16(m, self.sc.norm_f16, self.head_w, self.sc.head_logits, v_loc, HIDDEN_DIM as u32, 1.0, 0.0, true);
 
         let all_greedy = slot_samplings.iter().all(|s| s.is_greedy());
         let flat_preds = if all_greedy {
             self.push_argmax(m, self.sc.head_logits, self.ar_out_va, v_loc, v_loc, true);
             self.cmd.exec(&mut self.dev)?;
-            let v_base = (self.rank * v_loc_u) as u32;
+            let v_base = v_start_u as u32;
             let pairs: Vec<(f32, u32)> = unsafe {
                 let p = self.dev.buf(self.ar_out_id).cpu_ptr as *const u32;
                 (0..m).map(|mi| (f32::from_bits(*p.add(mi * 4)), *p.add(mi * 4 + 1))).collect()
@@ -1476,12 +1432,9 @@ impl RankCtx {
         } else {
             // Exact per-slot stochastic/mixed sampling over gathered `[m, VOCAB_SIZE]` logits on Rank 0!
             self.cmd.exec(&mut self.dev)?;
-            self.dev.dma_copy(self.ar_out_va, self.sc.head_logits, m * v_loc_u * 4)?;
-            let t_ar = Instant::now();
-            self.hub.all_gather_f32(self.rank, m * v_loc_u);
-            self.allreduce_us += t_ar.elapsed().as_secs_f64() * 1e6;
+            let v_stride = self.gather_vocab_logits_batch(self.sc.head_logits, m)?;
             if self.rank == 0 {
-                let flat = self.read_ar_in_f32(self.tp * m * v_loc_u);
+                let flat = self.read_ar_in_f32(self.tp * m * v_stride);
                 let mut row_logits = vec![0.0f32; VOCAB_SIZE];
                 let mut sampled = vec![0u32; m];
                 for (b, sl) in cb.slices.iter().enumerate() {
@@ -1492,11 +1445,7 @@ impl RankCtx {
                         if local_mi > 0 && samp.has_penalties() {
                             ext_hist.push(flat_input_ids[mi]);
                         }
-                        for r in 0..self.tp {
-                            let s_off = (r * m + mi) * v_loc_u;
-                            row_logits[r * v_loc_u..(r + 1) * v_loc_u]
-                                .copy_from_slice(&flat[s_off..s_off + v_loc_u]);
-                        }
+                        Self::unpack_gathered_vocab_row(flat, m, mi, v_stride, self.tp, &mut row_logits);
                         sampled[mi] = sample_from_logits(&mut row_logits, samp, &ext_hist, slot_rngs[b]);
                     }
                 }
@@ -1683,19 +1632,16 @@ impl RankCtx {
             self.cmd.push(&k_hp, ((HIDDEN_DIM / 256) as u32, m as u16, 1), p, true);
             self.push_rms_f32(m, self.sc.sub_f32, self.final_norm, self.sc.norm_f16, HIDDEN_DIM as u32, true);
         }
-        let v_loc = (VOCAB_SIZE / self.tp) as u32;
-        let v_loc_u = v_loc as usize;
+        let (_, v_loc_u) = ds4_vocab_shard(self.rank, self.tp);
+        let v_loc = v_loc_u as u32;
         self.push_bf16(m, self.sc.norm_f16, self.head_w, self.sc.head_logits, v_loc, HIDDEN_DIM as u32, 1.0, 0.0, true);
         self.cmd.exec(&mut self.dev)?;
-        self.dev.dma_copy(self.ar_out_va, self.sc.head_logits, m * v_loc_u * 4)?;
-        let t_ar = Instant::now();
-        self.hub.all_gather_f32(self.rank, m * v_loc_u);
-        self.allreduce_us += t_ar.elapsed().as_secs_f64() * 1e6;
+        let v_stride = self.gather_vocab_logits_batch(self.sc.head_logits, m)?;
 
         let n_slots = cb.slices.len();
         let mut rank0_outcomes: Vec<Vec<TreeEdgeOutcome>> = vec![Vec::new(); n_slots];
         if self.rank == 0 {
-            let flat = self.read_ar_in_f32(self.tp * m * v_loc_u);
+            let flat = self.read_ar_in_f32(self.tp * m * v_stride);
             let mut row_logits = vec![0.0f32; VOCAB_SIZE];
             let mut bcast = vec![0u32; n_slots * 2];
             for (b, sl) in cb.slices.iter().enumerate() {
@@ -1704,11 +1650,7 @@ impl RankCtx {
                 let mut ext_hist = compact_penalty_history(slot_histories[b], samp, sl.m_rows);
                 if is_pf {
                     let mi = sl.row_off + sl.m_rows - 1;
-                    for r in 0..self.tp {
-                        let s_off = (r * m + mi) * v_loc_u;
-                        row_logits[r * v_loc_u..(r + 1) * v_loc_u]
-                            .copy_from_slice(&flat[s_off..s_off + v_loc_u]);
-                    }
+                    Self::unpack_gathered_vocab_row(flat, m, mi, v_stride, self.tp, &mut row_logits);
                     let tok = sample_from_logits(&mut row_logits, samp, &ext_hist, slot_rngs[b]);
                     bcast[b * 2] = 0;
                     bcast[b * 2 + 1] = tok;
@@ -1720,11 +1662,7 @@ impl RankCtx {
                 let is_coupled_slot = !draft_dists.is_empty() && !samp.is_greedy();
                 for (k, &dt) in drafts.iter().enumerate() {
                     let mi = sl.row_off + k;
-                    for r in 0..self.tp {
-                        let s_off = (r * m + mi) * v_loc_u;
-                        row_logits[r * v_loc_u..(r + 1) * v_loc_u]
-                            .copy_from_slice(&flat[s_off..s_off + v_loc_u]);
-                    }
+                    Self::unpack_gathered_vocab_row(flat, m, mi, v_stride, self.tp, &mut row_logits);
                     if is_coupled_slot && k < draft_dists.len() {
                         let p_dist = build_target_distribution(&mut row_logits, samp, &ext_hist);
                         let (hit, rej_tok) = coupled_verify_step(dt, &draft_dists[k], &p_dist, slot_rngs[b]);
@@ -1769,11 +1707,7 @@ impl RankCtx {
                 }
                 if !rejected {
                     let mi = sl.row_off + drafts.len();
-                    for r in 0..self.tp {
-                        let s_off = (r * m + mi) * v_loc_u;
-                        row_logits[r * v_loc_u..(r + 1) * v_loc_u]
-                            .copy_from_slice(&flat[s_off..s_off + v_loc_u]);
-                    }
+                    Self::unpack_gathered_vocab_row(flat, m, mi, v_stride, self.tp, &mut row_logits);
                     next_tok = sample_from_logits(&mut row_logits, samp, &ext_hist, slot_rngs[b]);
                 }
                 bcast[b * 2] = acc as u32;
@@ -1883,9 +1817,9 @@ impl RankCtx {
         };
         let m_draft = b_cnt * DSPARK_BLOCK;
         let row_b = HIDDEN_DIM * 2;
-        let v_loc = (VOCAB_SIZE / self.tp) as u32;
-        let v_loc_u = v_loc as usize;
-        let v_base = (self.rank * v_loc_u) as u32;
+        let (v_start_u, v_loc_u) = ds4_vocab_shard(self.rank, self.tp);
+        let v_loc = v_loc_u as u32;
+        let v_base = v_start_u as u32;
 
         // 1. Pack `[cur_tok_b, NOISE, NOISE, NOISE, NOISE]` for each slot `b` into ONE shared `m_draft` batch!
         let mut emb_bf16 = vec![0u8; m_draft * row_b];
@@ -2019,11 +1953,8 @@ impl RankCtx {
                         (*p, *p.add(1), f32::from_bits(*p.add(2)))
                     };
                     if fb_flag != 0 || fb_need != 0 {
-                        self.dev.dma_copy(self.ar_out_va, logit_row_va, v_loc_u * 4)?;
-                        self.hub.all_gather_f32(self.rank, v_loc_u);
+                        self.gather_vocab_logits_row(logit_row_va, &mut row_logits)?;
                         if self.rank == 0 {
-                            let flat = self.read_ar_in_f32(self.tp * v_loc_u);
-                            row_logits.copy_from_slice(&flat[..VOCAB_SIZE]);
                             let q = build_draft_distribution(&mut row_logits, 1.0, sampling, &draft_hist);
                             let g = sample_from_sparse_dist(&q, slot_rngs[b]);
                             let tp_p = q.prob_of(g).max(q.top1_prob * 0.5);
@@ -2041,11 +1972,8 @@ impl RankCtx {
                     (g_id, t_p)
                 } else {
                     self.cmd.exec(&mut self.dev)?;
-                    self.dev.dma_copy(self.ar_out_va, logit_row_va, v_loc_u * 4)?;
-                    self.hub.all_gather_f32(self.rank, v_loc_u);
+                    self.gather_vocab_logits_row(logit_row_va, &mut row_logits)?;
                     if self.rank == 0 {
-                        let flat = self.read_ar_in_f32(self.tp * v_loc_u);
-                        row_logits.copy_from_slice(&flat[..VOCAB_SIZE]);
                         let q = build_draft_distribution(&mut row_logits, 1.0, sampling, &draft_hist);
                         let g = sample_from_sparse_dist(&q, slot_rngs[b]);
                         let tp_p = q.prob_of(g).max(q.top1_prob * 0.5);
@@ -2217,8 +2145,9 @@ impl RankCtx {
             (ds.final_norm, ds.markov_head_w)
         };
         let row_b = HIDDEN_DIM * 2;
-        let v_loc = (VOCAB_SIZE / self.tp) as u32;
-        let v_base = (self.rank * v_loc as usize) as u32;
+        let (v_start_u, v_loc_u) = ds4_vocab_shard(self.rank, self.tp);
+        let v_loc = v_loc_u as u32;
+        let v_base = v_start_u as u32;
 
         let mut drafts = Vec::with_capacity(max_d);
         let mut rounds_used: u8 = 0;
@@ -2429,8 +2358,8 @@ impl RankCtx {
             (ds.final_norm, ds.markov_head_w)
         };
         let row_b = HIDDEN_DIM * 2;
-        let v_loc = (VOCAB_SIZE / self.tp) as u32;
-        let v_loc_u = v_loc as usize;
+        let (v_start_u, v_loc_u) = ds4_vocab_shard(self.rank, self.tp);
+        let v_loc = v_loc_u as u32;
 
         let use_zero_entropy = self.turbo_flags.zero_entropy
             && !sampling.has_penalties()
@@ -2443,7 +2372,7 @@ impl RankCtx {
             && !sampling.has_penalties()
             && sampling.temperature > 1e-6;
         let eff_draft_temp = (sampling.temperature * coupled_draft_temp.clamp(0.05, 2.0)).max(1e-4);
-        let v_base = (self.rank * v_loc_u) as u32;
+        let v_base = v_start_u as u32;
 
         let mut drafts = Vec::with_capacity(max_d);
         let mut draft_dists = Vec::with_capacity(if self.rank == 0 { max_d } else { 0 });
@@ -2591,14 +2520,8 @@ impl RankCtx {
                         (*p, *p.add(1), f32::from_bits(*p.add(2)))
                     };
                     if fb_flag != 0 || fb_need != 0 {
-                        self.dev.dma_copy(self.ar_out_va, logit_row_va, v_loc_u * 4)?;
-                        self.hub.all_gather_f32(self.rank, v_loc_u);
+                        self.gather_vocab_logits_row(logit_row_va, &mut row_logits)?;
                         if self.rank == 0 {
-                            if row_logits.len() < VOCAB_SIZE {
-                                row_logits.resize(VOCAB_SIZE, 0.0);
-                            }
-                            let flat = self.read_ar_in_f32(self.tp * v_loc_u);
-                            row_logits.copy_from_slice(&flat[..VOCAB_SIZE]);
                             let q = build_draft_distribution(&mut row_logits, coupled_draft_temp, sampling, &draft_hist);
                             let g = sample_from_sparse_dist(&q, draft_rng);
                             let tp_p = q.prob_of(g).max(q.top1_prob * 0.5);
@@ -2630,14 +2553,9 @@ impl RankCtx {
                     continue;
                 }
                 self.cmd.exec(&mut self.dev)?;
-                self.dev.dma_copy(self.ar_out_va, logit_row_va, v_loc_u * 4)?;
-                let t_ar = Instant::now();
-                self.hub.all_gather_f32(self.rank, v_loc_u);
-                self.allreduce_us += t_ar.elapsed().as_secs_f64() * 1e6;
+                self.gather_vocab_logits_row(logit_row_va, &mut row_logits)?;
 
                 if self.rank == 0 {
-                    let flat = self.read_ar_in_f32(self.tp * v_loc_u);
-                    row_logits.copy_from_slice(&flat[..VOCAB_SIZE]);
                     let (gid, tok_p) = if use_zero_entropy {
                         let req_seed = sampling.seed.unwrap_or(0);
                         let tok_pos = pos + 1 + drafts.len();
@@ -2781,9 +2699,9 @@ impl RankCtx {
         row_logits: &mut Vec<f32>,
         weights: &SafeTensorsSet,
     ) -> Result<Option<SparseDist>, String> {
-        let v_loc = (VOCAB_SIZE / self.tp) as u32;
-        let v_loc_u = v_loc as usize;
-        let v_base = (self.rank * v_loc_u) as u32;
+        let (v_start_u, v_loc_u) = ds4_vocab_shard(self.rank, self.tp);
+        let v_loc = v_loc_u as u32;
+        let v_base = v_start_u as u32;
         let d_clamped = depth.min(DSPARK_BLOCK - 1);
         let u_row_va = self.sc.head_logits + (d_clamped * v_loc_u * 4) as u64;
         let scratch_va = self.sc.head_logits + (DSPARK_BLOCK * v_loc_u * 4) as u64;
@@ -2850,16 +2768,8 @@ impl RankCtx {
             self.hub.broadcast_from_rank0(self.rank, 4);
             let fb_flag = unsafe { *(self.dev.buf(self.ar_in_id).cpu_ptr as *const u32) };
             if fb_flag != 0 {
-                self.dev.dma_copy(self.ar_out_va, scratch_va, v_loc_u * 4)?;
-                let t_ar2 = Instant::now();
-                self.hub.all_gather_f32(self.rank, v_loc_u);
-                self.allreduce_us += t_ar2.elapsed().as_secs_f64() * 1e6;
+                self.gather_vocab_logits_row(scratch_va, row_logits)?;
                 if self.rank == 0 {
-                    if row_logits.len() < VOCAB_SIZE {
-                        row_logits.resize(VOCAB_SIZE, 0.0);
-                    }
-                    let flat = self.read_ar_in_f32(self.tp * v_loc_u);
-                    row_logits.copy_from_slice(&flat[..VOCAB_SIZE]);
                     dist_r0 = Some(build_draft_distribution(row_logits, eff_scale, eff_samp, draft_hist));
                 }
             }
@@ -2867,16 +2777,8 @@ impl RankCtx {
         }
 
         self.cmd.exec(&mut self.dev)?;
-        self.dev.dma_copy(self.ar_out_va, scratch_va, v_loc_u * 4)?;
-        let t_ar = Instant::now();
-        self.hub.all_gather_f32(self.rank, v_loc_u);
-        self.allreduce_us += t_ar.elapsed().as_secs_f64() * 1e6;
+        self.gather_vocab_logits_row(scratch_va, row_logits)?;
         if self.rank == 0 {
-            if row_logits.len() < VOCAB_SIZE {
-                row_logits.resize(VOCAB_SIZE, 0.0);
-            }
-            let flat = self.read_ar_in_f32(self.tp * v_loc_u);
-            row_logits.copy_from_slice(&flat[..VOCAB_SIZE]);
             Ok(Some(build_draft_distribution(row_logits, eff_scale, eff_samp, draft_hist)))
         } else {
             Ok(None)
@@ -2920,9 +2822,9 @@ impl RankCtx {
             return Ok(one.map(|d| vec![d]));
         }
         debug_assert!(n_p <= 8);
-        let v_loc = (VOCAB_SIZE / self.tp) as u32;
-        let v_loc_u = v_loc as usize;
-        let v_base = (self.rank * v_loc_u) as u32;
+        let (v_start_u, v_loc_u) = ds4_vocab_shard(self.rank, self.tp);
+        let v_loc = v_loc_u as u32;
+        let v_base = v_start_u as u32;
         let d_clamped = depth.min(DSPARK_BLOCK - 1);
         let u_row_va = self.sc.head_logits + (d_clamped * v_loc_u * 4) as u64;
         let scratch_base_va = self.sc.head_logits + (DSPARK_BLOCK * v_loc_u * 4) as u64;
@@ -3009,16 +2911,8 @@ impl RankCtx {
                         continue;
                     }
                     let row_va = scratch_base_va + (i * v_loc_u * 4) as u64;
-                    self.dev.dma_copy(self.ar_out_va, row_va, v_loc_u * 4)?;
-                    let t_ar2 = Instant::now();
-                    self.hub.all_gather_f32(self.rank, v_loc_u);
-                    self.allreduce_us += t_ar2.elapsed().as_secs_f64() * 1e6;
+                    self.gather_vocab_logits_row(row_va, row_logits)?;
                     if self.rank == 0 {
-                        if row_logits.len() < VOCAB_SIZE {
-                            row_logits.resize(VOCAB_SIZE, 0.0);
-                        }
-                        let flat = self.read_ar_in_f32(self.tp * v_loc_u);
-                        row_logits.copy_from_slice(&flat[..VOCAB_SIZE]);
                         dists_r0[i] = Some(build_draft_distribution(row_logits, eff_scale, eff_samp, draft_hist));
                     }
                 }
@@ -3031,22 +2925,15 @@ impl RankCtx {
         }
 
         self.cmd.exec(&mut self.dev)?;
-        self.dev.dma_copy(self.ar_out_va, scratch_base_va, n_p * v_loc_u * 4)?;
-        let t_ar = Instant::now();
-        self.hub.all_gather_f32(self.rank, n_p * v_loc_u);
-        self.allreduce_us += t_ar.elapsed().as_secs_f64() * 1e6;
+        let v_stride = self.gather_vocab_logits_batch(scratch_base_va, n_p)?;
         if self.rank == 0 {
             if row_logits.len() < VOCAB_SIZE {
                 row_logits.resize(VOCAB_SIZE, 0.0);
             }
-            let flat = self.read_ar_in_f32(self.tp * n_p * v_loc_u);
+            let flat = self.read_ar_in_f32(self.tp * n_p * v_stride);
             let mut out = Vec::with_capacity(n_p);
             for i in 0..n_p {
-                for r in 0..self.tp {
-                    let s_off = (r * n_p + i) * v_loc_u;
-                    row_logits[r * v_loc_u..(r + 1) * v_loc_u]
-                        .copy_from_slice(&flat[s_off..s_off + v_loc_u]);
-                }
+                Self::unpack_gathered_vocab_row(flat, n_p, i, v_stride, self.tp, row_logits);
                 out.push(build_draft_distribution(row_logits, eff_scale, eff_samp, draft_hist));
             }
             Ok(Some(out))
@@ -3078,7 +2965,7 @@ impl RankCtx {
         let Some(ref ds) = self.dspark else { return Ok(()); };
         let fnorm = ds.final_norm;
         let row_b = HIDDEN_DIM * 2;
-        let v_loc = (VOCAB_SIZE / self.tp) as u32;
+        let v_loc = ds4_vocab_shard(self.rank, self.tp).1 as u32;
         let m_round = DSPARK_BLOCK;
 
         let mut emb_bf16 = vec![0u8; m_round * row_b];
@@ -3174,7 +3061,7 @@ impl RankCtx {
             (ds.final_norm, ds.markov_head_w)
         };
         let row_b = HIDDEN_DIM * 2;
-        let v_loc = (VOCAB_SIZE / self.tp) as u32;
+        let v_loc = ds4_vocab_shard(self.rank, self.tp).1 as u32;
         let m_round = DSPARK_BLOCK;
 
         // 1. Check PR #45 Pillar 2 (`SwiftSpec`) pipelined async pre-fire (`U_0..U_4` already computing in parallel!)
@@ -3532,8 +3419,9 @@ impl RankCtx {
             (ds.final_norm, ds.markov_head_w)
         };
         let row_b = HIDDEN_DIM * 2;
-        let v_loc = (VOCAB_SIZE / self.tp) as u32;
-        let v_base = (self.rank * v_loc as usize) as u32;
+        let (v_start_u, v_loc_u) = ds4_vocab_shard(self.rank, self.tp);
+        let v_loc = v_loc_u as u32;
+        let v_base = v_start_u as u32;
 
         let mut br_ids = Vec::with_capacity(prefix_len + 2);
         br_ids.push(cur_tok);

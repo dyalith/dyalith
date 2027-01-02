@@ -24,6 +24,7 @@ use crate::server::{
     check_bearer_auth, install_graceful_shutdown_handlers, parse_http_request,
     resolve_cors_origin, shutdown_requested, HttpRequest,
 };
+use crate::telemetry::ServerTelemetry;
 use crate::tool_stream_parser::{
     format_qwen35_chat_history, json_val_to_string, ParsedStreamEvent, ParsedToolCall,
     QwenChatMessage, ToolStreamParser,
@@ -183,11 +184,22 @@ fn sample_logits(logits: &[f32], sp: &SamplingParams, rng: &mut SimpleRng) -> u3
     probs[0].0 as u32
 }
 
+struct PascalServerMeta {
+    engine_name: String,
+    backend_tag: String,
+    arch_tag: &'static str,
+    arch_desc: String,
+    allreduce_label: &'static str,
+    model_id: String,
+    max_seq: usize,
+    kv_mode: &'static str,
+    kv_compression: f64,
+    telemetry: ServerTelemetry,
+}
+
 struct PascalServerState {
     dev: VoltaDevice,
     engine: Sm6xQwen35Engine,
-    model_id: String,
-    arch_desc: String,
 }
 
 fn parse_openai_messages(msg_arr: &[JsonVal]) -> (Option<String>, Vec<QwenChatMessage>) {
@@ -293,6 +305,7 @@ fn parse_sampling(v: &JsonVal, defaults: &SamplingParams) -> SamplingParams {
 fn handle_connection(
     mut stream: TcpStream,
     state: Arc<Mutex<PascalServerState>>,
+    meta: Arc<PascalServerMeta>,
     cfg: Arc<MayaConfig>,
 ) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
@@ -306,32 +319,60 @@ fn handle_connection(
         write_http_json(&mut stream, 200, "OK", &cors, "{}");
         return;
     }
-    if !check_bearer_auth(&cfg, &req) {
+    if req.path != "/health" && req.path != "/api/metrics" && !check_bearer_auth(&cfg, &req) {
         write_http_error(&mut stream, 401, "Unauthorized", &cors, "invalid or missing API key");
         return;
     }
 
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/health") => {
-            let st = state.lock().unwrap_or_else(|e| e.into_inner());
-            let kv_plan = st.engine.kv_plan();
+            let t = meta.telemetry.snapshot();
             let body = format!(
-                "{{\"status\":\"ok\",\"backend\":\"pascal-{}\",\"gpu\":{},\"model\":{},\"max_seq\":{},\"kv_mode\":{},\"kv_compression\":{:.2}}}",
-                st.engine.target().arch_tag(),
-                json_quote(&st.arch_desc),
-                json_quote(&st.model_id),
-                st.engine.max_seq(),
-                json_quote(kv_plan.effective_mode.as_str()),
-                kv_plan.compression_ratio,
+                "{{\"status\":\"ok\",\"engine\":{},\"backend\":{},\"gpu\":{},\"arch\":{},\"tp\":1,\"allreduce\":{},\"model\":{},\"max_context\":{},\"max_seq\":{},\"kv_mode\":{},\"kv_compression\":{:.2},\"engine_ready\":true,\"zero_cuda\":true,\"uptime_sec\":{:.1}}}",
+                json_quote(&meta.engine_name),
+                json_quote(&meta.backend_tag),
+                json_quote(&meta.arch_desc),
+                json_quote(meta.arch_tag),
+                json_quote(meta.allreduce_label),
+                json_quote(&meta.model_id),
+                meta.max_seq,
+                meta.max_seq,
+                json_quote(meta.kv_mode),
+                meta.kv_compression,
+                t.uptime_sec,
+            );
+            write_http_json(&mut stream, 200, "OK", &cors, &body);
+        }
+        ("GET", "/api/metrics") => {
+            let t = meta.telemetry.snapshot();
+            let body = format!(
+                "{{\"engine\":{},\"model\":{},\"arch\":{},\"tp\":1,\"allreduce\":{},\"max_context\":{},\"max_seq\":{},\"kv_mode\":{},\"kv_compression\":{:.2},\"engine_ready\":true,\"zero_cuda\":true,\"uptime_sec\":{:.1},\"active_requests\":{},\"total_requests\":{},\"requests_total\":{},\"total_tokens_generated\":{},\"last_decode_tok_s\":{:.2},\"last_prefill_tok_s\":{:.2},\"last_prompt_tokens\":{},\"last_completion_tokens\":{},\"prefix_cache_hits\":0,\"cached_tokens_total\":0,\"tool_calls_total\":{}}}",
+                json_quote(&meta.engine_name),
+                json_quote(&meta.model_id),
+                json_quote(meta.arch_tag),
+                json_quote(meta.allreduce_label),
+                meta.max_seq,
+                meta.max_seq,
+                json_quote(meta.kv_mode),
+                meta.kv_compression,
+                t.uptime_sec,
+                t.active_requests,
+                t.total_requests,
+                t.total_requests,
+                t.total_tokens_generated,
+                t.last_decode_tok_s,
+                t.last_prefill_tok_s,
+                t.last_prompt_tokens,
+                t.last_completion_tokens,
+                t.tool_calls_total,
             );
             write_http_json(&mut stream, 200, "OK", &cors, &body);
         }
         ("GET", "/v1/models") => {
-            let st = state.lock().unwrap_or_else(|e| e.into_inner());
             let body = format!(
                 "{{\"object\":\"list\",\"data\":[{{\"id\":{},\"object\":\"model\",\"owned_by\":\"dyalith-pascal\",\"max_context\":{}}}]}}",
-                json_quote(&st.model_id),
-                st.engine.max_seq(),
+                json_quote(&meta.model_id),
+                meta.max_seq,
             );
             write_http_json(&mut stream, 200, "OK", &cors, &body);
         }
@@ -368,9 +409,10 @@ fn handle_connection(
             let req_id = format!("chatcmpl-pascal-{}", PASCAL_REQ_ID.fetch_add(1, Ordering::Relaxed));
             let created = unix_ts();
             let mut rng = SimpleRng::new(sp.seed.unwrap_or(created));
+            let _active_guard = meta.telemetry.begin_request();
 
             let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
-            let model_id = st.model_id.clone();
+            let model_id = meta.model_id.clone();
             let prompt_toks = st.engine.tokenizer.encode(&prompt);
             let max_seq = st.engine.max_seq();
             if prompt_toks.is_empty() || prompt_toks.len() >= max_seq {
@@ -383,7 +425,7 @@ fn handle_connection(
                 );
                 return;
             }
-            let PascalServerState { dev, engine, .. } = &mut *st;
+            let PascalServerState { dev, engine } = &mut *st;
             if let Err(e) = engine.reset_state(dev) {
                 write_http_error(&mut stream, 500, "Internal Server Error", &cors, &e);
                 return;
@@ -394,6 +436,7 @@ fn handle_connection(
             }
 
             let t0 = Instant::now();
+            let prefill_t0 = Instant::now();
             let mut pos = 0u32;
             let mut next_tok = 0u32;
             for (idx, &tid) in prompt_toks.iter().enumerate() {
@@ -418,6 +461,7 @@ fn handle_connection(
                 }
                 pos += 1;
             }
+            let prefill_s = prefill_t0.elapsed().as_secs_f64();
 
             let max_gen = sp.max_tokens.min(max_seq.saturating_sub(pos as usize));
             let mut gen_ids = Vec::with_capacity(max_gen);
@@ -429,6 +473,7 @@ fn handle_connection(
             let mut content_out = String::new();
             let mut reasoning_out = String::new();
             let mut tool_calls_out: Vec<ParsedToolCall> = Vec::new();
+            let decode_t0 = Instant::now();
 
             let mut handle_events = |stream: &mut TcpStream, evs: Vec<ParsedStreamEvent>| -> bool {
                 for ev in evs {
@@ -452,6 +497,7 @@ fn handle_connection(
                             }
                             ParsedStreamEvent::ToolCallDelta(tc) => {
                                 saw_tool_calls = true;
+                                meta.telemetry.add_tool_calls(1);
                                 if !is_chat {
                                     continue;
                                 }
@@ -481,6 +527,7 @@ fn handle_connection(
                             ParsedStreamEvent::ReasoningDelta(s) => reasoning_out.push_str(&s),
                             ParsedStreamEvent::ToolCallDelta(tc) => {
                                 saw_tool_calls = true;
+                                meta.telemetry.add_tool_calls(1);
                                 tool_calls_out.push(tc);
                             }
                         }
@@ -542,6 +589,15 @@ fn handle_connection(
                 }
                 pos += 1;
             }
+
+            let decode_s = decode_t0.elapsed().as_secs_f64();
+            meta.telemetry.record_generation(
+                prompt_toks.len(),
+                prompt_toks.len(),
+                gen_ids.len(),
+                prefill_s,
+                decode_s,
+            );
 
             if sse_write_err {
                 return;
@@ -687,14 +743,30 @@ pub fn run_qwen35_pascal_http_server(cfg: MayaConfig) -> Result<(), String> {
     listener
         .set_nonblocking(true)
         .map_err(|e| format!("set_nonblocking {bind_addr}: {e}"))?;
-    println!("  [READY] Listening on http://{bind_addr} (POST /v1/chat/completions, GET /v1/models, GET /health)");
+    println!("  [READY] Listening on http://{bind_addr} (POST /v1/chat/completions, GET /v1/models, GET /health, GET /api/metrics)");
 
-    let state = Arc::new(Mutex::new(PascalServerState {
-        dev,
-        engine,
-        model_id,
+    let arch_tag = engine.target().arch_tag();
+    let arch_compact = arch_tag.replace('_', "");
+    let kv_plan = engine.kv_plan();
+    let allreduce_label = match format!("{:?}", engine.allreduce_mode()).as_str() {
+        "ZeroAllReduceTp1" => "none(tp1)",
+        "PinnedHostAr" => "pinned_host_ar",
+        "P2pBar1" => "p2p_bar1",
+        _ => "unknown",
+    };
+    let meta = Arc::new(PascalServerMeta {
+        engine_name: format!("dyalith-pascal-{arch_compact}"),
+        backend_tag: format!("pascal-{arch_tag}"),
+        arch_tag,
         arch_desc,
-    }));
+        allreduce_label,
+        model_id,
+        max_seq: engine.max_seq(),
+        kv_mode: kv_plan.effective_mode.as_str(),
+        kv_compression: kv_plan.compression_ratio,
+        telemetry: ServerTelemetry::new(),
+    });
+    let state = Arc::new(Mutex::new(PascalServerState { dev, engine }));
     let cfg_arc = Arc::new(cfg);
 
     while !shutdown_requested() {
@@ -702,8 +774,9 @@ pub fn run_qwen35_pascal_http_server(cfg: MayaConfig) -> Result<(), String> {
             Ok((stream, _addr)) => {
                 let _ = stream.set_nonblocking(false);
                 let st_cl = Arc::clone(&state);
+                let meta_cl = Arc::clone(&meta);
                 let cfg_cl = Arc::clone(&cfg_arc);
-                let _ = thread::spawn(move || handle_connection(stream, st_cl, cfg_cl));
+                let _ = thread::spawn(move || handle_connection(stream, st_cl, meta_cl, cfg_cl));
             }
             Err(ref e) if e.kind() == ErrorKind::WouldBlock => {
                 thread::sleep(Duration::from_millis(20));

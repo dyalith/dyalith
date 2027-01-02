@@ -22,9 +22,11 @@ use dyalith_formats::safetensors::SafeTensorsSet;
 use crate::engram_par::lookup_engram_embed_f16_parallel;
 use super::{ExpertPoolKind, OwnedSocketCpuMoeGuard, RankCtx};
 use super::super::constants::{
-    AR_PING_STRIDE, CTRL_COMP_POS_OFF, DECODE_MAX_M, HC_MULT, HIDDEN_DIM, MAX_BATCH_M, MOE_INTER, N_HEADS,
-    N_INDEX_HEADS, N_ROUTED_EXPERTS, O_GROUPS, O_LORA_RANK, PF_MOE_MAX_BATCH, PF_MULTI_MAX_C,
-    PF_ROUTER_RW_DELTA, Q_LORA_RANK, ROUTER_SYSMEM_OFF, TOP_K, VOCAB_SIZE,
+    ds4_engram_max, ds4_engram_shard, ds4_group_shard, ds4_head_shard, ds4_index_head_shard,
+    ds4_sh_inter_shard, ds4_vocab_shard,
+    AR_PING_STRIDE, CTRL_COMP_POS_OFF, DECODE_MAX_M, HC_MULT, HIDDEN_DIM, MAX_BATCH_M, MOE_INTER,
+    N_INDEX_HEADS, N_ROUTED_EXPERTS, O_LORA_RANK, PF_MOE_MAX_BATCH, PF_MULTI_MAX_C,
+    PF_ROUTER_RW_DELTA, Q_LORA_RANK, ROUTER_SYSMEM_OFF, TOP_K,
 };
 use super::super::planners::{
     OBS23_WARM_DELTA_MIN_TOKENS, hc_split_chunk_bound, plan_tail_borrowed_prefill,
@@ -925,10 +927,13 @@ impl RankCtx {
         self.cmd.exec(&mut self.dev)?;
         if prof_pf { pf_embed_us += t_emb.elapsed().as_secs_f64() * 1e6; }
 
-        let h_loc = (N_HEADS / self.tp) as u32;
-        let g_loc = O_GROUPS / self.tp;
-        let sh_loc = (MOE_INTER / self.tp) as u32;
-        let ih_loc = (N_INDEX_HEADS / self.tp) as u32;
+        let (_, h_loc_u) = ds4_head_shard(self.rank, self.tp);
+        let (_, g_loc) = ds4_group_shard(self.rank, self.tp);
+        let (_, sh_loc_u) = ds4_sh_inter_shard(self.rank, self.tp);
+        let (_, ih_loc_u) = ds4_index_head_shard(self.rank, self.tp);
+        let h_loc = h_loc_u as u32;
+        let sh_loc = sh_loc_u as u32;
+        let ih_loc = ih_loc_u as u32;
         let e_loc = self.e_loc;
         let e_start = self.e_start as u32;
         let e_end = e_start + e_loc as u32;
@@ -1182,8 +1187,8 @@ impl RankCtx {
                 if let Some((e_idx, ewkv_w, ewkv_s, eqw, ekw)) = eng_meta {
                     let t_en = Instant::now();
                     let total_n = 5 * HIDDEN_DIM;
-                    let n_loc = (total_n / self.tp) as u32;
-                    let n_loc_u = n_loc as usize;
+                    let (_, n_loc_u) = ds4_engram_shard(self.rank, self.tp);
+                    let n_loc = n_loc_u as u32;
                     let pf_eng_o_bytes = ((c_len * n_loc_u * 2) + 4095) & !4095;
                     let pf_fout_cap = pf.max_c * HIDDEN_DIM * 4;
                     let can_pipe_eng = self.tp == 4
@@ -1369,12 +1374,44 @@ impl RankCtx {
                             self.push_fp8(me, self.sc.eng_in_f16, ewkv_w, ewkv_s, self.sc.q_f32, n_loc, (ENGRAM_HASH_COLS * ENGRAM_HEAD_DIM) as u32, 1.0, 0.0, true);
                             self.push_f32_to_bf16_pack(self.sc.q_f32, self.sc.o_f16, (me * n_loc_u / 4) as u32, true);
                             self.cmd.exec(&mut self.dev)?;
-                            self.dev.dma_copy(self.ar_out_va, self.sc.o_f16, me * n_loc_u * 2)?;
                             if self.tp == 1 {
+                                self.dev.dma_copy(self.ar_out_va, self.sc.o_f16, me * n_loc_u * 2)?;
                                 self.dev.dma_copy(pf_my, self.ar_out_va, me * total_n * 2)?;
-                            } else {
+                            } else if total_n % self.tp == 0 {
+                                self.dev.dma_copy(self.ar_out_va, self.sc.o_f16, me * n_loc_u * 2)?;
                                 self.hub.all_gather_transpose_bf16_parallel(self.rank, me, n_loc_u, &self.cpu_pool);
                                 self.dev.dma_copy(pf_my, self.ar_in_va, me * total_n * 2)?;
+                            } else {
+                                // Uneven 64-aligned Engram `wkv` shard (e.g. `TP=3` -> `[8576, 8512, 8512]`).
+                                let eng_max = ds4_engram_max(self.tp);
+                                self.push_copy_2d_u32(
+                                    self.sc.o_f16,
+                                    self.ar_out_va,
+                                    n_loc / 2,
+                                    (eng_max / 2) as u32,
+                                    n_loc / 2,
+                                    me as u32,
+                                    true,
+                                );
+                                self.cmd.exec(&mut self.dev)?;
+                                self.hub.all_gather_f32(self.rank, me * (eng_max / 2));
+                                let flat_u16 = unsafe {
+                                    std::slice::from_raw_parts(
+                                        self.dev.buf(self.ar_in_id).cpu_ptr as *const u16,
+                                        self.tp * me * eng_max,
+                                    )
+                                };
+                                let mut reord = vec![0u16; me * total_n];
+                                for r in 0..self.tp {
+                                    let (r_start, r_len) = ds4_engram_shard(r, self.tp);
+                                    for mi in 0..me {
+                                        let s_off = (r * me + mi) * eng_max;
+                                        let d_off = mi * total_n + r_start;
+                                        reord[d_off..d_off + r_len]
+                                            .copy_from_slice(&flat_u16[s_off..s_off + r_len]);
+                                    }
+                                }
+                                upload_vram_chunked(&mut self.dev, self.stg_id, pf_my, u16_bytes(&reord))?;
                             }
                             self.push_bf16_to_f32_unpack(pf_my, pf_fout, (me * total_n / 4) as u32, true);
                             let k_eng = self.kb.engram_gate_add.clone();
@@ -3602,7 +3639,9 @@ impl RankCtx {
         pu32(&mut p, HIDDEN_DIM as u32);
         self.cmd.push(&k_hp, ((HIDDEN_DIM / 256) as u32, 1, 1), p, true);
         self.push_rms_f32(1, self.sc.sub_f32, self.final_norm, self.sc.norm_f16, HIDDEN_DIM as u32, true);
-        let v_loc = (VOCAB_SIZE / self.tp) as u32;
+        let (v_start_u, v_loc_u) = ds4_vocab_shard(self.rank, self.tp);
+        let v_loc = v_loc_u as u32;
+        let v_base = v_start_u as u32;
         self.push_bf16(1, self.sc.norm_f16, self.head_w, self.sc.head_logits, v_loc, HIDDEN_DIM as u32, 1.0, 0.0, true);
 
         let has_quarantine = self.active_quarantine.is_some();
@@ -3613,7 +3652,6 @@ impl RankCtx {
                 let ptr = self.dev.buf(self.ar_out_id).cpu_ptr as *const u32;
                 (f32::from_bits(*ptr), *ptr.add(1), f32::from_bits(*ptr.add(2)), *ptr.add(3))
             };
-            let v_base = (self.rank * v_loc as usize) as u32;
             if self.token_recycle_enabled {
                 let (gid, top4, n_v) = self.hub.all_reduce_top4_from_top2(self.rank, bv, v_base + bi, sv, v_base + si);
                 if n_v > 0 {
@@ -3624,8 +3662,6 @@ impl RankCtx {
                 self.hub.all_reduce_argmax(self.rank, bv, v_base + bi).1
             }
         } else if self.gpu_sample && !has_quarantine && !sampling.has_penalties() && sampling.temperature > 1e-6 {
-            let v_loc_u = v_loc as usize;
-            let v_base = (self.rank * v_loc_u) as u32;
             self.push_vocab_shard_topk64_lse(
                 1,
                 self.sc.head_logits,
@@ -3671,14 +3707,12 @@ impl RankCtx {
             if fb_flag == 0 {
                 tok_fast
             } else {
-                self.dev.dma_copy(self.ar_out_va, self.sc.head_logits, v_loc_u * 4)?;
-                self.hub.all_gather_f32(self.rank, v_loc_u);
+                let mut row_logits = Vec::new();
+                self.gather_vocab_logits_row(self.sc.head_logits, &mut row_logits)?;
                 if self.rank == 0 {
-                    let flat = self.read_ar_in_f32(self.tp * v_loc_u);
                     let tid = if fb_mode == 2 {
-                        sample_from_tail_logits(&flat[..VOCAB_SIZE], sampling, tail_floor, rng)
+                        sample_from_tail_logits(&row_logits, sampling, tail_floor, rng)
                     } else {
-                        let mut row_logits = flat[..VOCAB_SIZE].to_vec();
                         let hist_tail = compact_penalty_history(history, sampling, 0);
                         sample_from_logits(&mut row_logits, sampling, &hist_tail, rng)
                     };
@@ -3689,12 +3723,9 @@ impl RankCtx {
             }
         } else {
             self.cmd.exec(&mut self.dev)?;
-            let v_loc_u = v_loc as usize;
-            self.dev.dma_copy(self.ar_out_va, self.sc.head_logits, v_loc_u * 4)?;
-            self.hub.all_gather_f32(self.rank, v_loc_u);
+            let mut row_logits = Vec::new();
+            self.gather_vocab_logits_row(self.sc.head_logits, &mut row_logits)?;
             if self.rank == 0 {
-                let flat = self.read_ar_in_f32(self.tp * v_loc_u);
-                let mut row_logits = flat[..VOCAB_SIZE].to_vec();
                 if let Some((ref q_spec, ref q_state, ref q_tok)) = self.active_quarantine {
                     dyalith_shield::apply_quarantine_logit_mask(
                         &mut row_logits,

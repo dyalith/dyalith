@@ -37,6 +37,7 @@ use std::thread::JoinHandle;
 use std::time::Instant;
 
 use dyalith_config::maya_config::SamplingParams;
+use dyalith_core::sharding::{split_deltanet_uneven, split_ffn_uneven, split_gqa_uneven};
 use dyalith_kv::kv_policy::{
     resolve_embd_mmap_policy, resolve_kv_cache_mode, EmbdMmapMode, KvCacheMode, ResolvedKvPlan,
 };
@@ -80,8 +81,7 @@ use dyalith_isa_sm70::qwen35moe_sm70::{
 use dyalith_runtime::multi_volta::{AllReduceHub, SpinBarrier};
 use dyalith_sampling::sampling::{build_target_distribution, sample_from_sparse_dist, Rng64};
 
-use crate::qwen35_engine::{gqa_kv_shard_spec, vocab_shard_range};
-use crate::qwen35_sm120_engine::build_partial_rope_tables;
+use crate::qwen35_engine::{build_partial_rope_tables, gqa_kv_shard_spec, vocab_shard_range};
 
 const AR_RING_SLOTS: usize = 8;
 const MAX_OPS_PER_CHUNK: usize = 880;
@@ -876,23 +876,29 @@ impl RankWorker {
         // 1. Upload audited Volta sm_70 kernels
         let kernels = upload_kernels_sm70(&mut dev, stg_id, tp, cfg.head_dim as u32)?;
 
-        // 2. Compute sharded local dimensions
+        // 2. Compute sharded local dimensions (supports even and uneven 32-aligned TP!)
         let has_dn = cfg.has_deltanet();
-        let h_k_local = if has_dn { cfg.ssm_group_count / tp } else { 0 };
-        let h_v_local = if has_dn { cfg.ssm_time_step_rank / tp } else { 0 };
+        let (_, h_k_local, _, h_v_local) = if has_dn {
+            split_deltanet_uneven(cfg.ssm_group_count, cfg.ssm_time_step_rank, rank, tp)
+        } else {
+            (0, 0, 0, 0)
+        };
         let ssm_inner_local = h_v_local * cfg.ssm_state_size;
         let conv_channels_local = 2 * h_k_local * cfg.ssm_state_size + ssm_inner_local;
-        let n_heads_local = cfg.n_heads / tp;
-        let (kv_head_start, n_kv_local, gqa_ratio_local) =
-            gqa_kv_shard_spec(cfg.n_heads, cfg.n_kv_heads, rank, tp);
+        let gqa_shard = split_gqa_uneven(cfg.n_heads, cfg.n_kv_heads, rank, tp);
+        let n_heads_local = gqa_shard.q_count;
+        let kv_head_start = gqa_shard.kv_start;
+        let n_kv_local = gqa_shard.kv_count;
+        let gqa_ratio_local = gqa_shard.gqa_ratio;
         let q_local = n_heads_local * cfg.head_dim;
-        let q_proj_local = if cfg.has_attn_gate { q_local * 2 } else { q_local };
+        let q_proj_mult = if cfg.has_attn_gate { 2 } else { 1 };
+        let q_proj_local = q_local * q_proj_mult;
         let kv_local = n_kv_local * cfg.head_dim;
-        let expert_ff_local = cfg.expert_ffn_dim / tp;
-        let shared_ff_local = if cfg.has_shared_expert {
-            cfg.shared_expert_ffn_dim / tp
+        let (_, expert_ff_local) = split_ffn_uneven(cfg.expert_ffn_dim, rank, tp);
+        let (sh_start, shared_ff_local) = if cfg.has_shared_expert {
+            split_ffn_uneven(cfg.shared_expert_ffn_dim, rank, tp)
         } else {
-            0
+            (0, 0)
         };
         let (v_start, v_end) = vocab_shard_range(cfg.vocab_size, rank, tp);
         let vocab_local = v_end - v_start;
@@ -1071,13 +1077,12 @@ impl RankWorker {
         } else {
             Vec::new()
         };
-        let q_row_start = rank * q_proj_local;
+        let q_row_start = gqa_shard.q_start * cfg.head_dim * q_proj_mult;
         let q_row_end = q_row_start + q_proj_local;
         let kv_row_start = kv_head_start * cfg.head_dim;
         let kv_row_end = kv_row_start + kv_local;
-        let wo_col_start = rank * q_local;
+        let wo_col_start = gqa_shard.q_start * cfg.head_dim;
         let wo_col_end = wo_col_start + q_local;
-        let sh_start = rank * shared_ff_local;
         let sh_end = sh_start + shared_ff_local;
 
         let total_cpus = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(8);

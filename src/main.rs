@@ -6,37 +6,29 @@
 //!   --gemm <cubin> [M N K it]   Run SpinorCoreLM 128x128x32 HMMA.884 GEMM cubin without libcuda/cuBLAS
 
 use std::env;
+#[cfg(feature = "nvidia-sm70")]
 use std::fs;
+#[cfg(feature = "nvidia-sm70")]
 use std::path::Path;
 
-use volta_tc_nocuda::ds4_bench::{run_ds4_suite, run_mla_ops_suite};
-use volta_tc_nocuda::ds4_layer0::run_layer0_verify;
-use volta_tc_nocuda::{build_ds4_sm70_cubin, build_spinor_sm70_cubin};
-use volta_tc_nocuda::cubin_elf::load_cubin_kernel;
-use volta_tc_nocuda::gemm_ns_sm70::{
-    build_streamk_schedule, emit_gemm_streamk_128x128x32_sm70, emit_scale_tiles_sm70,
-    STREAMK_NUM_CTAS,
-};
-use volta_tc_nocuda::gemm_sm70::{
-    choose_l2_swizzle_grid, emit_gemm_128x128x32_sm70, emit_gemm_128x128x32_sm70_cfg,
-    GeneratedKernel, SassGemmConfig, SassGemmMode,
-};
-use volta_tc_nocuda::gemm_v3_sm70::{choose_2d_swizzle_grid, emit_gemm_64x64warp_sm70, Warp64Tile};
-use volta_tc_nocuda::gemv_ternary_sm70::emit_ternary_gemv_sm70;
-use volta_tc_nocuda::pack_sm70::{
-    cpu_quantize_pack_dual, emit_absmean_reduce_sm70, emit_pack_f32_to_ternary2b_dual_sm70,
-};
-use volta_tc_nocuda::sass_hmma::emit_hmma_16x16x16_sm70;
-use volta_tc_nocuda::ternary_sm70::{
-    choose_ternary_grid, emit_ternary_gemm_128x128x32_sm70, emit_ternary_gemm_small_m_sm70,
-    pack_ternary_2bit_kn,
-};
-use volta_tc_nocuda::volta_dev::{enumerate_cards, VoltaDevice};
+#[allow(dead_code)]
+fn feature_disabled(flag: &str, feat: &str) -> Result<(), String> {
+    Err(format!(
+        "{flag} is not compiled into this binary; rebuild with `--features {feat}`"
+    ))
+}
 
-use dyalith_core::dtype::{f16_to_f32, f32_to_f16};
-
-fn run_probe(gpu: Option<usize>) -> Result<(), String> {
-    println!("=== Enumerating GPUs directly via /dev/nvidiactl (ZERO libcuda.so) ===");
+#[cfg(any(
+    feature = "nvidia-sm5x-sm6x",
+    feature = "nvidia-sm70",
+    feature = "nvidia-sm75",
+    feature = "nvidia-sm8x",
+    feature = "nvidia-sm89",
+    feature = "nvidia-sm120"
+))]
+fn run_probe_nvidia(gpu: Option<usize>) -> Result<(), String> {
+    use volta_tc_nocuda::volta_dev::{enumerate_cards, VoltaDevice};
+    println!("=== Enumerating NVIDIA GPUs directly via /dev/nvidiactl (ZERO libcuda.so) ===");
     for c in enumerate_cards()? {
         println!(
             "  /dev/nvidia{:<2} | PCI {:02x}:{:02x}.0 | id=0x{:04x} | {:5} MiB | {}",
@@ -51,9 +43,10 @@ fn run_probe(gpu: Option<usize>) -> Result<(), String> {
     let mut dev = VoltaDevice::open_any_with_maxwell(gpu)?;
     let (u_cls, g_cls, c_cls, d_cls) = dev.rm_classes();
     println!(
-        "[OK] Opened /dev/nvidia{} ({}) | driver=R{} | family={:?} | sm_version=0x{:x} sass=0x{:02x} SMs={} | dual_ce={} | classes: usermode=0x{:04X} gpfifo=0x{:04X} compute=0x{:04X} dma=0x{:04X}",
+        "[OK] Opened /dev/nvidia{} ({}) | {} MiB | driver=R{} | family={:?} | sm_version=0x{:x} sass=0x{:02x} SMs={} | dual_ce={} | classes: usermode=0x{:04X} gpfifo=0x{:04X} compute=0x{:04X} dma=0x{:04X}",
         dev.card.minor,
         dev.card.arch_label(),
+        dev.card.fb_mib,
         dev.driver_major(),
         dev.family(),
         dev.sm_version(),
@@ -125,7 +118,224 @@ fn run_probe(gpu: Option<usize>) -> Result<(), String> {
     Ok(())
 }
 
-fn run_hmma16(gpu: Option<usize>) -> Result<(), String> {
+#[cfg(any(feature = "amd-cdna", feature = "amd-vega-rdna2", feature = "amd-rdna"))]
+fn run_probe_amd() -> Result<(), String> {
+    #[cfg(feature = "verify")]
+    {
+        return volta_tc_nocuda::amd_live::run_amd_probe_cli();
+    }
+    #[cfg(not(feature = "verify"))]
+    {
+        let topo = dyalith_hal_amdkfd::topology::KfdTopology::discover_system()?;
+        let gpus = topo.gpu_nodes();
+        println!("=== Enumerating AMD GPUs directly via /dev/kfd (ZERO ROCm) ===");
+        for n in &gpus {
+            let arch = n.gfx_target_version.arch_tag().unwrap_or("unsupported");
+            let vram_gib = n.total_vram_bytes() as f64 / (1024.0 * 1024.0 * 1024.0);
+            println!(
+                "  node {} (gpu_id={}) | {} | {} | {:.2} GiB VRAM | {} CUs | wave={}",
+                n.node_id,
+                n.gpu_id,
+                n.device_name().unwrap_or(n.name.as_str()),
+                arch,
+                vram_gib,
+                n.cu_count(),
+                n.wave_front_size
+            );
+        }
+        println!("[OK] Found {} AMD GPU node(s) via /dev/kfd.", gpus.len());
+        Ok(())
+    }
+}
+
+fn run_probe_unified(gpu: Option<usize>) -> Result<(), String> {
+    let mut found_any = false;
+    #[cfg(any(
+        feature = "nvidia-sm5x-sm6x",
+        feature = "nvidia-sm70",
+        feature = "nvidia-sm75",
+        feature = "nvidia-sm8x",
+        feature = "nvidia-sm89",
+        feature = "nvidia-sm120"
+    ))]
+    if std::path::Path::new("/dev/nvidiactl").exists() {
+        let cards = volta_tc_nocuda::volta_dev::enumerate_cards()?;
+        if !cards.is_empty() {
+            found_any = true;
+            run_probe_nvidia(gpu)?;
+        }
+    }
+    #[cfg(not(any(
+        feature = "nvidia-sm5x-sm6x",
+        feature = "nvidia-sm70",
+        feature = "nvidia-sm75",
+        feature = "nvidia-sm8x",
+        feature = "nvidia-sm89",
+        feature = "nvidia-sm120"
+    )))]
+    let _ = gpu;
+
+    #[cfg(any(feature = "amd-cdna", feature = "amd-vega-rdna2", feature = "amd-rdna"))]
+    if std::path::Path::new("/dev/kfd").exists() {
+        let has_amd = dyalith_hal_amdkfd::topology::KfdTopology::discover_system()
+            .map(|t| !t.gpu_nodes().is_empty())
+            .unwrap_or(false);
+        if has_amd {
+            found_any = true;
+            run_probe_amd()?;
+        }
+    }
+
+    if !found_any {
+        println!("No supported NVIDIA (/dev/nvidiactl) or AMD (/dev/kfd) GPU detected.");
+    }
+    Ok(())
+}
+
+fn run_verify_unified(gpu: Option<usize>) -> Result<(), String> {
+    let mut ran_any = false;
+    #[cfg(any(
+        feature = "nvidia-sm5x-sm6x",
+        feature = "nvidia-sm70",
+        feature = "nvidia-sm75",
+        feature = "nvidia-sm8x",
+        feature = "nvidia-sm89",
+        feature = "nvidia-sm120"
+    ))]
+    if std::path::Path::new("/dev/nvidiactl").exists() {
+        if let Ok(cards) = volta_tc_nocuda::volta_dev::enumerate_cards() {
+            let mut did_maxwell = false;
+            let mut did_pascal = false;
+            let mut did_volta = false;
+            let mut did_turing = false;
+            let mut did_ampere = false;
+            let mut did_ada = false;
+            let mut did_blackwell = false;
+            for c in &cards {
+                if let Some(g) = gpu {
+                    if c.minor as usize != g && c.index != g {
+                        continue;
+                    }
+                }
+                if (c.is_maxwell_sm50() || c.is_maxwell_sm52()) && !did_maxwell {
+                    did_maxwell = true;
+                    ran_any = true;
+                    println!("Auto-detected GPU: /dev/nvidia{} ({}) -> backend: maxwell-verify", c.minor, c.arch_label());
+                    #[cfg(all(feature = "verify", feature = "nvidia-sm5x-sm6x"))]
+                    volta_tc_nocuda::pascal_verify::run_verify_maxwell(Some(c.minor as usize))?;
+                    #[cfg(not(all(feature = "verify", feature = "nvidia-sm5x-sm6x")))]
+                    feature_disabled("--verify (Maxwell)", "nvidia-sm5x-sm6x,verify")?;
+                } else if (c.is_pascal_sm60() || c.is_pascal_sm61()) && !did_pascal {
+                    did_pascal = true;
+                    ran_any = true;
+                    println!("Auto-detected GPU: /dev/nvidia{} ({}) -> backend: pascal-verify", c.minor, c.arch_label());
+                    #[cfg(all(feature = "verify", feature = "nvidia-sm5x-sm6x"))]
+                    volta_tc_nocuda::pascal_verify::run_verify_pascal(Some(c.minor as usize))?;
+                    #[cfg(not(all(feature = "verify", feature = "nvidia-sm5x-sm6x")))]
+                    feature_disabled("--verify (Pascal)", "nvidia-sm5x-sm6x,verify")?;
+                } else if c.is_volta() && !did_volta {
+                    did_volta = true;
+                    ran_any = true;
+                    println!("Auto-detected GPU: /dev/nvidia{} ({}) -> backend: volta-verify", c.minor, c.arch_label());
+                    #[cfg(all(feature = "verify", feature = "nvidia-sm70"))]
+                    volta_tc_nocuda::qwen35_verify::run_qwen35_sm70_kernel_verify(Some(c.minor as usize))?;
+                    #[cfg(not(all(feature = "verify", feature = "nvidia-sm70")))]
+                    feature_disabled("--verify (Volta)", "nvidia-sm70,verify")?;
+                } else if c.is_turing() && !did_turing {
+                    did_turing = true;
+                    ran_any = true;
+                    println!("Auto-detected GPU: /dev/nvidia{} ({}) -> backend: turing-verify", c.minor, c.arch_label());
+                    #[cfg(all(feature = "verify", feature = "nvidia-sm75"))]
+                    volta_tc_nocuda::turing_verify::run_verify_turing(Some(c.minor as usize))?;
+                    #[cfg(not(all(feature = "verify", feature = "nvidia-sm75")))]
+                    feature_disabled("--verify (Turing)", "nvidia-sm75,verify")?;
+                } else if c.is_ampere() && !did_ampere {
+                    did_ampere = true;
+                    ran_any = true;
+                    println!("Auto-detected GPU: /dev/nvidia{} ({}) -> backend: ampere-verify", c.minor, c.arch_label());
+                    #[cfg(all(feature = "verify", feature = "nvidia-sm8x"))]
+                    volta_tc_nocuda::ampere_verify::run_verify_ampere(Some(c.minor as usize))?;
+                    #[cfg(not(all(feature = "verify", feature = "nvidia-sm8x")))]
+                    feature_disabled("--verify (Ampere)", "nvidia-sm8x,verify")?;
+                } else if c.is_ada() && !did_ada {
+                    did_ada = true;
+                    ran_any = true;
+                    println!("Auto-detected GPU: /dev/nvidia{} ({}) -> backend: ada-verify", c.minor, c.arch_label());
+                    #[cfg(all(feature = "verify", feature = "nvidia-sm89"))]
+                    volta_tc_nocuda::ada_verify::run_verify_ada(Some(c.minor as usize))?;
+                    #[cfg(not(all(feature = "verify", feature = "nvidia-sm89")))]
+                    feature_disabled("--verify (Ada)", "nvidia-sm89,verify")?;
+                } else if c.is_blackwell() && !did_blackwell {
+                    did_blackwell = true;
+                    ran_any = true;
+                    println!("Auto-detected GPU: /dev/nvidia{} ({}) -> backend: blackwell-sm120-verify", c.minor, c.arch_label());
+                    #[cfg(all(feature = "verify", feature = "nvidia-sm120"))]
+                    volta_tc_nocuda::sm120_bench::run_sm120_ops_suite(Some(c.minor as usize), 5)?;
+                    #[cfg(not(all(feature = "verify", feature = "nvidia-sm120")))]
+                    feature_disabled("--verify (Blackwell)", "nvidia-sm120,verify")?;
+                }
+            }
+        }
+    }
+    #[cfg(not(any(
+        feature = "nvidia-sm5x-sm6x",
+        feature = "nvidia-sm70",
+        feature = "nvidia-sm75",
+        feature = "nvidia-sm8x",
+        feature = "nvidia-sm89",
+        feature = "nvidia-sm120"
+    )))]
+    let _ = gpu;
+
+    #[cfg(any(feature = "amd-cdna", feature = "amd-vega-rdna2", feature = "amd-rdna"))]
+    if std::path::Path::new("/dev/kfd").exists() {
+        if let Ok(topo) = dyalith_hal_amdkfd::topology::KfdTopology::discover_system() {
+            let gpus = topo.gpu_nodes();
+            if let Some(first) = gpus.first() {
+                ran_any = true;
+                let arch = first.gfx_target_version.arch_tag().unwrap_or("unknown");
+                println!("Auto-detected GPU: /dev/kfd node {} ({}) -> backend: amd-live-smoke", first.node_id, arch);
+                #[cfg(feature = "verify")]
+                volta_tc_nocuda::amd_live::run_amd_live_smoke_cli()?;
+                #[cfg(not(feature = "verify"))]
+                feature_disabled("--verify (AMD)", "amd,verify")?;
+            }
+        }
+    }
+
+    if !ran_any {
+        println!("No supported NVIDIA (/dev/nvidiactl) or AMD (/dev/kfd) GPU detected for --verify.");
+    }
+    Ok(())
+}
+
+#[cfg(feature = "nvidia-sm70")]
+mod sm70_cli {
+    use super::*;
+    use volta_tc_nocuda::build_spinor_sm70_cubin;
+    use volta_tc_nocuda::cubin_elf::load_cubin_kernel;
+    use volta_tc_nocuda::gemm_ns_sm70::{
+        build_streamk_schedule, emit_gemm_streamk_128x128x32_sm70, emit_scale_tiles_sm70,
+        STREAMK_NUM_CTAS,
+    };
+    use volta_tc_nocuda::gemm_sm70::{
+        choose_l2_swizzle_grid, emit_gemm_128x128x32_sm70, emit_gemm_128x128x32_sm70_cfg,
+        GeneratedKernel, SassGemmConfig, SassGemmMode,
+    };
+    use volta_tc_nocuda::gemm_v3_sm70::{choose_2d_swizzle_grid, emit_gemm_64x64warp_sm70, Warp64Tile};
+    use volta_tc_nocuda::gemv_ternary_sm70::emit_ternary_gemv_sm70;
+    use volta_tc_nocuda::pack_sm70::{
+        cpu_quantize_pack_dual, emit_absmean_reduce_sm70, emit_pack_f32_to_ternary2b_dual_sm70,
+    };
+    use volta_tc_nocuda::sass_hmma::emit_hmma_16x16x16_sm70;
+    use volta_tc_nocuda::ternary_sm70::{
+        choose_ternary_grid, emit_ternary_gemm_128x128x32_sm70, emit_ternary_gemm_small_m_sm70,
+        pack_ternary_2bit_kn,
+    };
+    use volta_tc_nocuda::volta_dev::VoltaDevice;
+    use dyalith_core::dtype::{f16_to_f32, f32_to_f16};
+
+pub fn run_hmma16(gpu: Option<usize>) -> Result<(), String> {
     let mut dev = VoltaDevice::open(gpu)?;
     println!(
         "=== Mode 1: Pure-Rust Volta sm_70 HMMA.884 16x16x16 Tensor Core Matmul (0% CUDA, 0% ptxas) ==="
@@ -426,7 +636,7 @@ fn run_gemm_on_dev(
     Ok(tflops)
 }
 
-fn run_gemm(gpu: Option<usize>, cubin_path: &str, func_name: &str, m: u32, n: u32, k: u32, iters: usize) -> Result<(), String> {
+pub(super) fn run_gemm(gpu: Option<usize>, cubin_path: &str, func_name: &str, m: u32, n: u32, k: u32, iters: usize) -> Result<(), String> {
     let mut dev = VoltaDevice::open(gpu)?;
     println!(
         "=== Mode 2: Full HMMA.884 Tensor Core GEMM on /dev/nvidia{} ({}) (ZERO libcuda/cuBLAS) ===",
@@ -437,7 +647,7 @@ fn run_gemm(gpu: Option<usize>, cubin_path: &str, func_name: &str, m: u32, n: u3
     Ok(())
 }
 
-fn run_suite_v2(gpu: Option<usize>, cubin_path: &str, iters: usize) -> Result<(), String> {
+pub(super) fn run_suite_v2(gpu: Option<usize>, cubin_path: &str, iters: usize) -> Result<(), String> {
     let mut dev = VoltaDevice::open(gpu)?;
     println!(
         "=== Step 0 Suite: wmma_v2.cubin on /dev/nvidia{} ({}) [PERF_BOOST=MAX, ZERO libcuda/cuBLAS] ===",
@@ -721,7 +931,7 @@ fn run_sass_case(
     Ok(tflops)
 }
 
-fn run_sass_suite(gpu: Option<usize>, iters: usize, cfg: SassGemmConfig) -> Result<(), String> {
+pub(super) fn run_sass_suite(gpu: Option<usize>, iters: usize, cfg: SassGemmConfig) -> Result<(), String> {
     let mut dev = VoltaDevice::open(gpu)?;
     println!(
         "=== Step 1 V2: Pure-Rust Native sm_70 SASS HMMA.884 GEMM on /dev/nvidia{} ({}) [hs={}, yld={}] ===",
@@ -764,7 +974,7 @@ fn run_sass_suite(gpu: Option<usize>, iters: usize, cfg: SassGemmConfig) -> Resu
     Ok(())
 }
 
-fn run_sass_one(gpu: Option<usize>, mode_str: &str, m: u32, n: u32, k: u32, iters: usize, cfg: SassGemmConfig) -> Result<(), String> {
+pub(super) fn run_sass_one(gpu: Option<usize>, mode_str: &str, m: u32, n: u32, k: u32, iters: usize, cfg: SassGemmConfig) -> Result<(), String> {
     let mode = match mode_str {
         "nt" | "NT" => SassGemmMode::Nt,
         "nn" | "NN" => SassGemmMode::Nn,
@@ -998,7 +1208,7 @@ fn run_v3_case(
     Ok(tflops)
 }
 
-fn run_sass_v3_suite(gpu: Option<usize>, tile_sel: &str, max_swiz: u8, hmma_stall: u8, iters: usize) -> Result<(), String> {
+pub(super) fn run_sass_v3_suite(gpu: Option<usize>, tile_sel: &str, max_swiz: u8, hmma_stall: u8, iters: usize) -> Result<(), String> {
     let mut dev = VoltaDevice::open(gpu)?;
     println!(
         "=== Step 1 V3: cuBLAS-Class 64x64 Warp-Tile sm_70 SASS HMMA.884 on /dev/nvidia{} ({}) [tile={}, maxG={}, hs={}] ===",
@@ -1052,7 +1262,7 @@ fn run_sass_v3_suite(gpu: Option<usize>, tile_sel: &str, max_swiz: u8, hmma_stal
     Ok(())
 }
 
-fn run_sass_v3_one(gpu: Option<usize>, tile_str: &str, mode_str: &str, max_swiz: u8, hmma_stall: u8, m: u32, n: u32, k: u32, iters: usize) -> Result<(), String> {
+pub(super) fn run_sass_v3_one(gpu: Option<usize>, tile_str: &str, mode_str: &str, max_swiz: u8, hmma_stall: u8, m: u32, n: u32, k: u32, iters: usize) -> Result<(), String> {
     let tile = match tile_str {
         "128x128" => Warp64Tile::Tile128x128,
         "128x256" => Warp64Tile::Tile128x256,
@@ -1281,7 +1491,7 @@ fn run_ternary_case(
     Ok(tflops)
 }
 
-fn run_ternary_suite(gpu: Option<usize>, max_swiz: u8, hmma_stall: u8, iters: usize) -> Result<(), String> {
+pub(super) fn run_ternary_suite(gpu: Option<usize>, max_swiz: u8, hmma_stall: u8, iters: usize) -> Result<(), String> {
     let mut dev = VoltaDevice::open(gpu)?;
     println!(
         "=== Step 2: Pure-Rust Fused 2-Bit Ternary ({{-1,0,+1}}) -> sm_70 HMMA.884 on /dev/nvidia{} ({}) ===",
@@ -1343,7 +1553,7 @@ fn upload_kernel(dev: &mut VoltaDevice, stg: usize, d_code: usize, kern: &Genera
     Ok(code_va)
 }
 
-fn run_export_cubin(out_path: &str) -> Result<(), String> {
+pub(super) fn run_export_cubin(out_path: &str) -> Result<(), String> {
     let cubin = build_spinor_sm70_cubin();
     fs::write(out_path, &cubin).map_err(|e| format!("write {out_path}: {e}"))?;
     println!(
@@ -1357,7 +1567,7 @@ fn run_export_cubin(out_path: &str) -> Result<(), String> {
 // Step 3.2: GPU Absmean Reduce + Dual-Direction FP32 -> 2-Bit Ternary Packer
 // =============================================================================
 
-fn run_pack_suite(gpu: Option<usize>, iters: usize) -> Result<(), String> {
+pub(super) fn run_pack_suite(gpu: Option<usize>, iters: usize) -> Result<(), String> {
     let mut dev = VoltaDevice::open(gpu)?;
     println!(
         "=== Step 3.2: Pure-Rust GPU Absmean + Dual-Direction FP32 -> 2-Bit Ternary Packer on /dev/nvidia{} ({}) ===",
@@ -1816,7 +2026,7 @@ fn run_ns_case(
     Ok(eff_tflops)
 }
 
-fn run_ns_suite(gpu: Option<usize>, iters: usize) -> Result<(), String> {
+pub(super) fn run_ns_suite(gpu: Option<usize>, iters: usize) -> Result<(), String> {
     let mut dev = VoltaDevice::open(gpu)?;
     println!(
         "=== Step 3.3: Hybrid Stream-K + Symmetric X@X^T FP16 HMMA.884 on /dev/nvidia{} ({}) ===",
@@ -2014,7 +2224,7 @@ fn run_gemv_case(
     Ok(avg_us)
 }
 
-fn run_gemv_suite(gpu: Option<usize>, iters: usize) -> Result<(), String> {
+pub(super) fn run_gemv_suite(gpu: Option<usize>, iters: usize) -> Result<(), String> {
     let mut dev = VoltaDevice::open(gpu)?;
     println!(
         "=== Step 4: Pure-Rust 2-Bit Ternary GEMV (M = 1, 2, 4, 8) on /dev/nvidia{} ({}) ===",
@@ -2051,7 +2261,7 @@ fn run_gemv_suite(gpu: Option<usize>, iters: usize) -> Result<(), String> {
     Ok(())
 }
 
-fn dump_ternary(kind: &str, out_path: &str) -> Result<(), String> {
+pub(super) fn dump_ternary(kind: &str, out_path: &str) -> Result<(), String> {
     let k = match kind {
         "128" => emit_ternary_gemm_128x128x32_sm70(2, 2),
         "16" => emit_ternary_gemm_small_m_sm70(16, 2),
@@ -2071,7 +2281,7 @@ fn dump_ternary(kind: &str, out_path: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn dump_sass_v3(tile_str: &str, mode_str: &str, out_path: &str) -> Result<(), String> {
+pub(super) fn dump_sass_v3(tile_str: &str, mode_str: &str, out_path: &str) -> Result<(), String> {
     let tile = match tile_str {
         "128x128" => Warp64Tile::Tile128x128,
         "128x256" => Warp64Tile::Tile128x256,
@@ -2096,7 +2306,7 @@ fn dump_sass_v3(tile_str: &str, mode_str: &str, out_path: &str) -> Result<(), St
     Ok(())
 }
 
-fn dump_sass(mode_str: &str, out_path: &str) -> Result<(), String> {
+pub(crate) fn run_dump_sass(mode_str: &str, out_path: &str) -> Result<(), String> {
     let mode = match mode_str {
         "nt" | "NT" => SassGemmMode::Nt,
         "nn" | "NN" => SassGemmMode::Nn,
@@ -2115,6 +2325,7 @@ fn dump_sass(mode_str: &str, out_path: &str) -> Result<(), String> {
     );
     Ok(())
 }
+} // mod sm70_cli
 
 fn main() {
     use volta_tc_nocuda::maya_config::{
@@ -2142,6 +2353,17 @@ fn main() {
                 "  --audit-sass-sm86            Run static Ampere GA102..107 sm_86 (RTX 3090/A6000/A40) SASS verifier\n",
                 "  --audit-sass-sm89            Run static Ada Lovelace sm_89 SASS verifier (zero CUDA/nvdisasm)\n",
                 "  --audit-sass-sm120           Run static Blackwell sm_120a SASS verifier (zero CUDA/nvdisasm)\n",
+                "  --audit-hal-amdkfd           Run offline AMD zero-ROCm HAL / AQL / AMDHSA ELF64 verifier\n",
+                "  --audit-isa-gfx906           Run static AMD Vega 20 (gfx906, Wave64) AMDGPU ISA verifier\n",
+                "  --audit-isa-gfx90a           Run static AMD CDNA 2 (gfx90a, Wave64) AMDGPU ISA verifier\n",
+                "  --audit-isa-gfx942           Run static AMD CDNA 3 (gfx942, Wave64) AMDGPU ISA verifier\n",
+                "  --audit-isa-gfx950           Run static AMD CDNA 4 (gfx950, Wave64, 160 KiB LDS) AMDGPU ISA verifier\n",
+                "  --audit-isa-gfx1030          Run static AMD RDNA 2 (gfx1030, Wave32) AMDGPU ISA verifier\n",
+                "  --audit-isa-gfx1100          Run static AMD RDNA 3 (gfx1100/gfx1151) Wave32 ISA verifier\n",
+                "  --audit-isa-gfx1200          Run static AMD RDNA 4 (gfx1200/gfx1201) Wave32 ISA verifier\n",
+                "  --audit-amd                  Run umbrella AMD zero-ROCm HAL + all 7 ISA audits (gfx906/90a/942/950/1030/1100/1200)\n",
+                "  --amd-probe                  Probe live /dev/kfd topology, ABI version, and zero-ROCm /proc/self/maps proof\n",
+                "  --amd-live-smoke             Run live zero-ROCm /dev/kfd execution of 6 smoke kernels + bandwidth micro-timing\n",
                 "  --verify-maxwell             Run live-silicon Maxwell sm_50/sm_52 verification & BW bench\n",
                 "  --verify-pascal              Run live-silicon Pascal sm_60/sm_61 verification & BW bench\n",
                 "  --verify-ampere              Run Ampere sm_80/sm_86 audit + live-silicon verification suite\n",
@@ -2157,7 +2379,8 @@ fn main() {
                 "  --verify-ds4-turbo           Run pure-CPU Track 9 DeepSeek-V4.1-Flash Turbo verification gates\n",
                 "  --mtp-pruned-vocab <N>       Optional pruned MTP draft vocab size (0 = full 129280 vocab)\n",
                 "  --dense-gqa <PATH>           Run multi-GPU TP Dense GQA (Qwen3 / Qwen2.5 / Llama-3 / Mistral) on Volta sm_70\n",
-                "  --probe                      Enumerate GPUs directly via /dev/nvidiactl\n",
+                "  --probe                      Auto-detect and probe all installed NVIDIA & AMD GPUs (0 CUDA, 0 ROCm)\n",
+                "  --verify                     Auto-detect installed GPUs and run matching live verification suite(s)\n",
                 "  --print-systemd-unit         Print a ready-to-install systemd --user unit\n",
                 "  --export-cubin <PATH>        Emit standalone sm_70 ELF64 .cubin (zero ptxas)\n",
                 "  --export-ds4-cubin <PATH>    Emit DeepSeek-V4.1 sm_70 .cubin (zero ptxas)\n",
@@ -2189,7 +2412,7 @@ fn main() {
         std::process::exit(0);
     }
     let mut gpu: Option<usize> = None;
-    let mut mode = "hmma16".to_string();
+    let mut mode = "probe".to_string();
     let mut cubin = String::new();
     let mut func = "gemm_f16_nn_v2_sm70".to_string();
     let mut dump_mode = "nt".to_string();
@@ -2204,6 +2427,7 @@ fn main() {
     let mut max_swiz = 3u8;
 
     // Two-pass order-independent CLI parse (`--config` & `--preset` in Pass 1; ALL explicit Maya flags in Pass 2)!
+    #[cfg_attr(not(feature = "nvidia-sm70"), allow(unused_mut))]
     let (mut maya, config_path, preset_opt, dspark_explicit, model_dir_opt) =
         parse_maya_cli_two_pass(&args).unwrap_or_else(|e| {
             eprintln!("[ERROR] {e}");
@@ -2242,6 +2466,7 @@ fn main() {
                 gpu = Some(v.parse().expect("invalid --gpu"));
             }
             "--probe" => mode = "probe".into(),
+            "--verify" => mode = "verify".into(),
             "--hmma16" => mode = "hmma16".into(),
             "--gemm" => {
                 mode = "gemm".into();
@@ -2312,6 +2537,17 @@ fn main() {
             "--audit-sass-sm86" => mode = "audit-sass-sm86".into(),
             "--audit-sass-sm89" => mode = "audit-sass-sm89".into(),
             "--audit-sass-sm120" => mode = "audit-sass-sm120".into(),
+            "--audit-hal-amdkfd" => mode = "audit-hal-amdkfd".into(),
+            "--audit-isa-gfx906" => mode = "audit-isa-gfx906".into(),
+            "--audit-isa-gfx90a" => mode = "audit-isa-gfx90a".into(),
+            "--audit-isa-gfx942" => mode = "audit-isa-gfx942".into(),
+            "--audit-isa-gfx950" => mode = "audit-isa-gfx950".into(),
+            "--audit-isa-gfx1030" => mode = "audit-isa-gfx1030".into(),
+            "--audit-isa-gfx1100" => mode = "audit-isa-gfx1100".into(),
+            "--audit-isa-gfx1200" => mode = "audit-isa-gfx1200".into(),
+            "--audit-amd" => mode = "audit-amd".into(),
+            "--amd-probe" => mode = "amd-probe".into(),
+            "--amd-live-smoke" => mode = "amd-live-smoke".into(),
             "--verify-maxwell" => mode = "verify-maxwell".into(),
             "--verify-pascal" => mode = "verify-pascal".into(),
             "--verify-turing" => mode = "verify-turing".into(),
@@ -2489,179 +2725,173 @@ fn main() {
         println!("Saved MayaConfig JSON -> {sp}");
     }
 
-    let cfg = SassGemmConfig { hmma_stall, hmma_yield };
     let res = match mode.as_str() {
-        "probe" => run_probe(gpu),
-        "hmma16" => run_hmma16(gpu),
-        "gemm" => run_gemm(gpu, &cubin, &func, m, n, k, iters),
-        "suite-v2" => run_suite_v2(gpu, &cubin, iters),
-        "sass-suite" => run_sass_suite(gpu, iters, cfg),
-        "sass-v3" => run_sass_v3_suite(gpu, &tile_sel, max_swiz, hmma_stall, iters),
-        "v3-one" => run_sass_v3_one(gpu, &tile_sel, &dump_mode, max_swiz, hmma_stall, m, n, k, iters),
-        "ternary-suite" => run_ternary_suite(gpu, max_swiz, hmma_stall, iters),
-        "export-cubin" => run_export_cubin(&dump_path),
+        "probe" => run_probe_unified(gpu),
+        "verify" => run_verify_unified(gpu),
+        "hmma16" => {
+            #[cfg(feature = "nvidia-sm70")]
+            { sm70_cli::run_hmma16(gpu) }
+            #[cfg(not(feature = "nvidia-sm70"))]
+            { feature_disabled("--hmma16", "nvidia-sm70") }
+        }
+        "gemm" => {
+            #[cfg(feature = "nvidia-sm70")]
+            { sm70_cli::run_gemm(gpu, &cubin, &func, m, n, k, iters) }
+            #[cfg(not(feature = "nvidia-sm70"))]
+            { feature_disabled("--gemm", "nvidia-sm70") }
+        }
+        "suite-v2" => {
+            #[cfg(feature = "nvidia-sm70")]
+            { sm70_cli::run_suite_v2(gpu, &cubin, iters) }
+            #[cfg(not(feature = "nvidia-sm70"))]
+            { feature_disabled("--suite-v2", "nvidia-sm70") }
+        }
+        "sass-suite" => {
+            #[cfg(feature = "nvidia-sm70")]
+            {
+                let cfg = volta_tc_nocuda::gemm_sm70::SassGemmConfig { hmma_stall, hmma_yield };
+                sm70_cli::run_sass_suite(gpu, iters, cfg)
+            }
+            #[cfg(not(feature = "nvidia-sm70"))]
+            {
+                let _ = (hmma_stall, hmma_yield);
+                feature_disabled("--sass-suite", "nvidia-sm70")
+            }
+        }
+        "sass-v3" => {
+            #[cfg(feature = "nvidia-sm70")]
+            { sm70_cli::run_sass_v3_suite(gpu, &tile_sel, max_swiz, hmma_stall, iters) }
+            #[cfg(not(feature = "nvidia-sm70"))]
+            { feature_disabled("--sass-v3", "nvidia-sm70") }
+        }
+        "v3-one" => {
+            #[cfg(feature = "nvidia-sm70")]
+            { sm70_cli::run_sass_v3_one(gpu, &tile_sel, &dump_mode, max_swiz, hmma_stall, m, n, k, iters) }
+            #[cfg(not(feature = "nvidia-sm70"))]
+            { feature_disabled("--v3-one", "nvidia-sm70") }
+        }
+        "ternary-suite" => {
+            #[cfg(feature = "nvidia-sm70")]
+            { sm70_cli::run_ternary_suite(gpu, max_swiz, hmma_stall, iters) }
+            #[cfg(not(feature = "nvidia-sm70"))]
+            { feature_disabled("--ternary-suite", "nvidia-sm70") }
+        }
+        "export-cubin" => {
+            #[cfg(feature = "nvidia-sm70")]
+            { sm70_cli::run_export_cubin(&dump_path) }
+            #[cfg(not(feature = "nvidia-sm70"))]
+            { feature_disabled("--export-cubin", "nvidia-sm70") }
+        }
         "export-ds4-cubin" => {
-            let bytes = build_ds4_sm70_cubin();
-            fs::write(&dump_path, &bytes)
-                .map_err(|e| format!("write {dump_path}: {e}"))
-                .map(|_| println!("Wrote {} bytes (36 DS4 sm_70 kernels, ZERO ptxas) -> {dump_path}", bytes.len()))
+            #[cfg(feature = "nvidia-sm70")]
+            {
+                let bytes = volta_tc_nocuda::build_ds4_sm70_cubin();
+                fs::write(&dump_path, &bytes)
+                    .map_err(|e| format!("write {dump_path}: {e}"))
+                    .map(|_| println!("Wrote {} bytes (36 DS4 sm_70 kernels, ZERO ptxas) -> {dump_path}", bytes.len()))
+            }
+            #[cfg(not(feature = "nvidia-sm70"))]
+            { feature_disabled("--export-ds4-cubin", "nvidia-sm70") }
         }
-        "ds4-suite" => run_ds4_suite(gpu, iters, model_dir_opt.as_deref()),
-        "mla-ops-suite" => run_mla_ops_suite(gpu, iters, model_dir_opt.as_deref()),
-        "pr2-verify" => volta_tc_nocuda::ds4_bench::run_pr2_verify(gpu),
-        "pr4-verify" => volta_tc_nocuda::ds4_bench::run_pr4_verify(gpu),
-        "pr24-cpu-bench" => volta_tc_nocuda::ds4_bench::run_pr24_cpu_bench(),
-        "pr24-verify" => volta_tc_nocuda::ds4_bench::run_pr24_verify(gpu),
-        "pr25-diag" => volta_tc_nocuda::ds4_bench::run_pr25_diag(gpu),
-        "pr25-verify" => volta_tc_nocuda::ds4_bench::run_pr25_verify(gpu),
-        "pr26-xray" => volta_tc_nocuda::ds4_bench::run_pr26_xray(gpu),
-        "pr27-verify" => volta_tc_nocuda::ds4_bench::run_pr27_verify(gpu),
-        "pr28-verify" => volta_tc_nocuda::ds4_bench::run_pr28_verify(gpu),
-        "pr29-verify" => volta_tc_nocuda::ds4_bench::run_pr29_verify(gpu),
-        "pr30-verify" => volta_tc_nocuda::ds4_bench::run_pr30_verify(gpu),
-        "pr31-verify" => volta_tc_nocuda::ds4_bench::run_pr31_verify(gpu),
-        "pr32-verify" => volta_tc_nocuda::ds4_bench::run_pr32_verify(gpu),
-        "pr33-verify" => volta_tc_nocuda::ds4_bench::run_pr33_verify(gpu),
-        "pr34-verify" => volta_tc_nocuda::ds4_bench::run_pr34_verify(gpu),
-        "pr35-verify" => volta_tc_nocuda::ds4_bench::run_pr35_verify(gpu),
-        "pr36-verify" => volta_tc_nocuda::ds4_bench::run_pr36_verify(gpu),
-        "pr37-verify" => volta_tc_nocuda::ds4_bench::run_pr37_verify(gpu),
-        "pr38-verify" => volta_tc_nocuda::ds4_bench::run_pr38_verify(gpu),
-        "pr39-verify" => volta_tc_nocuda::ds4_bench::run_pr39_verify(gpu),
-        "pr40-verify" => volta_tc_nocuda::pr40_verify::run_pr40_verify(gpu),
-        "pr40-discriminators" => volta_tc_nocuda::pr40_verify::run_pr40_discriminators(gpu),
-        "pr41-verify" => volta_tc_nocuda::pr41_verify::run_pr41_verify(gpu),
-        "pr42-verify" => volta_tc_nocuda::pr42_verify::run_pr42_verify(gpu),
-        "pr43-verify" => volta_tc_nocuda::pr43_verify::run_pr43_verify(gpu),
-        "pr44-verify" => volta_tc_nocuda::pr44_verify::run_pr44_verify(gpu),
-        "pr45-verify" => volta_tc_nocuda::pr45_verify::run_pr45_verify(gpu),
-        "pr46-verify" => volta_tc_nocuda::pr46_verify::run_pr46_verify(gpu),
-        "pr52-verify" => volta_tc_nocuda::pr52_verify::run_pr52_verify(),
-        "verify-ds4-turbo" => volta_tc_nocuda::ds4_turbo_verify::run_verify_ds4_turbo(),
-        "replay-experts" => match save_config_path.as_deref() {
-            Some(p) => volta_tc_nocuda::pr40_verify::run_replay_experts(p, 6_332),
-            None => Err("missing path for --replay-experts".to_string()),
-        },
-        "replay-tree" => volta_tc_nocuda::pr42_verify::run_replay_tree(&dump_path),
-        "audit-sass" => volta_tc_nocuda::audit_sass::run_audit_sass_cli(),
-        "audit-sass-sm50" => volta_tc_nocuda::pascal_verify::run_audit_sass_sm50_cli(),
-        "audit-sass-sm52" => volta_tc_nocuda::pascal_verify::run_audit_sass_sm52_cli(),
-        "audit-sass-sm60" => volta_tc_nocuda::pascal_verify::run_audit_sass_sm60_cli(),
-        "audit-sass-sm61" => volta_tc_nocuda::pascal_verify::run_audit_sass_sm61_cli(),
-        "audit-sass-sm75" => volta_tc_nocuda::turing_verify::run_audit_sass_sm75_cli(),
-        "audit-sass-sm80" => volta_tc_nocuda::ampere_verify::run_audit_sass_sm80_cli(),
-        "audit-sass-sm86" => volta_tc_nocuda::ampere_verify::run_audit_sass_sm86_cli(),
-        "audit-sass-sm89" => volta_tc_nocuda::ada_verify::run_audit_sass_sm89_cli(),
-        "audit-sass-sm120" => volta_tc_nocuda::sm120_bench::run_audit_sass_sm120_cli(),
-        "verify-maxwell" => volta_tc_nocuda::pascal_verify::run_verify_maxwell(gpu),
-        "verify-pascal" => volta_tc_nocuda::pascal_verify::run_verify_pascal(gpu),
-        "verify-turing" => volta_tc_nocuda::turing_verify::run_verify_turing(gpu),
-        "export-sm75-cubin" => volta_tc_nocuda::turing_verify::run_export_sm75_cubin_cli(&dump_path),
-        "verify-ampere" => volta_tc_nocuda::ampere_verify::run_verify_ampere(gpu),
-        "verify-ada" => volta_tc_nocuda::ada_verify::run_verify_ada(gpu),
-        "sm120-suite" => volta_tc_nocuda::sm120_bench::run_sm120_suite(gpu, iters),
-        "sm120-ops" => volta_tc_nocuda::sm120_bench::run_sm120_ops_suite(gpu, iters),
-        "sm120-infer-bench" => volta_tc_nocuda::sm120_bench::run_sm120_infer_bench(gpu, iters),
-        "sm120-qwen35" => volta_tc_nocuda::sm120_bench::run_sm120_qwen35(gpu, &dump_path, &prompt_text, maya.default_sampling.max_tokens),
-        "qwen35-verify" => volta_tc_nocuda::qwen35_verify::run_qwen35_sm70_kernel_verify(gpu),
-        "verify-qwen35moe" => volta_tc_nocuda::qwen35moe_verify::run_qwen35moe_sm70_kernel_verify(gpu),
+        "ds4-suite" => {
+            #[cfg(all(feature = "verify", feature = "nvidia-sm70"))]
+            { volta_tc_nocuda::ds4_bench::run_ds4_suite(gpu, iters, model_dir_opt.as_deref()) }
+            #[cfg(not(all(feature = "verify", feature = "nvidia-sm70")))]
+            { feature_disabled("--ds4-suite", "nvidia-sm70,verify") }
+        }
+        "mla-ops-suite" => {
+            #[cfg(all(feature = "verify", feature = "nvidia-sm70"))]
+            { volta_tc_nocuda::ds4_bench::run_mla_ops_suite(gpu, iters, model_dir_opt.as_deref()) }
+            #[cfg(not(all(feature = "verify", feature = "nvidia-sm70")))]
+            { feature_disabled("--mla-ops-suite", "nvidia-sm70,verify") }
+        }
+        "pr2-verify" => { #[cfg(all(feature = "verify", feature = "nvidia-sm70"))] { volta_tc_nocuda::ds4_bench::run_pr2_verify(gpu) } #[cfg(not(all(feature = "verify", feature = "nvidia-sm70")))] { feature_disabled("--pr2-verify", "nvidia-sm70,verify") } }
+        "pr4-verify" => { #[cfg(all(feature = "verify", feature = "nvidia-sm70"))] { volta_tc_nocuda::ds4_bench::run_pr4_verify(gpu) } #[cfg(not(all(feature = "verify", feature = "nvidia-sm70")))] { feature_disabled("--pr4-verify", "nvidia-sm70,verify") } }
+        "pr24-cpu-bench" => { #[cfg(all(feature = "verify", feature = "nvidia-sm70"))] { volta_tc_nocuda::ds4_bench::run_pr24_cpu_bench() } #[cfg(not(all(feature = "verify", feature = "nvidia-sm70")))] { feature_disabled("--pr24-cpu-bench", "nvidia-sm70,verify") } }
+        "pr24-verify" => { #[cfg(all(feature = "verify", feature = "nvidia-sm70"))] { volta_tc_nocuda::ds4_bench::run_pr24_verify(gpu) } #[cfg(not(all(feature = "verify", feature = "nvidia-sm70")))] { feature_disabled("--pr24-verify", "nvidia-sm70,verify") } }
+        "pr25-diag" => { #[cfg(all(feature = "verify", feature = "nvidia-sm70"))] { volta_tc_nocuda::ds4_bench::run_pr25_diag(gpu) } #[cfg(not(all(feature = "verify", feature = "nvidia-sm70")))] { feature_disabled("--pr25-diag", "nvidia-sm70,verify") } }
+        "pr25-verify" => { #[cfg(all(feature = "verify", feature = "nvidia-sm70"))] { volta_tc_nocuda::ds4_bench::run_pr25_verify(gpu) } #[cfg(not(all(feature = "verify", feature = "nvidia-sm70")))] { feature_disabled("--pr25-verify", "nvidia-sm70,verify") } }
+        "pr26-xray" => { #[cfg(all(feature = "verify", feature = "nvidia-sm70"))] { volta_tc_nocuda::ds4_bench::run_pr26_xray(gpu) } #[cfg(not(all(feature = "verify", feature = "nvidia-sm70")))] { feature_disabled("--pr26-xray", "nvidia-sm70,verify") } }
+        "pr27-verify" => { #[cfg(all(feature = "verify", feature = "nvidia-sm70"))] { volta_tc_nocuda::ds4_bench::run_pr27_verify(gpu) } #[cfg(not(all(feature = "verify", feature = "nvidia-sm70")))] { feature_disabled("--pr27-verify", "nvidia-sm70,verify") } }
+        "pr28-verify" => { #[cfg(all(feature = "verify", feature = "nvidia-sm70"))] { volta_tc_nocuda::ds4_bench::run_pr28_verify(gpu) } #[cfg(not(all(feature = "verify", feature = "nvidia-sm70")))] { feature_disabled("--pr28-verify", "nvidia-sm70,verify") } }
+        "pr29-verify" => { #[cfg(all(feature = "verify", feature = "nvidia-sm70"))] { volta_tc_nocuda::ds4_bench::run_pr29_verify(gpu) } #[cfg(not(all(feature = "verify", feature = "nvidia-sm70")))] { feature_disabled("--pr29-verify", "nvidia-sm70,verify") } }
+        "pr30-verify" => { #[cfg(all(feature = "verify", feature = "nvidia-sm70"))] { volta_tc_nocuda::ds4_bench::run_pr30_verify(gpu) } #[cfg(not(all(feature = "verify", feature = "nvidia-sm70")))] { feature_disabled("--pr30-verify", "nvidia-sm70,verify") } }
+        "pr31-verify" => { #[cfg(all(feature = "verify", feature = "nvidia-sm70"))] { volta_tc_nocuda::ds4_bench::run_pr31_verify(gpu) } #[cfg(not(all(feature = "verify", feature = "nvidia-sm70")))] { feature_disabled("--pr31-verify", "nvidia-sm70,verify") } }
+        "pr32-verify" => { #[cfg(all(feature = "verify", feature = "nvidia-sm70"))] { volta_tc_nocuda::ds4_bench::run_pr32_verify(gpu) } #[cfg(not(all(feature = "verify", feature = "nvidia-sm70")))] { feature_disabled("--pr32-verify", "nvidia-sm70,verify") } }
+        "pr33-verify" => { #[cfg(all(feature = "verify", feature = "nvidia-sm70"))] { volta_tc_nocuda::ds4_bench::run_pr33_verify(gpu) } #[cfg(not(all(feature = "verify", feature = "nvidia-sm70")))] { feature_disabled("--pr33-verify", "nvidia-sm70,verify") } }
+        "pr34-verify" => { #[cfg(all(feature = "verify", feature = "nvidia-sm70"))] { volta_tc_nocuda::ds4_bench::run_pr34_verify(gpu) } #[cfg(not(all(feature = "verify", feature = "nvidia-sm70")))] { feature_disabled("--pr34-verify", "nvidia-sm70,verify") } }
+        "pr35-verify" => { #[cfg(all(feature = "verify", feature = "nvidia-sm70"))] { volta_tc_nocuda::ds4_bench::run_pr35_verify(gpu) } #[cfg(not(all(feature = "verify", feature = "nvidia-sm70")))] { feature_disabled("--pr35-verify", "nvidia-sm70,verify") } }
+        "pr36-verify" => { #[cfg(all(feature = "verify", feature = "nvidia-sm70"))] { volta_tc_nocuda::ds4_bench::run_pr36_verify(gpu) } #[cfg(not(all(feature = "verify", feature = "nvidia-sm70")))] { feature_disabled("--pr36-verify", "nvidia-sm70,verify") } }
+        "pr37-verify" => { #[cfg(all(feature = "verify", feature = "nvidia-sm70"))] { volta_tc_nocuda::ds4_bench::run_pr37_verify(gpu) } #[cfg(not(all(feature = "verify", feature = "nvidia-sm70")))] { feature_disabled("--pr37-verify", "nvidia-sm70,verify") } }
+        "pr38-verify" => { #[cfg(all(feature = "verify", feature = "nvidia-sm70"))] { volta_tc_nocuda::ds4_bench::run_pr38_verify(gpu) } #[cfg(not(all(feature = "verify", feature = "nvidia-sm70")))] { feature_disabled("--pr38-verify", "nvidia-sm70,verify") } }
+        "pr39-verify" => { #[cfg(all(feature = "verify", feature = "nvidia-sm70"))] { volta_tc_nocuda::ds4_bench::run_pr39_verify(gpu) } #[cfg(not(all(feature = "verify", feature = "nvidia-sm70")))] { feature_disabled("--pr39-verify", "nvidia-sm70,verify") } }
+        "pr40-verify" => { #[cfg(all(feature = "verify", feature = "nvidia-sm70"))] { volta_tc_nocuda::pr40_verify::run_pr40_verify(gpu) } #[cfg(not(all(feature = "verify", feature = "nvidia-sm70")))] { feature_disabled("--pr40-verify", "nvidia-sm70,verify") } }
+        "pr40-discriminators" => { #[cfg(all(feature = "verify", feature = "nvidia-sm70"))] { volta_tc_nocuda::pr40_verify::run_pr40_discriminators(gpu) } #[cfg(not(all(feature = "verify", feature = "nvidia-sm70")))] { feature_disabled("--pr40-discriminators", "nvidia-sm70,verify") } }
+        "pr41-verify" => { #[cfg(all(feature = "verify", feature = "nvidia-sm70"))] { volta_tc_nocuda::pr41_verify::run_pr41_verify(gpu) } #[cfg(not(all(feature = "verify", feature = "nvidia-sm70")))] { feature_disabled("--pr41-verify", "nvidia-sm70,verify") } }
+        "pr42-verify" => { #[cfg(all(feature = "verify", feature = "nvidia-sm70"))] { volta_tc_nocuda::pr42_verify::run_pr42_verify(gpu) } #[cfg(not(all(feature = "verify", feature = "nvidia-sm70")))] { feature_disabled("--pr42-verify", "nvidia-sm70,verify") } }
+        "pr43-verify" => { #[cfg(all(feature = "verify", feature = "nvidia-sm70"))] { volta_tc_nocuda::pr43_verify::run_pr43_verify(gpu) } #[cfg(not(all(feature = "verify", feature = "nvidia-sm70")))] { feature_disabled("--pr43-verify", "nvidia-sm70,verify") } }
+        "pr44-verify" => { #[cfg(all(feature = "verify", feature = "nvidia-sm70"))] { volta_tc_nocuda::pr44_verify::run_pr44_verify(gpu) } #[cfg(not(all(feature = "verify", feature = "nvidia-sm70")))] { feature_disabled("--pr44-verify", "nvidia-sm70,verify") } }
+        "pr45-verify" => { #[cfg(all(feature = "verify", feature = "nvidia-sm70"))] { volta_tc_nocuda::pr45_verify::run_pr45_verify(gpu) } #[cfg(not(all(feature = "verify", feature = "nvidia-sm70")))] { feature_disabled("--pr45-verify", "nvidia-sm70,verify") } }
+        "pr46-verify" => { #[cfg(all(feature = "verify", feature = "nvidia-sm70"))] { volta_tc_nocuda::pr46_verify::run_pr46_verify(gpu) } #[cfg(not(all(feature = "verify", feature = "nvidia-sm70")))] { feature_disabled("--pr46-verify", "nvidia-sm70,verify") } }
+        "pr52-verify" => { #[cfg(all(feature = "verify", feature = "nvidia-sm70"))] { volta_tc_nocuda::pr52_verify::run_pr52_verify() } #[cfg(not(all(feature = "verify", feature = "nvidia-sm70")))] { feature_disabled("--pr52-verify", "nvidia-sm70,verify") } }
+        "verify-ds4-turbo" => { #[cfg(all(feature = "verify", feature = "nvidia-sm70"))] { volta_tc_nocuda::ds4_turbo_verify::run_verify_ds4_turbo() } #[cfg(not(all(feature = "verify", feature = "nvidia-sm70")))] { feature_disabled("--verify-ds4-turbo", "nvidia-sm70,verify") } }
+        "replay-experts" => {
+            #[cfg(all(feature = "verify", feature = "nvidia-sm70"))]
+            {
+                match save_config_path.as_deref() {
+                    Some(p) => volta_tc_nocuda::pr40_verify::run_replay_experts(p, 6_332),
+                    None => Err("missing path for --replay-experts".to_string()),
+                }
+            }
+            #[cfg(not(all(feature = "verify", feature = "nvidia-sm70")))]
+            { feature_disabled("--replay-experts", "nvidia-sm70,verify") }
+        }
+        "replay-tree" => { #[cfg(all(feature = "verify", feature = "nvidia-sm70"))] { volta_tc_nocuda::pr42_verify::run_replay_tree(&dump_path) } #[cfg(not(all(feature = "verify", feature = "nvidia-sm70")))] { feature_disabled("--replay-tree", "nvidia-sm70,verify") } }
+        "audit-sass" => { #[cfg(feature = "nvidia-sm70")] { volta_tc_nocuda::audit_sass::run_audit_sass_cli() } #[cfg(not(feature = "nvidia-sm70"))] { feature_disabled("--audit-sass", "nvidia-sm70") } }
+        "audit-sass-sm50" => { #[cfg(all(feature = "verify", feature = "nvidia-sm5x-sm6x"))] { volta_tc_nocuda::pascal_verify::run_audit_sass_sm50_cli() } #[cfg(not(all(feature = "verify", feature = "nvidia-sm5x-sm6x")))] { feature_disabled("--audit-sass-sm50", "nvidia-sm5x-sm6x,verify") } }
+        "audit-sass-sm52" => { #[cfg(all(feature = "verify", feature = "nvidia-sm5x-sm6x"))] { volta_tc_nocuda::pascal_verify::run_audit_sass_sm52_cli() } #[cfg(not(all(feature = "verify", feature = "nvidia-sm5x-sm6x")))] { feature_disabled("--audit-sass-sm52", "nvidia-sm5x-sm6x,verify") } }
+        "audit-sass-sm60" => { #[cfg(all(feature = "verify", feature = "nvidia-sm5x-sm6x"))] { volta_tc_nocuda::pascal_verify::run_audit_sass_sm60_cli() } #[cfg(not(all(feature = "verify", feature = "nvidia-sm5x-sm6x")))] { feature_disabled("--audit-sass-sm60", "nvidia-sm5x-sm6x,verify") } }
+        "audit-sass-sm61" => { #[cfg(all(feature = "verify", feature = "nvidia-sm5x-sm6x"))] { volta_tc_nocuda::pascal_verify::run_audit_sass_sm61_cli() } #[cfg(not(all(feature = "verify", feature = "nvidia-sm5x-sm6x")))] { feature_disabled("--audit-sass-sm61", "nvidia-sm5x-sm6x,verify") } }
+        "audit-sass-sm75" => { #[cfg(all(feature = "verify", feature = "nvidia-sm75"))] { volta_tc_nocuda::turing_verify::run_audit_sass_sm75_cli() } #[cfg(not(all(feature = "verify", feature = "nvidia-sm75")))] { feature_disabled("--audit-sass-sm75", "nvidia-sm75,verify") } }
+        "audit-sass-sm80" => { #[cfg(all(feature = "verify", feature = "nvidia-sm8x"))] { volta_tc_nocuda::ampere_verify::run_audit_sass_sm80_cli() } #[cfg(not(all(feature = "verify", feature = "nvidia-sm8x")))] { feature_disabled("--audit-sass-sm80", "nvidia-sm8x,verify") } }
+        "audit-sass-sm86" => { #[cfg(all(feature = "verify", feature = "nvidia-sm8x"))] { volta_tc_nocuda::ampere_verify::run_audit_sass_sm86_cli() } #[cfg(not(all(feature = "verify", feature = "nvidia-sm8x")))] { feature_disabled("--audit-sass-sm86", "nvidia-sm8x,verify") } }
+        "audit-sass-sm89" => { #[cfg(all(feature = "verify", feature = "nvidia-sm89"))] { volta_tc_nocuda::ada_verify::run_audit_sass_sm89_cli() } #[cfg(not(all(feature = "verify", feature = "nvidia-sm89")))] { feature_disabled("--audit-sass-sm89", "nvidia-sm89,verify") } }
+        "audit-sass-sm120" => { #[cfg(all(feature = "verify", feature = "nvidia-sm120"))] { volta_tc_nocuda::sm120_bench::run_audit_sass_sm120_cli() } #[cfg(not(all(feature = "verify", feature = "nvidia-sm120")))] { feature_disabled("--audit-sass-sm120", "nvidia-sm120,verify") } }
+        "audit-hal-amdkfd" => { #[cfg(any(feature = "amd-cdna", feature = "amd-vega-rdna2", feature = "amd-rdna"))] { volta_tc_nocuda::audit_hal_amdkfd::run_audit_hal_amdkfd_cli() } #[cfg(not(any(feature = "amd-cdna", feature = "amd-vega-rdna2", feature = "amd-rdna")))] { feature_disabled("--audit-hal-amdkfd", "amd") } }
+        "audit-isa-gfx906" => { #[cfg(feature = "amd-vega-rdna2")] { volta_tc_nocuda::dyalith_isa_vega_rdna2::cli::run_audit_isa_gfx906_cli() } #[cfg(not(feature = "amd-vega-rdna2"))] { feature_disabled("--audit-isa-gfx906", "amd-vega-rdna2") } }
+        "audit-isa-gfx90a" => { #[cfg(feature = "amd-cdna")] { dyalith_isa_cdna::audit_cdna::run_audit_isa_gfx90a_cli() } #[cfg(not(feature = "amd-cdna"))] { feature_disabled("--audit-isa-gfx90a", "amd-cdna") } }
+        "audit-isa-gfx942" => { #[cfg(feature = "amd-cdna")] { dyalith_isa_cdna::audit_cdna::run_audit_isa_gfx942_cli() } #[cfg(not(feature = "amd-cdna"))] { feature_disabled("--audit-isa-gfx942", "amd-cdna") } }
+        "audit-isa-gfx950" => { #[cfg(feature = "amd-cdna")] { dyalith_isa_cdna::audit_cdna::run_audit_isa_gfx950_cli() } #[cfg(not(feature = "amd-cdna"))] { feature_disabled("--audit-isa-gfx950", "amd-cdna") } }
+        "audit-isa-gfx1030" => { #[cfg(feature = "amd-vega-rdna2")] { volta_tc_nocuda::dyalith_isa_vega_rdna2::cli::run_audit_isa_gfx1030_cli() } #[cfg(not(feature = "amd-vega-rdna2"))] { feature_disabled("--audit-isa-gfx1030", "amd-vega-rdna2") } }
+        "audit-isa-gfx1100" => { #[cfg(feature = "amd-rdna")] { dyalith_isa_rdna::audit_rdna::run_audit_isa_gfx1100_cli() } #[cfg(not(feature = "amd-rdna"))] { feature_disabled("--audit-isa-gfx1100", "amd-rdna") } }
+        "audit-isa-gfx1200" => { #[cfg(feature = "amd-rdna")] { dyalith_isa_rdna::audit_rdna::run_audit_isa_gfx1200_cli() } #[cfg(not(feature = "amd-rdna"))] { feature_disabled("--audit-isa-gfx1200", "amd-rdna") } }
+        "audit-amd" => { #[cfg(all(feature = "amd-cdna", feature = "amd-vega-rdna2", feature = "amd-rdna"))] { run_audit_amd_cli() } #[cfg(not(all(feature = "amd-cdna", feature = "amd-vega-rdna2", feature = "amd-rdna")))] { feature_disabled("--audit-amd", "amd") } }
+        "amd-probe" => { #[cfg(any(feature = "amd-cdna", feature = "amd-vega-rdna2", feature = "amd-rdna"))] { run_probe_amd() } #[cfg(not(any(feature = "amd-cdna", feature = "amd-vega-rdna2", feature = "amd-rdna")))] { feature_disabled("--amd-probe", "amd") } }
+        "amd-live-smoke" => { #[cfg(all(feature = "verify", any(feature = "amd-cdna", feature = "amd-vega-rdna2", feature = "amd-rdna")))] { volta_tc_nocuda::amd_live::run_amd_live_smoke_cli() } #[cfg(not(all(feature = "verify", any(feature = "amd-cdna", feature = "amd-vega-rdna2", feature = "amd-rdna"))))] { feature_disabled("--amd-live-smoke", "amd,verify") } }
+        "verify-maxwell" => { #[cfg(all(feature = "verify", feature = "nvidia-sm5x-sm6x"))] { volta_tc_nocuda::pascal_verify::run_verify_maxwell(gpu) } #[cfg(not(all(feature = "verify", feature = "nvidia-sm5x-sm6x")))] { feature_disabled("--verify-maxwell", "nvidia-sm5x-sm6x,verify") } }
+        "verify-pascal" => { #[cfg(all(feature = "verify", feature = "nvidia-sm5x-sm6x"))] { volta_tc_nocuda::pascal_verify::run_verify_pascal(gpu) } #[cfg(not(all(feature = "verify", feature = "nvidia-sm5x-sm6x")))] { feature_disabled("--verify-pascal", "nvidia-sm5x-sm6x,verify") } }
+        "verify-turing" => { #[cfg(all(feature = "verify", feature = "nvidia-sm75"))] { volta_tc_nocuda::turing_verify::run_verify_turing(gpu) } #[cfg(not(all(feature = "verify", feature = "nvidia-sm75")))] { feature_disabled("--verify-turing", "nvidia-sm75,verify") } }
+        "export-sm75-cubin" => { #[cfg(all(feature = "verify", feature = "nvidia-sm75"))] { volta_tc_nocuda::turing_verify::run_export_sm75_cubin_cli(&dump_path) } #[cfg(not(all(feature = "verify", feature = "nvidia-sm75")))] { feature_disabled("--export-sm75-cubin", "nvidia-sm75,verify") } }
+        "verify-ampere" => { #[cfg(all(feature = "verify", feature = "nvidia-sm8x"))] { volta_tc_nocuda::ampere_verify::run_verify_ampere(gpu) } #[cfg(not(all(feature = "verify", feature = "nvidia-sm8x")))] { feature_disabled("--verify-ampere", "nvidia-sm8x,verify") } }
+        "verify-ada" => { #[cfg(all(feature = "verify", feature = "nvidia-sm89"))] { volta_tc_nocuda::ada_verify::run_verify_ada(gpu) } #[cfg(not(all(feature = "verify", feature = "nvidia-sm89")))] { feature_disabled("--verify-ada", "nvidia-sm89,verify") } }
+        "sm120-suite" => { #[cfg(all(feature = "verify", feature = "nvidia-sm120"))] { volta_tc_nocuda::sm120_bench::run_sm120_suite(gpu, iters) } #[cfg(not(all(feature = "verify", feature = "nvidia-sm120")))] { feature_disabled("--sm120-suite", "nvidia-sm120,verify") } }
+        "sm120-ops" => { #[cfg(all(feature = "verify", feature = "nvidia-sm120"))] { volta_tc_nocuda::sm120_bench::run_sm120_ops_suite(gpu, iters) } #[cfg(not(all(feature = "verify", feature = "nvidia-sm120")))] { feature_disabled("--sm120-ops", "nvidia-sm120,verify") } }
+        "sm120-infer-bench" => { #[cfg(all(feature = "verify", feature = "nvidia-sm120"))] { volta_tc_nocuda::sm120_bench::run_sm120_infer_bench(gpu, iters) } #[cfg(not(all(feature = "verify", feature = "nvidia-sm120")))] { feature_disabled("--sm120-infer-bench", "nvidia-sm120,verify") } }
+        "sm120-qwen35" => { #[cfg(all(feature = "verify", feature = "nvidia-sm120"))] { volta_tc_nocuda::sm120_bench::run_sm120_qwen35(gpu, &dump_path, &prompt_text, maya.default_sampling.max_tokens) } #[cfg(not(all(feature = "verify", feature = "nvidia-sm120")))] { feature_disabled("--sm120-qwen35", "nvidia-sm120,verify") } }
+        "qwen35-verify" => { #[cfg(all(feature = "verify", feature = "nvidia-sm70"))] { volta_tc_nocuda::qwen35_verify::run_qwen35_sm70_kernel_verify(gpu) } #[cfg(not(all(feature = "verify", feature = "nvidia-sm70")))] { feature_disabled("--qwen35-verify", "nvidia-sm70,verify") } }
+        "verify-qwen35moe" => { #[cfg(all(feature = "verify", feature = "nvidia-sm70"))] { volta_tc_nocuda::qwen35moe_verify::run_qwen35moe_sm70_kernel_verify(gpu) } #[cfg(not(all(feature = "verify", feature = "nvidia-sm70")))] { feature_disabled("--verify-qwen35moe", "nvidia-sm70,verify") } }
         "qwen35moe" => {
-            let gpu_slice_owned: Option<Vec<usize>> = if explicit_gpus {
-                Some(maya.gpus.clone())
-            } else if let Some(g) = gpu {
-                Some(vec![g])
-            } else {
-                None
-            };
-            let max_seq = maya.max_context.clamp(1024, 16_384);
-            volta_tc_nocuda::qwen35moe_verify::run_qwen35moe_cli(
-                gpu_slice_owned.as_deref(),
-                &dump_path,
-                &prompt_text,
-                maya.default_sampling.max_tokens,
-                &maya.default_sampling,
-                raw_prompt,
-                bench_tg,
-                &bench_pp,
-                max_seq,
-            )
-        }
-        "dense-gqa" => {
-            let gpu_slice_owned: Option<Vec<usize>> = if explicit_gpus {
-                Some(maya.gpus.clone())
-            } else if let Some(g) = gpu {
-                Some(vec![g])
-            } else {
-                None
-            };
-            let max_seq = maya.max_context.clamp(1024, 16_384);
-            volta_tc_nocuda::qwen35moe_verify::run_dense_gqa_cli(
-                gpu_slice_owned.as_deref(),
-                &dump_path,
-                &prompt_text,
-                maya.default_sampling.max_tokens,
-                &maya.default_sampling,
-                raw_prompt,
-                bench_tg,
-                max_seq,
-            )
-        }
-        "qwen35" => {
-            let gpu_slice_owned: Option<Vec<usize>> = if explicit_gpus {
-                Some(maya.gpus.clone())
-            } else if let Some(g) = gpu {
-                Some(vec![g])
-            } else {
-                None
-            };
-            let target_is_maxwell_or_pascal = enumerate_cards().ok().map(|cards| {
-                if let Some(ref gs) = gpu_slice_owned {
-                    gs.first()
-                        .and_then(|&g| cards.iter().find(|c| c.minor as usize == g || c.index == g))
-                        .map(|c| c.is_maxwell_or_pascal())
-                        .unwrap_or(false)
+            #[cfg(all(feature = "verify", feature = "nvidia-sm70"))]
+            {
+                let gpu_slice_owned: Option<Vec<usize>> = if explicit_gpus {
+                    Some(maya.gpus.clone())
+                } else if let Some(g) = gpu {
+                    Some(vec![g])
                 } else {
-                    cards.iter().any(|c| c.is_maxwell_or_pascal())
-                        && !cards.iter().any(|c| c.is_volta() || c.is_blackwell())
-                }
-            }).unwrap_or(false);
-            let target_is_turing = enumerate_cards().ok().map(|cards| {
-                if let Some(ref gs) = gpu_slice_owned {
-                    gs.first()
-                        .and_then(|&g| cards.iter().find(|c| c.minor as usize == g || c.index == g))
-                        .map(|c| c.is_turing())
-                        .unwrap_or(false)
-                } else {
-                    cards.iter().any(|c| c.is_turing())
-                        && !cards.iter().any(|c| c.is_volta() || c.is_blackwell())
-                }
-            }).unwrap_or(false);
-            if target_is_turing {
-                let req_g = gpu_slice_owned.as_deref().and_then(|s| s.first().copied());
-                volta_tc_nocuda::turing_verify::run_turing_qwen35_cli(
-                    req_g,
-                    &dump_path,
-                    &prompt_text,
-                    maya.default_sampling.max_tokens,
-                    bench_tg,
-                    maya.max_context,
-                )
-            } else if target_is_maxwell_or_pascal {
-                let req_g = gpu_slice_owned.as_deref().and_then(|s| s.first().copied());
-                volta_tc_nocuda::pascal_verify::run_pascal_qwen35_cli(
-                    req_g,
-                    &dump_path,
-                    &prompt_text,
-                    maya.default_sampling.max_tokens,
-                    bench_tg,
-                    maya.max_context,
-                    false,
-                    maya.kv_cache_mode,
-                    maya.embd_mmap_mode,
-                )
-            } else {
-                let max_seq = maya.max_context.clamp(1024, 262_144);
-                volta_tc_nocuda::qwen35_verify::run_qwen35_cli(
+                    None
+                };
+                let max_seq = maya.max_context.clamp(1024, 16_384);
+                volta_tc_nocuda::qwen35moe_verify::run_qwen35moe_cli(
                     gpu_slice_owned.as_deref(),
                     &dump_path,
                     &prompt_text,
@@ -2673,13 +2903,124 @@ fn main() {
                     max_seq,
                 )
             }
+            #[cfg(not(all(feature = "verify", feature = "nvidia-sm70")))]
+            { feature_disabled("--qwen35moe", "nvidia-sm70,verify") }
         }
-        "pr6-prof" => volta_tc_nocuda::ds4_bench::run_pr6_prof(gpu),
-        "pr7-live-bench" => volta_tc_nocuda::ds4_bench::run_pr7_live_bench(&maya),
-        "pr7-numa-bench" => volta_tc_nocuda::ds4_bench::run_pr7_numa_bench(),
-        "pr7-iq2-verify" => volta_tc_nocuda::ds4_bench::run_pr7_iq2_verify(gpu),
-        "p2p-probe" => volta_tc_nocuda::ds4_bench::run_p2p_probe(&maya.gpus),
-        "layer0-verify" => run_layer0_verify(gpu, &maya.model_dir),
+        "dense-gqa" => {
+            #[cfg(all(feature = "verify", feature = "nvidia-sm70"))]
+            {
+                let gpu_slice_owned: Option<Vec<usize>> = if explicit_gpus {
+                    Some(maya.gpus.clone())
+                } else if let Some(g) = gpu {
+                    Some(vec![g])
+                } else {
+                    None
+                };
+                let max_seq = maya.max_context.clamp(1024, 16_384);
+                volta_tc_nocuda::qwen35moe_verify::run_dense_gqa_cli(
+                    gpu_slice_owned.as_deref(),
+                    &dump_path,
+                    &prompt_text,
+                    maya.default_sampling.max_tokens,
+                    &maya.default_sampling,
+                    raw_prompt,
+                    bench_tg,
+                    max_seq,
+                )
+            }
+            #[cfg(not(all(feature = "verify", feature = "nvidia-sm70")))]
+            { feature_disabled("--dense-gqa", "nvidia-sm70,verify") }
+        }
+        "qwen35" => {
+            #[cfg(all(feature = "verify", feature = "nvidia-sm70"))]
+            {
+                let gpu_slice_owned: Option<Vec<usize>> = if explicit_gpus {
+                    Some(maya.gpus.clone())
+                } else if let Some(g) = gpu {
+                    Some(vec![g])
+                } else {
+                    None
+                };
+                let cards_opt = volta_tc_nocuda::volta_dev::enumerate_cards().ok();
+                let target_is_maxwell_or_pascal = cards_opt.as_ref().map(|cards| {
+                    if let Some(ref gs) = gpu_slice_owned {
+                        gs.first()
+                            .and_then(|&g| cards.iter().find(|c| c.minor as usize == g || c.index == g))
+                            .map(|c| c.is_maxwell_or_pascal())
+                            .unwrap_or(false)
+                    } else {
+                        cards.iter().any(|c| c.is_maxwell_or_pascal())
+                            && !cards.iter().any(|c| c.is_volta() || c.is_blackwell())
+                    }
+                }).unwrap_or(false);
+                let target_is_turing = cards_opt.as_ref().map(|cards| {
+                    if let Some(ref gs) = gpu_slice_owned {
+                        gs.first()
+                            .and_then(|&g| cards.iter().find(|c| c.minor as usize == g || c.index == g))
+                            .map(|c| c.is_turing())
+                            .unwrap_or(false)
+                    } else {
+                        cards.iter().any(|c| c.is_turing())
+                            && !cards.iter().any(|c| c.is_volta() || c.is_blackwell())
+                    }
+                }).unwrap_or(false);
+                if target_is_turing {
+                    #[cfg(feature = "nvidia-sm75")]
+                    {
+                        let req_g = gpu_slice_owned.as_deref().and_then(|s| s.first().copied());
+                        volta_tc_nocuda::turing_verify::run_turing_qwen35_cli(
+                            req_g,
+                            &dump_path,
+                            &prompt_text,
+                            maya.default_sampling.max_tokens,
+                            bench_tg,
+                            maya.max_context,
+                        )
+                    }
+                    #[cfg(not(feature = "nvidia-sm75"))]
+                    { feature_disabled("--qwen35 (Turing)", "nvidia-sm75,verify") }
+                } else if target_is_maxwell_or_pascal {
+                    #[cfg(feature = "nvidia-sm5x-sm6x")]
+                    {
+                        let req_g = gpu_slice_owned.as_deref().and_then(|s| s.first().copied());
+                        volta_tc_nocuda::pascal_verify::run_pascal_qwen35_cli(
+                            req_g,
+                            &dump_path,
+                            &prompt_text,
+                            maya.default_sampling.max_tokens,
+                            bench_tg,
+                            maya.max_context,
+                            false,
+                            maya.kv_cache_mode,
+                            maya.embd_mmap_mode,
+                        )
+                    }
+                    #[cfg(not(feature = "nvidia-sm5x-sm6x"))]
+                    { feature_disabled("--qwen35 (Maxwell/Pascal)", "nvidia-sm5x-sm6x,verify") }
+                } else {
+                    let max_seq = maya.max_context.clamp(1024, 262_144);
+                    volta_tc_nocuda::qwen35_verify::run_qwen35_cli(
+                        gpu_slice_owned.as_deref(),
+                        &dump_path,
+                        &prompt_text,
+                        maya.default_sampling.max_tokens,
+                        &maya.default_sampling,
+                        raw_prompt,
+                        bench_tg,
+                        &bench_pp,
+                        max_seq,
+                    )
+                }
+            }
+            #[cfg(not(all(feature = "verify", feature = "nvidia-sm70")))]
+            { feature_disabled("--qwen35", "nvidia-sm70,verify") }
+        }
+        "pr6-prof" => { #[cfg(all(feature = "verify", feature = "nvidia-sm70"))] { volta_tc_nocuda::ds4_bench::run_pr6_prof(gpu) } #[cfg(not(all(feature = "verify", feature = "nvidia-sm70")))] { feature_disabled("--pr6-prof", "nvidia-sm70,verify") } }
+        "pr7-live-bench" => { #[cfg(all(feature = "verify", feature = "nvidia-sm70"))] { volta_tc_nocuda::ds4_bench::run_pr7_live_bench(&maya) } #[cfg(not(all(feature = "verify", feature = "nvidia-sm70")))] { feature_disabled("--pr7-live-bench", "nvidia-sm70,verify") } }
+        "pr7-numa-bench" => { #[cfg(all(feature = "verify", feature = "nvidia-sm70"))] { volta_tc_nocuda::ds4_bench::run_pr7_numa_bench() } #[cfg(not(all(feature = "verify", feature = "nvidia-sm70")))] { feature_disabled("--pr7-numa-bench", "nvidia-sm70,verify") } }
+        "pr7-iq2-verify" => { #[cfg(all(feature = "verify", feature = "nvidia-sm70"))] { volta_tc_nocuda::ds4_bench::run_pr7_iq2_verify(gpu) } #[cfg(not(all(feature = "verify", feature = "nvidia-sm70")))] { feature_disabled("--pr7-iq2-verify", "nvidia-sm70,verify") } }
+        "p2p-probe" => { #[cfg(all(feature = "verify", feature = "nvidia-sm70"))] { volta_tc_nocuda::ds4_bench::run_p2p_probe(&maya.gpus) } #[cfg(not(all(feature = "verify", feature = "nvidia-sm70")))] { feature_disabled("--p2p-probe", "nvidia-sm70,verify") } }
+        "layer0-verify" => { #[cfg(all(feature = "verify", feature = "nvidia-sm70"))] { volta_tc_nocuda::ds4_layer0::run_layer0_verify(gpu, &maya.model_dir) } #[cfg(not(all(feature = "verify", feature = "nvidia-sm70")))] { feature_disabled("--layer0-verify", "nvidia-sm70,verify") } }
         "tok-test" => (|| -> Result<(), String> {
             let dir = &maya.model_dir;
             let t0 = std::time::Instant::now();
@@ -2698,78 +3039,126 @@ fn main() {
             Ok(())
         })(),
         "serve-sm120" => {
-            let max_seq = if maya.max_context > 0 && maya.max_context <= 32768 {
-                maya.max_context
-            } else {
-                4096
-            };
-            volta_tc_nocuda::sm120_server::run_sm120_http_server(maya, Path::new(&dump_path), gpu, max_seq)
-        }
-        "serve" => volta_tc_nocuda::server::run_http_server(maya),
-        "bench" => {
-            let is_qwen35_model = matches!(
-                dyalith_formats::qwen35_loader::detect_model_arch(&maya.model_dir),
-                Ok(dyalith_formats::qwen35_loader::DetectedModelArch::Qwen35)
-            );
-            let target_is_maxwell_or_pascal = enumerate_cards()
-                .ok()
-                .map(|cards| {
-                    let sel = gpu.or_else(|| {
-                        if explicit_gpus {
-                            maya.gpus.first().copied()
-                        } else {
-                            None
-                        }
-                    });
-                    if let Some(g) = sel {
-                        cards
-                            .iter()
-                            .find(|c| c.minor as usize == g || c.index == g)
-                            .map(|c| c.is_maxwell_or_pascal())
-                            .unwrap_or(false)
-                    } else {
-                        cards.iter().any(|c| c.is_maxwell_or_pascal())
-                            && !cards.iter().any(|c| c.is_volta() || c.is_blackwell())
-                    }
-                })
-                .unwrap_or(false);
-            if is_qwen35_model && target_is_maxwell_or_pascal {
-                let req_g = gpu.or_else(|| {
-                    if explicit_gpus {
-                        maya.gpus.first().copied()
-                    } else {
-                        None
-                    }
-                });
-                volta_tc_nocuda::pascal_verify::run_pascal_qwen35_cli(
-                    req_g,
-                    &maya.model_dir,
-                    &prompt_text,
-                    maya.default_sampling.max_tokens,
-                    bench_tg,
-                    maya.max_context,
-                    true,
-                    maya.kv_cache_mode,
-                    maya.embd_mmap_mode,
-                )
-            } else if let Some(res) =
-                volta_tc_nocuda::qwen35moe_verify::run_modular_bench_if_applicable(
-                    &maya,
-                    explicit_gpus,
-                    bench_tg,
-                    bench_out.as_deref(),
-                )
+            #[cfg(all(feature = "nvidia-sm70", feature = "nvidia-sm120"))]
             {
-                res
-            } else {
-                volta_tc_nocuda::ds4_bench::run_ds4_bench_export(&maya, bench_out.as_deref())
+                let max_seq = if maya.max_context > 0 && maya.max_context <= 32768 {
+                    maya.max_context
+                } else {
+                    4096
+                };
+                volta_tc_nocuda::sm120_server::run_sm120_http_server(maya, Path::new(&dump_path), gpu, max_seq)
             }
+            #[cfg(not(all(feature = "nvidia-sm70", feature = "nvidia-sm120")))]
+            { feature_disabled("--serve-sm120", "nvidia-sm70,nvidia-sm120") }
+        }
+        "serve" => {
+            #[cfg(feature = "nvidia-sm70")]
+            {
+                if let Ok(cards) = volta_tc_nocuda::volta_dev::enumerate_cards() {
+                    if let Some(c) = cards.first() {
+                        println!(
+                            "Auto-detected GPU: /dev/nvidia{} ({}) -> backend: auto-serve",
+                            c.minor,
+                            c.arch_label()
+                        );
+                    }
+                }
+                volta_tc_nocuda::server::run_http_server(maya)
+            }
+            #[cfg(not(feature = "nvidia-sm70"))]
+            { feature_disabled("--serve", "nvidia-sm70") }
+        }
+        "bench" => {
+            #[cfg(all(feature = "verify", feature = "nvidia-sm70"))]
+            {
+                let is_qwen35_model = matches!(
+                    dyalith_formats::qwen35_loader::detect_model_arch(&maya.model_dir),
+                    Ok(dyalith_formats::qwen35_loader::DetectedModelArch::Qwen35)
+                );
+                let target_is_maxwell_or_pascal = volta_tc_nocuda::volta_dev::enumerate_cards()
+                    .ok()
+                    .map(|cards| {
+                        let sel = gpu.or_else(|| {
+                            if explicit_gpus {
+                                maya.gpus.first().copied()
+                            } else {
+                                None
+                            }
+                        });
+                        if let Some(g) = sel {
+                            cards
+                                .iter()
+                                .find(|c| c.minor as usize == g || c.index == g)
+                                .map(|c| c.is_maxwell_or_pascal())
+                                .unwrap_or(false)
+                        } else {
+                            cards.iter().any(|c| c.is_maxwell_or_pascal())
+                                && !cards.iter().any(|c| c.is_volta() || c.is_blackwell())
+                        }
+                    })
+                    .unwrap_or(false);
+                if is_qwen35_model && target_is_maxwell_or_pascal {
+                    #[cfg(feature = "nvidia-sm5x-sm6x")]
+                    {
+                        let req_g = gpu.or_else(|| {
+                            if explicit_gpus {
+                                maya.gpus.first().copied()
+                            } else {
+                                None
+                            }
+                        });
+                        volta_tc_nocuda::pascal_verify::run_pascal_qwen35_cli(
+                            req_g,
+                            &maya.model_dir,
+                            &prompt_text,
+                            maya.default_sampling.max_tokens,
+                            bench_tg,
+                            maya.max_context,
+                            true,
+                            maya.kv_cache_mode,
+                            maya.embd_mmap_mode,
+                        )
+                    }
+                    #[cfg(not(feature = "nvidia-sm5x-sm6x"))]
+                    { feature_disabled("--bench (Maxwell/Pascal)", "nvidia-sm5x-sm6x,verify") }
+                } else if let Some(res) =
+                    volta_tc_nocuda::qwen35moe_verify::run_modular_bench_if_applicable(
+                        &maya,
+                        explicit_gpus,
+                        bench_tg,
+                        bench_out.as_deref(),
+                    )
+                {
+                    res
+                } else {
+                    volta_tc_nocuda::ds4_bench::run_ds4_bench_export(&maya, bench_out.as_deref())
+                }
+            }
+            #[cfg(not(all(feature = "verify", feature = "nvidia-sm70")))]
+            { feature_disabled("--bench", "nvidia-sm70,verify") }
         }
         "budget" => {
-            let gpu_mib = enumerate_cards()
+            #[cfg(any(
+                feature = "nvidia-sm5x-sm6x",
+                feature = "nvidia-sm70",
+                feature = "nvidia-sm75",
+                feature = "nvidia-sm8x",
+                feature = "nvidia-sm89",
+                feature = "nvidia-sm120"
+            ))]
+            let gpu_mib = volta_tc_nocuda::volta_dev::enumerate_cards()
                 .ok()
                 .and_then(|cs| cs.into_iter().find(|c| c.minor as usize == maya.gpus[0]).map(|c| c.fb_mib as usize))
                 .unwrap_or(32768);
+            #[cfg(not(any(
+                feature = "nvidia-sm5x-sm6x",
+                feature = "nvidia-sm70",
+                feature = "nvidia-sm75",
+                feature = "nvidia-sm8x",
+                feature = "nvidia-sm89",
+                feature = "nvidia-sm120"
+            )))]
+            let gpu_mib = 32768usize;
             let b = compute_resource_budget(&maya, gpu_mib, read_host_ram_info());
             println!("{}", b.to_json());
             Ok(())
@@ -2784,31 +3173,111 @@ fn main() {
             Ok(())
         }
         "ds4-gen" => {
-            // Preserve legacy `--ds4-gen` Raw M=1 default unless `--dspark`, `--preset`, or `--config` explicitly enabled it
-            if config_path.is_none() && preset_opt.is_none() && dspark_explicit.is_none() {
-                maya.use_dspark = false;
+            #[cfg(feature = "nvidia-sm70")]
+            {
+                if config_path.is_none() && preset_opt.is_none() && dspark_explicit.is_none() {
+                    maya.use_dspark = false;
+                }
+                let run_cfg = volta_tc_nocuda::ds4_engine::Ds4RunConfig {
+                    maya,
+                    bench_repeat,
+                    stream: stream_out,
+                    interactive: interactive_repl,
+                    prompt: prompt_text.clone(),
+                };
+                volta_tc_nocuda::ds4_engine::run_ds4_generate(&run_cfg)
             }
-            let run_cfg = volta_tc_nocuda::ds4_engine::Ds4RunConfig {
-                maya,
-                bench_repeat,
-                stream: stream_out,
-                interactive: interactive_repl,
-                prompt: prompt_text,
-            };
-            volta_tc_nocuda::ds4_engine::run_ds4_generate(&run_cfg)
+            #[cfg(not(feature = "nvidia-sm70"))]
+            { feature_disabled("--ds4-gen", "nvidia-sm70") }
         }
-        "pack-suite" => run_pack_suite(gpu, iters),
-        "ns-suite" => run_ns_suite(gpu, iters),
-        "gemv-suite" => run_gemv_suite(gpu, iters),
-        "dump-ternary" => dump_ternary(&dump_mode, &dump_path),
-        "sass-one" => run_sass_one(gpu, &dump_mode, m, n, k, iters, cfg),
-        "dump-sass" => dump_sass(&dump_mode, &dump_path),
-        "dump-v3" => dump_sass_v3(&tile_sel, &dump_mode, &dump_path),
+        "pack-suite" => { #[cfg(feature = "nvidia-sm70")] { sm70_cli::run_pack_suite(gpu, iters) } #[cfg(not(feature = "nvidia-sm70"))] { feature_disabled("--pack-suite", "nvidia-sm70") } }
+        "ns-suite" => { #[cfg(feature = "nvidia-sm70")] { sm70_cli::run_ns_suite(gpu, iters) } #[cfg(not(feature = "nvidia-sm70"))] { feature_disabled("--ns-suite", "nvidia-sm70") } }
+        "gemv-suite" => { #[cfg(feature = "nvidia-sm70")] { sm70_cli::run_gemv_suite(gpu, iters) } #[cfg(not(feature = "nvidia-sm70"))] { feature_disabled("--gemv-suite", "nvidia-sm70") } }
+        "dump-ternary" => { #[cfg(feature = "nvidia-sm70")] { sm70_cli::dump_ternary(&dump_mode, &dump_path) } #[cfg(not(feature = "nvidia-sm70"))] { feature_disabled("--dump-ternary", "nvidia-sm70") } }
+        "sass-one" => {
+            #[cfg(feature = "nvidia-sm70")]
+            {
+                let cfg = volta_tc_nocuda::gemm_sm70::SassGemmConfig { hmma_stall, hmma_yield };
+                sm70_cli::run_sass_one(gpu, &dump_mode, m, n, k, iters, cfg)
+            }
+            #[cfg(not(feature = "nvidia-sm70"))]
+            { feature_disabled("--sass-one", "nvidia-sm70") }
+        }
+        "dump-sass" => { #[cfg(feature = "nvidia-sm70")] { sm70_cli::run_dump_sass(&dump_mode, &dump_path) } #[cfg(not(feature = "nvidia-sm70"))] { feature_disabled("--dump-sass", "nvidia-sm70") } }
+        "dump-v3" => { #[cfg(feature = "nvidia-sm70")] { sm70_cli::dump_sass_v3(&tile_sel, &dump_mode, &dump_path) } #[cfg(not(feature = "nvidia-sm70"))] { feature_disabled("--dump-v3", "nvidia-sm70") } }
         _ => unreachable!(),
     };
+
+    let _ = (
+        &cubin, &func, &dump_mode, &dump_path, m, n, k, iters, hmma_stall, hmma_yield, &tile_sel,
+        max_swiz, &preset_opt, dspark_explicit, &model_dir_opt, bench_repeat, &bench_out,
+        stream_out, interactive_repl, raw_prompt, bench_tg, &bench_pp, explicit_gpus, &prompt_text,
+        &config_path,
+    );
 
     if let Err(e) = res {
         eprintln!("[ERROR] {e}");
         std::process::exit(1);
     }
+}
+
+#[cfg(all(feature = "amd-cdna", feature = "amd-vega-rdna2", feature = "amd-rdna"))]
+fn run_audit_amd_cli() -> Result<(), String> {
+    println!("=== Dyalith AMD Zero-ROCm Umbrella Audit (HAL + 7 AMDGPU Architectures) ===");
+    println!("  Status: static audit + LLVM/UAPI cross-check; MI350X (gfx950) partial smoke run");
+    println!();
+
+    volta_tc_nocuda::audit_hal_amdkfd::run_audit_hal_amdkfd_cli()?;
+    println!();
+
+    let n_gfx906 = volta_tc_nocuda::dyalith_isa_vega_rdna2::kernels_vega_rdna2::all_gfx906_kernels().len();
+    volta_tc_nocuda::dyalith_isa_vega_rdna2::cli::run_audit_isa_gfx906_cli()?;
+    println!();
+
+    let n_gfx90a = dyalith_isa_cdna::kernels_cdna::all_cdna_kernels(
+        dyalith_isa_cdna::backend::CdnaTarget::Gfx90a,
+    )
+    .len();
+    dyalith_isa_cdna::audit_cdna::run_audit_isa_gfx90a_cli()?;
+    println!();
+
+    let n_gfx942 = dyalith_isa_cdna::kernels_cdna::all_cdna_kernels(
+        dyalith_isa_cdna::backend::CdnaTarget::Gfx942,
+    )
+    .len();
+    dyalith_isa_cdna::audit_cdna::run_audit_isa_gfx942_cli()?;
+    println!();
+
+    let n_gfx950 = dyalith_isa_cdna::kernels_cdna::all_cdna_kernels(
+        dyalith_isa_cdna::backend::CdnaTarget::Gfx950,
+    )
+    .len();
+    dyalith_isa_cdna::audit_cdna::run_audit_isa_gfx950_cli()?;
+    println!();
+
+    let n_gfx1030 = volta_tc_nocuda::dyalith_isa_vega_rdna2::kernels_vega_rdna2::all_gfx1030_kernels().len();
+    volta_tc_nocuda::dyalith_isa_vega_rdna2::cli::run_audit_isa_gfx1030_cli()?;
+    println!();
+
+    let n_gfx1100 = dyalith_isa_rdna::kernels_rdna::all_gfx1100_kernels().len();
+    dyalith_isa_rdna::audit_rdna::run_audit_isa_gfx1100_cli()?;
+    println!();
+
+    let n_gfx1200 = dyalith_isa_rdna::kernels_rdna::all_gfx1200_kernels().len();
+    dyalith_isa_rdna::audit_rdna::run_audit_isa_gfx1200_cli()?;
+    println!();
+
+    let total_kernels = n_gfx906 + n_gfx90a + n_gfx942 + n_gfx950 + n_gfx1030 + n_gfx1100 + n_gfx1200;
+    println!("=== AMD Zero-ROCm Umbrella Audit Summary ===");
+    println!(
+        "  HAL (dyalith-hal-amdkfd): PASS (0 violations)"
+    );
+    println!(
+        "  ISA totals: gfx906={n_gfx906}, gfx90a={n_gfx90a}, gfx942={n_gfx942}, gfx950={n_gfx950}, gfx1030={n_gfx1030}, gfx1100={n_gfx1100}, gfx1200={n_gfx1200}"
+    );
+    println!(
+        "[PASS] {total_kernels}/{total_kernels} kernels across 7 AMD archs passed static audit with 0 violations!"
+    );
+    println!("  Status: static audit + LLVM/UAPI cross-check; MI350X (gfx950) partial smoke run");
+    Ok(())
 }

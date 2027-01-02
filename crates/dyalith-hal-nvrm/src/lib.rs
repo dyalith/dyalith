@@ -2,6 +2,7 @@
 
 pub mod hal;
 pub mod nv_abi;
+pub mod p2p_probe;
 pub mod qmd_ampere;
 pub mod qmd_ada;
 pub mod qmd_blackwell;

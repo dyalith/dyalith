@@ -22,6 +22,7 @@ pub mod fusion;
 pub mod ingress;
 pub mod plan;
 pub mod policy;
+pub mod prespeech;
 pub mod probe;
 pub mod provenance;
 pub mod quarantine;
@@ -66,6 +67,10 @@ pub use provenance::{
 pub use probe::{
     dot_f16_f32, fit_contrastive_diagonal_lda, LedoitWolfMahalanobis, ShieldProbePack,
     Shp1LayerProbe, SHP1_MAGIC, SHP1_MAX_HEADS, SHP1_MAX_MAHA_DIM, SHP1_VERSION,
+};
+pub use prespeech::{
+    PrespeechAction, PrespeechAssessment, PrespeechConfig, PrespeechGuard,
+    ADVERSARIAL_WORD_SWAP_CAVEAT,
 };
 pub use quarantine::{
     apply_quarantine_logit_mask, validate_quarantined_output, QuarantineGrammarState,

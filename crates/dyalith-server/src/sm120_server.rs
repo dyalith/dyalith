@@ -132,6 +132,8 @@ struct LastStats {
     last_decode_tok_s: f64,
     last_prefill_tok_s: f64,
     last_ttft_ms: f64,
+    last_prompt_tokens: usize,
+    last_completion_tokens: usize,
     last_spec_accept: f64,
     last_reasoning_effort: String,
 }
@@ -196,16 +198,19 @@ impl Sm120ServerState {
         let ls = m.last_stats.lock().unwrap();
         let (pg_flagged, pg_blocked) = prompt_guard_metrics();
         format!(
-            "{{\"uptime_sec\":{:.1},\"active_requests\":{},\"active_batch_size\":{},\"total_requests\":{},\"aborted_requests\":{},\"total_tokens_generated\":{},\"last_decode_tok_s\":{:.2},\"last_prefill_tok_s\":{:.2},\"last_ttft_ms\":{:.2},\"active_prefill_done\":0,\"active_prefill_total\":0,\"active_prefill_tok_s\":0.0,\"total_prefill_tokens\":{},\"last_reasoning_effort\":{},\"last_reasoning_budget\":0,\"last_dspark_avg_accept\":{:.2},\"total_suffix_hits\":{},\"total_loop_guard_triggers\":0,\"gpu_hit_rate\":1.0,\"avg_cold_experts_per_layer\":0.0,\"lru_resident\":1,\"lru_capacity\":1,\"slot_positions\":[0],\"cont_batch_steps\":0,\"tree_spec_steps\":{},\"tree_spec_avg_nodes\":0.0,\"tree_spec_avg_accept\":{:.2},\"warm_ced_inline_runs\":0,\"warm_ced_skipped_toks\":0,\"decode_jitter_p50_us\":0.0,\"decode_jitter_p99_us\":0.0,\"engram_ram_gib\":0.0,\"sys_prefix_hits\":0,\"kv_format\":\"fp32+deltanet\",\"max_context\":{},\"engine\":\"dyalith-sm120\",\"arch\":\"sm_120a\",\"gpu\":{},\"zero_cuda\":true,\"weight_bytes\":{},\"ops_per_tok\":{},\"prompt_guard_mode\":{},\"prompt_guard_flagged\":{},\"prompt_guard_blocked\":{}}}",
+            "{{\"uptime_sec\":{:.1},\"active_requests\":{},\"active_batch_size\":{},\"total_requests\":{},\"requests_total\":{},\"aborted_requests\":{},\"total_tokens_generated\":{},\"last_decode_tok_s\":{:.2},\"last_prefill_tok_s\":{:.2},\"last_ttft_ms\":{:.2},\"last_prompt_tokens\":{},\"last_completion_tokens\":{},\"active_prefill_done\":0,\"active_prefill_total\":0,\"active_prefill_tok_s\":0.0,\"total_prefill_tokens\":{},\"last_reasoning_effort\":{},\"last_reasoning_budget\":0,\"last_dspark_avg_accept\":{:.2},\"total_suffix_hits\":{},\"total_loop_guard_triggers\":0,\"gpu_hit_rate\":1.0,\"avg_cold_experts_per_layer\":0.0,\"lru_resident\":1,\"lru_capacity\":1,\"slot_positions\":[0],\"cont_batch_steps\":0,\"tree_spec_steps\":{},\"tree_spec_avg_nodes\":0.0,\"tree_spec_avg_accept\":{:.2},\"warm_ced_inline_runs\":0,\"warm_ced_skipped_toks\":0,\"decode_jitter_p50_us\":0.0,\"decode_jitter_p99_us\":0.0,\"engram_ram_gib\":0.0,\"sys_prefix_hits\":0,\"prefix_cache_hits\":0,\"cached_tokens_total\":0,\"tool_calls_total\":0,\"kv_mode\":\"resident\",\"kv_format\":\"fp32+deltanet\",\"max_context\":{},\"max_seq\":{},\"engine\":\"dyalith-sm120\",\"model\":{},\"arch\":\"sm_120a\",\"tp\":1,\"allreduce\":\"none(tp1)\",\"gpu\":{},\"engine_ready\":true,\"zero_cuda\":true,\"weight_bytes\":{},\"ops_per_tok\":{},\"prompt_guard_mode\":{},\"prompt_guard_flagged\":{},\"prompt_guard_blocked\":{}}}",
             uptime,
             active,
             if active > 0 { 1 } else { 0 },
+            total_req,
             total_req,
             aborted,
             total_gen,
             ls.last_decode_tok_s,
             ls.last_prefill_tok_s,
             ls.last_ttft_ms,
+            ls.last_prompt_tokens,
+            ls.last_completion_tokens,
             total_pf,
             json_quote(if ls.last_reasoning_effort.is_empty() { "none" } else { &ls.last_reasoning_effort }),
             ls.last_spec_accept,
@@ -213,12 +218,27 @@ impl Sm120ServerState {
             spec_steps,
             ls.last_spec_accept,
             self.max_seq,
+            self.max_seq,
+            json_quote(&self.model_id),
             json_quote(&self.arch_label),
             self.total_weight_bytes,
             self.ops_per_tok,
             json_quote(self.cfg.prompt_guard.as_str()),
             pg_flagged,
             pg_blocked,
+        )
+    }
+
+    fn format_health_json(&self) -> String {
+        let uptime = self.metrics.started_at.elapsed().as_secs_f64();
+        format!(
+            "{{\"status\":\"ok\",\"engine\":\"dyalith-sm120\",\"arch\":\"sm_120a\",\"gpu\":{},\"model\":{},\"tp\":1,\"allreduce\":\"none(tp1)\",\"engine_ready\":true,\"zero_cuda\":true,\"gpus\":1,\"max_context\":{},\"max_seq\":{},\"native_max_context\":{},\"kv_mode\":\"resident\",\"kv_format\":\"fp32+deltanet\",\"uptime_sec\":{:.1}}}",
+            json_quote(&self.arch_label),
+            json_quote(&self.model_id),
+            self.max_seq,
+            self.max_seq,
+            self.max_seq,
+            uptime,
         )
     }
 }
@@ -307,16 +327,11 @@ fn handle_sm120_connection(mut stream: TcpStream, state: Arc<Sm120ServerState>) 
         return;
     }
     if req.method == "GET" && req.path == "/health" {
-        let uptime = state.metrics.started_at.elapsed().as_secs_f64();
-        let body = format!(
-            "{{\"status\":\"ok\",\"engine\":\"dyalith-sm120\",\"arch\":\"sm_120a\",\"gpu\":{},\"model\":{},\"zero_cuda\":true,\"gpus\":1,\"max_context\":{},\"native_max_context\":{},\"kv_mode\":\"resident\",\"kv_format\":\"fp32+deltanet\",\"uptime_sec\":{:.1}}}",
-            json_quote(&state.arch_label),
-            json_quote(&state.model_id),
-            state.max_seq,
-            state.max_seq,
-            uptime,
-        );
-        write_json(&mut stream, 200, "OK", &cors, &body);
+        write_json(&mut stream, 200, "OK", &cors, &state.format_health_json());
+        return;
+    }
+    if req.method == "GET" && req.path == "/api/metrics" {
+        write_json(&mut stream, 200, "OK", &cors, &state.format_metrics_json());
         return;
     }
 
@@ -331,9 +346,6 @@ fn handle_sm120_connection(mut stream: TcpStream, state: Arc<Sm120ServerState>) 
         }
         ("GET", "/api/config") => {
             write_json(&mut stream, 200, "OK", &cors, &redacted_config_json(cfg));
-        }
-        ("GET", "/api/metrics") => {
-            write_json(&mut stream, 200, "OK", &cors, &state.format_metrics_json());
         }
         ("GET", "/api/recent_requests") => {
             let rec = state.metrics.recent.lock().unwrap();
@@ -796,6 +808,8 @@ pub fn run_sm120_http_server(
                         ls.last_decode_tok_s = stats.decode_tok_s;
                         ls.last_prefill_tok_s = stats.prefill_tok_s;
                         ls.last_ttft_ms = stats.prefill_ms;
+                        ls.last_prompt_tokens = stats.prompt_tokens;
+                        ls.last_completion_tokens = stats.generated_tokens;
                         ls.last_spec_accept = stats.mean_tokens_per_step;
                         ls.last_reasoning_effort = job.reasoning_effort_label.clone();
                     }
@@ -952,5 +966,67 @@ mod tests {
         let fin_p = parse_json(fin.strip_prefix("data: ").unwrap().trim().as_bytes()).expect("valid final SSE JSON");
         assert!(fin_p.get("timings").is_some());
         assert!(fin_p.get("usage").is_some());
+    }
+
+    #[test]
+    fn test_sm120_unified_health_and_metrics_json() {
+        let (_tx, _rx) = mpsc::channel::<Sm120Job>();
+        let metrics = Arc::new(Sm120MetricsState {
+            started_at: Instant::now(),
+            active_requests: AtomicU64::new(1),
+            total_requests: AtomicU64::new(7),
+            aborted_requests: AtomicU64::new(0),
+            total_tokens_generated: AtomicU64::new(512),
+            total_prefill_tokens: AtomicU64::new(1024),
+            total_spec_steps: AtomicU64::new(12),
+            last_stats: Mutex::new(LastStats {
+                last_decode_tok_s: 140.25,
+                last_prefill_tok_s: 3696.5,
+                last_ttft_ms: 34.6,
+                last_prompt_tokens: 128,
+                last_completion_tokens: 64,
+                last_spec_accept: 11.58,
+                last_reasoning_effort: "low".to_string(),
+            }),
+            recent: Mutex::new(VecDeque::new()),
+        });
+        let state = Sm120ServerState {
+            cfg: MayaConfig::default(),
+            model_id: "Qwen3.5-9B-Q4_K_M".to_string(),
+            arch_label: "/dev/nvidia0 (sm_120a)".to_string(),
+            max_seq: 8192,
+            total_weight_bytes: 5_583_457_484,
+            ops_per_tok: 381,
+            metrics,
+            job_tx: Mutex::new(_tx),
+        };
+
+        let h = parse_json(state.format_health_json().as_bytes()).expect("valid /health JSON");
+        assert_eq!(h.get("engine").and_then(|v| v.as_str()), Some("dyalith-sm120"));
+        assert_eq!(h.get("model").and_then(|v| v.as_str()), Some("Qwen3.5-9B-Q4_K_M"));
+        assert_eq!(h.get("arch").and_then(|v| v.as_str()), Some("sm_120a"));
+        assert_eq!(h.get("tp").and_then(|v| v.as_f64()), Some(1.0));
+        assert_eq!(h.get("allreduce").and_then(|v| v.as_str()), Some("none(tp1)"));
+        assert_eq!(h.get("max_context").and_then(|v| v.as_f64()), Some(8192.0));
+        assert_eq!(h.get("max_seq").and_then(|v| v.as_f64()), Some(8192.0));
+        assert_eq!(h.get("kv_mode").and_then(|v| v.as_str()), Some("resident"));
+        assert_eq!(h.get("engine_ready").and_then(|v| v.as_bool()), Some(true));
+        assert_eq!(h.get("zero_cuda").and_then(|v| v.as_bool()), Some(true));
+
+        let m = parse_json(state.format_metrics_json().as_bytes()).expect("valid /api/metrics JSON");
+        assert_eq!(m.get("engine").and_then(|v| v.as_str()), Some("dyalith-sm120"));
+        assert_eq!(m.get("model").and_then(|v| v.as_str()), Some("Qwen3.5-9B-Q4_K_M"));
+        assert_eq!(m.get("tp").and_then(|v| v.as_f64()), Some(1.0));
+        assert_eq!(m.get("allreduce").and_then(|v| v.as_str()), Some("none(tp1)"));
+        assert_eq!(m.get("max_seq").and_then(|v| v.as_f64()), Some(8192.0));
+        assert_eq!(m.get("kv_mode").and_then(|v| v.as_str()), Some("resident"));
+        assert_eq!(m.get("engine_ready").and_then(|v| v.as_bool()), Some(true));
+        assert_eq!(m.get("total_requests").and_then(|v| v.as_f64()), Some(7.0));
+        assert_eq!(m.get("requests_total").and_then(|v| v.as_f64()), Some(7.0));
+        assert_eq!(m.get("last_prompt_tokens").and_then(|v| v.as_f64()), Some(128.0));
+        assert_eq!(m.get("last_completion_tokens").and_then(|v| v.as_f64()), Some(64.0));
+        assert_eq!(m.get("prefix_cache_hits").and_then(|v| v.as_f64()), Some(0.0));
+        assert_eq!(m.get("cached_tokens_total").and_then(|v| v.as_f64()), Some(0.0));
+        assert_eq!(m.get("tool_calls_total").and_then(|v| v.as_f64()), Some(0.0));
     }
 }

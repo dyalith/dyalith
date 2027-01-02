@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use crate::nv_abi::*;
-use crate::qmd_ampere::{QmdV03_00, AMPERE_SM80_SASS_VERSION, AMPERE_SM86_SASS_VERSION};
+use crate::qmd_ampere::{QmdV02_04, QmdV03_00, AMPERE_SM80_SASS_VERSION, AMPERE_SM86_SASS_VERSION};
 use crate::qmd_ada::{QmdV03_00 as QmdV03_00Ada, ADA_SM89_SASS_VERSION};
 use crate::qmd_blackwell::{
     sm_version_to_qmd_sass_version, QmdV05_00, BLACKWELL_SM120_SASS_VERSION,
@@ -1532,6 +1532,10 @@ pub fn enumerate_cards() -> Result<Vec<CardSummary>, String> {
     let mut out = Vec::new();
     for (idx, c) in cards.iter().enumerate() {
         if c.valid != 0 {
+            let dev_path = format!("/dev/nvidia{}", c.minor_number);
+            if !std::path::Path::new(&dev_path).exists() {
+                continue;
+            }
             out.push(CardSummary {
                 index: idx,
                 minor: c.minor_number,
@@ -2019,6 +2023,8 @@ impl VoltaDevice {
             GpuArchFamily::VoltaSm70 => 0x70,
             GpuArchFamily::TuringSm75 => TURING_SM75_SASS_VERSION,
             GpuArchFamily::AmpereSm80 => {
+                // On live GA100 (A100-PCIe-80GB, 0x20B5, 0xC6C0), OpenRM reports sm_version=0x802
+                // -> sass=0x82 (accepted by smoke_write_tid/vec_add; mirrors sm_120 0xA04 -> 0xA4).
                 if (0x800..0x900).contains(&sm_version) {
                     sm_version_to_qmd_sass_version(sm_version)
                 } else {
@@ -2272,13 +2278,12 @@ impl VoltaDevice {
         // 13. Initialize subchannel 1 (compute class) and subchannel 4 (DMA copy class)
         this.init_engines()?;
 
-        // On non-ReBAR GPUs (e.g. GTX 1070 on Haswell), NvIoctlCardInfo::fb_size reports the
-        // 256 MiB BAR1 aperture instead of actual GDDR5/HBM VRAM. Refresh fb_mib via RM FB_GET_INFO.
+        // NvIoctlCardInfo::fb_size reflects the PCIe BAR1 aperture: too small on non-ReBAR GPUs
+        // (e.g. 256 MiB on GTX 1070) and rounded up to a power-of-2 on ReBAR GPUs (e.g. 32768 MiB
+        // covering 23034 MiB physical VRAM on L4, 131072 MiB covering ~81920 MiB HBM2e on
+        // A100-PCIe-80GB). Always prefer RM FB_GET_INFO when non-zero.
         if let Ok((total_bytes, _free_bytes)) = this.query_vram_bytes() {
-            let real_mib = total_bytes / (1024 * 1024);
-            if real_mib > this.card.fb_mib {
-                this.card.fb_mib = real_mib;
-            }
+            this.card.fb_mib = refresh_fb_mib_from_rm(this.card.fb_mib, total_bytes);
         }
 
         Ok(this)
@@ -2367,7 +2372,7 @@ impl VoltaDevice {
         let heap_total = (infos[0].data as u64) * 1024;
         let heap_free = (infos[1].data as u64) * 1024;
         let ram_total = (infos[2].data as u64) * 1024;
-        let total = if heap_total > 0 { heap_total } else { ram_total.max(self.card.fb_mib * 1024 * 1024) };
+        let total = resolve_rm_vram_total_bytes(heap_total, ram_total, self.card.fb_mib);
         Ok((total, heap_free.min(total)))
     }
 
@@ -3246,9 +3251,17 @@ impl VoltaDevice {
         let seq = self.next_sem_val();
         let lmem_va = self.local_mem.gpu_va;
         // 128 KiB per TPC fits up to 128 TPCs inside the 16 MiB local_mem backing buffer (256 KiB on Volta 40 TPCs)
-        let lmem_per_tpc: u64 = if self.is_blackwell() || self.is_ada() || is_legacy_rm { 0x20000 } else { 0x40000 };
+        let lmem_per_tpc: u64 = if self.is_blackwell() || self.is_ada() || is_legacy_rm {
+            0x20000
+        } else {
+            0x40000
+        };
         let mut pb = Vec::with_capacity(64);
         push_mthd(&mut pb, 1, NVC3C0_SET_OBJECT, &[self.compute_class]);
+        if self.is_ampere_sm80() {
+            // Live GA100 (0xC6C0) libcuda.so emits NVC6C0_SET_SPA_VERSION (0x0310) = 0x0802.
+            push_mthd(&mut pb, 1, NVC6C0_SET_SPA_VERSION, &[0x0802]);
+        }
         if is_maxwell {
             // clb0c0.h / clb1c0.h expose 32-bit window methods only (0x0214 / 0x077C);
             // Mesa Nouveau nve4_compute.c programs 0xFE00_0000 and 0xFF00_0000.
@@ -3742,12 +3755,67 @@ impl VoltaDevice {
             qmd.set_block(block.0, block.1, block.2);
             qmd.set_program_addr(prog_va, 4096);
             qmd.set_resources(regs, barriers, smem_bytes, slm_bytes, threads);
+            qmd.set_cbuf(0, cbuf0_va, cbuf0_size);
+            if let Some((c2_va, c2_sz)) = const2_va {
+                qmd.set_cbuf(2, c2_va, c2_sz);
+            }
+            if clear_cache_inv {
+                qmd.clear_cache_invalidates();
+            }
+            if inv_data_only {
+                qmd.set_invalidate_shader_data_cache(true);
+            }
+            if let Some(next_va) = dep_qmd_va {
+                qmd.set_dependent_qmd(next_va);
+            }
+            unsafe {
+                ptr::copy_nonoverlapping(qmd.as_bytes().as_ptr(), dst_ptr, 256);
+            }
+        } else if self.is_ampere_sm80() {
+            // GA100 (0xC6C0, sm_80) uses QMDV02_04 (BARRIER_COUNT at w29[31:27], SASS at w31[31:24]).
+            let mut qmd = QmdV02_04::new(self.sass_version);
+            qmd.set_grid(grid.0, grid.1, grid.2);
+            qmd.set_block(block.0, block.1, block.2);
+            qmd.set_program_addr(prog_va, 4096);
+            qmd.set_resources(regs, barriers, smem_bytes, slm_bytes, threads);
+            qmd.set_cbuf(0, cbuf0_va, cbuf0_size);
+            if let Some((c2_va, c2_sz)) = const2_va {
+                qmd.set_cbuf(2, c2_va, c2_sz);
+            }
+            if clear_cache_inv {
+                qmd.clear_cache_invalidates();
+            }
+            if inv_data_only {
+                qmd.set_invalidate_shader_data_cache(true);
+            }
+            if let Some(next_va) = dep_qmd_va {
+                qmd.set_dependent_qmd(next_va);
+            }
+            unsafe {
+                ptr::copy_nonoverlapping(qmd.as_bytes().as_ptr(), dst_ptr, 256);
+            }
         } else if self.is_ampere() {
             let mut qmd = QmdV03_00::new(self.sass_version);
             qmd.set_grid(grid.0, grid.1, grid.2);
             qmd.set_block(block.0, block.1, block.2);
             qmd.set_program_addr(prog_va, 4096);
-            qmd.set_resources(regs, barriers, smem_bytes, slm_bytes, threads, self.is_ampere_sm80());
+            qmd.set_resources(regs, barriers, smem_bytes, slm_bytes, threads, false);
+            qmd.set_cbuf(0, cbuf0_va, cbuf0_size);
+            if let Some((c2_va, c2_sz)) = const2_va {
+                qmd.set_cbuf(2, c2_va, c2_sz);
+            }
+            if clear_cache_inv {
+                qmd.clear_cache_invalidates();
+            }
+            if inv_data_only {
+                qmd.set_invalidate_shader_data_cache(true);
+            }
+            if let Some(next_va) = dep_qmd_va {
+                qmd.set_dependent_qmd(next_va);
+            }
+            unsafe {
+                ptr::copy_nonoverlapping(qmd.as_bytes().as_ptr(), dst_ptr, 256);
+            }
         } else if self.is_ada() {
             let mut qmd = QmdV03_00Ada::new(self.sass_version);
             qmd.set_grid(grid.0, grid.1, grid.2);
@@ -4678,6 +4746,24 @@ impl VoltaDevice {
         Ok((total, segs))
     }
 
+    /// Read back QMD slot 0 diagnostic words for Ampere (`QmdV02_04` on `sm_80`, `QmdV03_00` on `sm_86`).
+    pub fn format_last_ampere_qmd_diag(&self) -> String {
+        let qmd_area = if self.is_blackwell() { BW_QMD_AREA_OFFSET } else { QMD_AREA_OFFSET };
+        let mut w = [0u32; 64];
+        unsafe {
+            ptr::copy_nonoverlapping(
+                self.gpfifo_buf.cpu_ptr.add(qmd_area) as *const u32,
+                w.as_mut_ptr(),
+                64,
+            );
+        }
+        if self.is_ampere_sm80() {
+            QmdV02_04 { words: w }.format_smem_diag()
+        } else {
+            QmdV03_00 { words: w }.format_smem_diag()
+        }
+    }
+
     /// Launch a compute kernel directly (`VOLTA_COMPUTE_A + QMDV02_02` on Volta, or `BLACKWELL_COMPUTE_B + QMDV05_00` on Blackwell)
     /// and return the **hardware GPU execution time in nanoseconds** (measured by GPU timestamps).
     #[allow(clippy::too_many_arguments)]
@@ -5303,5 +5389,59 @@ mod tests {
         assert!(rtx6000.arch_label().contains("6000 Ada"));
 
         assert_eq!(sm_version_to_qmd_sass_version(0x809), 0x89);
+    }
+
+    #[test]
+    fn test_refresh_fb_mib_handles_non_rebar_and_rebar_apertures() {
+        // Non-ReBAR GTX 1070: BAR1=256 MiB, RM reports 8112 MiB
+        assert_eq!(refresh_fb_mib_from_rm(256, 8112 * 1024 * 1024), 8112);
+        // ReBAR NVIDIA L4 (sm_89): BAR1=32768 MiB, RM reports 23034 MiB
+        assert_eq!(refresh_fb_mib_from_rm(32768, 23034 * 1024 * 1024), 23034);
+        // RTX A4000 / V100S / RTX 5090 RM values replace BAR1 nominal size
+        assert_eq!(refresh_fb_mib_from_rm(16384, 16110 * 1024 * 1024), 16110);
+        assert_eq!(refresh_fb_mib_from_rm(32768, 32501 * 1024 * 1024), 32501);
+        // Zero RM reply preserves card.fb_mib
+        assert_eq!(refresh_fb_mib_from_rm(32768, 0), 32768);
+        // Fallback helper prefers heap_total, then ram_total (never clamped up to BAR1), then card.fb_mib
+        let mib = 1024 * 1024;
+        assert_eq!(resolve_rm_vram_total_bytes(23034 * mib, 24576 * mib, 32768), 23034 * mib);
+        assert_eq!(resolve_rm_vram_total_bytes(0, 23034 * mib, 32768), 23034 * mib);
+        assert_eq!(resolve_rm_vram_total_bytes(0, 0, 32768), 32768 * mib);
+    }
+
+    #[test]
+    fn test_refresh_fb_mib_handles_a100_rebar_and_non_rebar() {
+        let mib = 1024 * 1024;
+        // ReBAR A100-PCIe-80GB: BAR1 aperture is 131072 MiB, RM reports ~81920 MiB HBM2e.
+        assert_eq!(refresh_fb_mib_from_rm(131072, 81920 * mib), 81920);
+        // Non-ReBAR GTX 1070: BAR1 is 256 MiB, RM reports 8112 MiB GDDR5.
+        assert_eq!(refresh_fb_mib_from_rm(256, 8112 * mib), 8112);
+        // Zero RM reply preserves card.fb_mib.
+        assert_eq!(refresh_fb_mib_from_rm(131072, 0), 131072);
+        // Never clamp ram_total up to the power-of-two BAR1 aperture when heap_total == 0.
+        assert_eq!(resolve_rm_vram_total_bytes(81920 * mib, 81920 * mib, 131072), 81920 * mib);
+        assert_eq!(resolve_rm_vram_total_bytes(0, 81920 * mib, 131072), 81920 * mib);
+        assert_eq!(resolve_rm_vram_total_bytes(0, 0, 131072), 131072 * mib);
+    }
+}
+
+#[inline]
+fn resolve_rm_vram_total_bytes(heap_total: u64, ram_total: u64, fallback_fb_mib: u64) -> u64 {
+    if heap_total > 0 {
+        heap_total
+    } else if ram_total > 0 {
+        ram_total
+    } else {
+        fallback_fb_mib * 1024 * 1024
+    }
+}
+
+#[inline]
+fn refresh_fb_mib_from_rm(card_fb_mib: u64, rm_total_bytes: u64) -> u64 {
+    let real_mib = rm_total_bytes / (1024 * 1024);
+    if real_mib > 0 {
+        real_mib
+    } else {
+        card_fb_mib
     }
 }

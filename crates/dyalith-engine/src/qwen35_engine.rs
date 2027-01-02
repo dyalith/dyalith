@@ -32,7 +32,9 @@ use std::thread::JoinHandle;
 use std::time::Instant;
 
 use dyalith_config::maya_config::SamplingParams;
+#[cfg(feature = "nvidia-sm120")]
 use dyalith_core::ir_contract::IsaBackend;
+use dyalith_core::sharding::{split_blocks_uneven, split_deltanet_uneven, split_ffn_uneven, split_gqa_uneven};
 use dyalith_formats::gguf::{build_iq3_u8x4_lut_bytes, GgufBpeTokenizer};
 use dyalith_formats::qwen35_loader::{
     PackedMatrix, PackedQuantKind, Qwen35ArchConfig, Qwen35ModelSource,
@@ -40,11 +42,14 @@ use dyalith_formats::qwen35_loader::{
 use dyalith_hal_nvrm::volta_dev::{
     enumerate_cards, BatchOp, BatchStep, GpuArchKind, PeerSysmemHandle, VoltaDevice,
 };
+#[cfg(feature = "nvidia-sm120")]
 use dyalith_isa_sm120::backend::Sm120Backend;
+#[cfg(feature = "nvidia-sm120")]
 use dyalith_isa_sm120::ops_sm120::{
     emit_gemv_bf16_f32_sm120, emit_kv_append_f32_sm120, emit_rmsnorm_f32_sm120,
     emit_swiglu_f32_sm120, emit_vec_add_f32_sm120,
 };
+#[cfg(feature = "nvidia-sm120")]
 use dyalith_isa_sm120::qwen35_sm120::{
     emit_argmax_f32_stage1_sm120, emit_argmax_f32_stage2_val_sm120,
     emit_attention_decode_d256_gated_f32_sm120, emit_conv1d_silu_k4_f32_sm120,
@@ -52,6 +57,7 @@ use dyalith_isa_sm120::qwen35_sm120::{
     emit_gemv_q5g32_bf16_f32_sm120, emit_gemv_q6g16_bf16_f32_sm120, emit_gemv_q8g32_f32_sm120,
     emit_qwen35_head_norm_rope_d256_sm120, emit_rmsnorm_gated_d128_f32_sm120,
 };
+#[cfg(feature = "nvidia-sm120")]
 use dyalith_isa_sm120::sass_sm120::GeneratedKernelSm120;
 use dyalith_isa_sm70::audit_sass::audit_kernel;
 use dyalith_isa_sm70::gemm_sm70::{
@@ -92,7 +98,23 @@ use dyalith_isa_sm70::qwen35_turbo_sm70::{
 use dyalith_runtime::multi_volta::{AllReduceHub, SpinBarrier};
 use dyalith_sampling::sampling::{build_target_distribution, sample_from_sparse_dist, Rng64};
 
-use crate::qwen35_sm120_engine::build_partial_rope_tables;
+#[cfg(feature = "nvidia-sm120")]
+pub(crate) use crate::qwen35_sm120_engine::build_partial_rope_tables;
+#[cfg(not(feature = "nvidia-sm120"))]
+pub(crate) fn build_partial_rope_tables(max_seq: usize, rope_dim: usize, freq_base: f32) -> (Vec<f32>, Vec<f32>) {
+    let half = rope_dim / 2;
+    let mut cos_tbl = vec![0.0f32; max_seq * half];
+    let mut sin_tbl = vec![0.0f32; max_seq * half];
+    for pos in 0..max_seq {
+        for j in 0..half {
+            let freq = 1.0f64 / (freq_base as f64).powf((2 * j) as f64 / (rope_dim as f64));
+            let ang = (pos as f64) * freq;
+            cos_tbl[pos * half + j] = ang.cos() as f32;
+            sin_tbl[pos * half + j] = ang.sin() as f32;
+        }
+    }
+    (cos_tbl, sin_tbl)
+}
 
 const AR_RING_SLOTS: usize = 8;
 const PREFILL_CHUNK_M: usize = 512;
@@ -162,13 +184,12 @@ pub fn discover_qwen35_gpus(
     Ok(chosen)
 }
 
-/// Partition `[0..vocab_size)` into `tp` contiguous shards `[v_start, v_end)`.
+/// Partition `[0..vocab_size)` into `tp` contiguous shards `[v_start, v_end)`
+/// (32-aligned whenever `vocab_size % 32 == 0 && vocab_size / 32 >= tp`).
 #[inline]
 pub fn vocab_shard_range(vocab_size: usize, rank: usize, tp: usize) -> (usize, usize) {
-    let base = vocab_size / tp;
-    let rem = vocab_size % tp;
-    let start = rank * base + rank.min(rem);
-    let len = base + usize::from(rank < rem);
+    let align = if vocab_size % 32 == 0 && vocab_size / 32 >= tp { 32 } else { 1 };
+    let (start, len) = split_blocks_uneven(vocab_size, align, rank, tp);
     (start, start + len)
 }
 
@@ -180,18 +201,8 @@ pub fn gqa_kv_shard_spec(
     rank: usize,
     tp: usize,
 ) -> (usize, usize, usize) {
-    let n_heads_local = n_heads / tp;
-    if n_kv_heads >= tp {
-        let n_kv_local = n_kv_heads / tp;
-        let kv_start = rank * n_kv_local;
-        let gqa_ratio = n_heads_local / n_kv_local;
-        (kv_start, n_kv_local, gqa_ratio)
-    } else {
-        // Replicate each KV head across `tp / n_kv_heads` consecutive ranks
-        let ranks_per_kv = tp / n_kv_heads;
-        let kv_start = rank / ranks_per_kv;
-        (kv_start, 1, n_heads_local)
-    }
+    let s = split_gqa_uneven(n_heads, n_kv_heads, rank, tp);
+    (s.kv_start, s.kv_count, s.gqa_ratio)
 }
 
 #[derive(Clone, Copy)]
@@ -739,6 +750,7 @@ fn upload_kernels_sm70(
     })
 }
 
+#[cfg(feature = "nvidia-sm120")]
 fn upload_kernels_sm120(dev: &mut VoltaDevice, stg_id: usize) -> Result<Qwen35Kernels, String> {
     let backend = Sm120Backend;
     let raw: [GeneratedKernelSm120; 16] = [
@@ -1155,7 +1167,13 @@ impl RankWorker {
         // 1. Upload architecture-specific audited SASS kernels
         let kernels = match arch {
             GpuArchKind::VoltaSm70 => upload_kernels_sm70(&mut dev, stg_id, tp)?,
+            #[cfg(feature = "nvidia-sm120")]
             GpuArchKind::BlackwellSm120 => upload_kernels_sm120(&mut dev, stg_id)?,
+            #[cfg(not(feature = "nvidia-sm120"))]
+            GpuArchKind::BlackwellSm120 => {
+                return Err("sm_120a support not compiled in; rebuild with --features nvidia-sm120".into());
+            }
+            #[cfg(feature = "nvidia-sm5x-sm6x")]
             GpuArchKind::PascalSm60 | GpuArchKind::PascalSm61 => {
                 let s = crate::qwen35_pascal::upload_qwen35_kernel_slots_sm6x(&mut dev, stg_id, arch)?;
                 let mk = |k: crate::qwen35_pascal::Sm6xKernelSlot| UploadedKernel {
@@ -1187,20 +1205,26 @@ impl RankWorker {
                     argmax_s1: mk(s[15]), argmax_s2: mk(s[16]),
                 }
             }
+            #[cfg(not(feature = "nvidia-sm5x-sm6x"))]
+            GpuArchKind::PascalSm60 | GpuArchKind::PascalSm61 => {
+                return Err("sm_60/sm_61 support not compiled in; rebuild with --features nvidia-sm5x-sm6x".into());
+            }
         };
 
-        // 2. Compute exact local sharded dimensions
-        let h_k_local = cfg.ssm_group_count / tp;
-        let h_v_local = cfg.ssm_time_step_rank / tp;
+        // 2. Compute exact local sharded dimensions (supports even and uneven 32-aligned TP!)
+        let (_, h_k_local, _, h_v_local) =
+            split_deltanet_uneven(cfg.ssm_group_count, cfg.ssm_time_step_rank, rank, tp);
         let ssm_inner_local = h_v_local * cfg.ssm_state_size;
         let conv_channels_local = 2 * h_k_local * cfg.ssm_state_size + ssm_inner_local;
-        let n_heads_local = cfg.n_heads / tp;
-        let (kv_head_start, n_kv_local, gqa_ratio_local) =
-            gqa_kv_shard_spec(cfg.n_heads, cfg.n_kv_heads, rank, tp);
+        let gqa_shard = split_gqa_uneven(cfg.n_heads, cfg.n_kv_heads, rank, tp);
+        let n_heads_local = gqa_shard.q_count;
+        let kv_head_start = gqa_shard.kv_start;
+        let n_kv_local = gqa_shard.kv_count;
+        let gqa_ratio_local = gqa_shard.gqa_ratio;
         let q_local = n_heads_local * cfg.head_dim;
         let q_full_local = q_local * 2;
         let kv_local = n_kv_local * cfg.head_dim;
-        let inter_local = cfg.inter_dim / tp;
+        let (ffn_start, inter_local) = split_ffn_uneven(cfg.inter_dim, rank, tp);
         let (v_start, v_end) = vocab_shard_range(cfg.vocab_size, rank, tp);
         let vocab_local = v_end - v_start;
 
@@ -1341,13 +1365,12 @@ impl RankWorker {
         let v_elem_rows = source.deltanet_v_elem_indices(rank, tp);
         let v_head_rows = source.deltanet_v_head_indices(rank, tp);
         let ssm_out_cols = source.deltanet_ssm_out_col_ranges(rank, tp);
-        let q_row_start = rank * q_full_local;
+        let q_row_start = gqa_shard.q_start * cfg.head_dim * 2;
         let q_row_end = q_row_start + q_full_local;
         let kv_row_start = kv_head_start * cfg.head_dim;
         let kv_row_end = kv_row_start + kv_local;
-        let wo_col_start = rank * q_local;
+        let wo_col_start = gqa_shard.q_start * cfg.head_dim;
         let wo_col_end = wo_col_start + q_local;
-        let ffn_start = rank * inter_local;
         let ffn_end = ffn_start + inter_local;
 
         let total_cpus = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(8);
@@ -4899,10 +4922,27 @@ mod tests {
         for r in 0..4 {
             assert_eq!(gqa_kv_shard_spec(24, 4, r, 4), (r, 1, 6));
         }
+        // 27B: 24 Q heads, 4 KV heads, TP=3 -> whole KV groups [2, 1, 1] -> [12Q, 6Q, 6Q]
+        assert_eq!(gqa_kv_shard_spec(24, 4, 0, 3), (0, 2, 6));
+        assert_eq!(gqa_kv_shard_spec(24, 4, 1, 3), (2, 1, 6));
+        assert_eq!(gqa_kv_shard_spec(24, 4, 2, 3), (3, 1, 6));
         // 0.8B / 2B: 8 Q heads, 2 KV heads, TP=4 -> R0,R1 share KV 0; R2,R3 share KV 1
         assert_eq!(gqa_kv_shard_spec(8, 2, 0, 4), (0, 1, 2));
         assert_eq!(gqa_kv_shard_spec(8, 2, 1, 4), (0, 1, 2));
         assert_eq!(gqa_kv_shard_spec(8, 2, 2, 4), (1, 1, 2));
         assert_eq!(gqa_kv_shard_spec(8, 2, 3, 4), (1, 1, 2));
+        // 0.8B TP=3 -> [2Q/kv0, 2Q/kv0, 4Q/kv1]
+        assert_eq!(gqa_kv_shard_spec(8, 2, 0, 3), (0, 1, 2));
+        assert_eq!(gqa_kv_shard_spec(8, 2, 1, 3), (0, 1, 2));
+        assert_eq!(gqa_kv_shard_spec(8, 2, 2, 3), (1, 1, 4));
+    }
+
+    #[test]
+    fn test_vocab_shard_range_32_aligned_tp3() {
+        let sh: Vec<(usize, usize)> = (0..3).map(|r| vocab_shard_range(248_320, r, 3)).collect();
+        assert_eq!(sh, vec![(0, 82_784), (82_784, 165_568), (165_568, 248_320)]);
+        for (s, e) in sh {
+            assert_eq!((e - s) % 32, 0);
+        }
     }
 }

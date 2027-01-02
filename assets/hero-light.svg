@@ -12,18 +12,18 @@
     <text x="110" y="84" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16.5" font-weight="500" letter-spacing="0.2" fill="#475569">Bare-Metal, Bit-Exact AI Inference Engine</text>
   </g>
 
-  <g transform="translate(80, 134)">
-    <rect x="0" y="0" width="720" height="34" rx="8" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.2"/>
-    <text x="360" y="21.5" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="600" fill="#64748B">
+  <g transform="translate(50, 134)">
+    <rect x="0" y="0" width="780" height="34" rx="8" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.2"/>
+    <text x="390" y="21.5" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="600" fill="#64748B">
       <tspan fill="#B47818">PURE RUST</tspan>
       <tspan> (0 CRATES)  ·  </tspan>
-      <tspan fill="#059669">0 CUDA</tspan>
+      <tspan fill="#059669">0 CUDA · 0 ROCM</tspan>
       <tspan>  ·  </tspan>
-      <tspan fill="#0E1116">128-BIT SASS</tspan>
+      <tspan fill="#0E1116">17 ARCHS · 818 KERNELS</tspan>
       <tspan>  ·  </tspan>
-      <tspan fill="#059669">0 ULP EXACT</tspan>
+      <tspan fill="#059669">0 ULP</tspan>
       <tspan>  ·  </tspan>
-      <tspan fill="#B47818">1M–10.5M CTX</tspan>
+      <tspan fill="#B47818">10.5M CTX</tspan>
     </text>
   </g>
 </svg>

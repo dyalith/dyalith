@@ -21,7 +21,7 @@
 //! - **Georgi Gerganov, `llama.cpp`, `ik_llama.cpp`, & `ggml` contributors** — GGUF/GGML `Q4_K`/`Q5_K`/`Q6_K`/`IQ4_XS` specs.
 //! - **J. Su et al. (2021)** — Rotary Position Embedding (RoPE); **B. Zhang & R. Sennrich (2019)** — RMSNorm.
 //!
-//! Verification status: statically-audited + `nvdisasm`-verified (awaiting live silicon).
+//! Status: static audit + nvdisasm check; tested on RTX A4000 (sm_86).
 //!
 //! License: MIT-NoClaude-OpenAI-1.0.
 
@@ -98,6 +98,145 @@ pub fn emit_smoke_write_tid_sm8x(target: AmpereTarget) -> GeneratedKernelSm8x {
     a.finish_kernel("smoke_write_tid_sm8x", 16, 1, 0, 32)
 }
 
+/// Diagnostic isolation probe 1: declares `smem=256 B`, zero SMEM ops, zero `BAR.SYNC`.
+/// Isolates GA100 (`0xC6C0`) QMD `SHARED_MEMORY_SIZE > 0` scheduling from SASS instructions.
+/// Params (`0x160`): `[p_out: u64, n: u32]`.
+pub fn emit_probe_smem_alloc_only_sm8x(target: AmpereTarget) -> GeneratedKernelSm8x {
+    let mut a = Sm8xAsm::new(target);
+    a.emit_prologue();
+    a.ldc64_param(2, 0x00, Ctrl::stall(2));
+    a.ldc32_param(4, 0x08, Ctrl::stall(2));
+    a.s2r(5, SReg::TidX, Ctrl::stall(2).wr(0));
+    a.isetp(CmpOp::Ge, false, 1, 5, 4, Ctrl::pred_stall().wait_bar(0));
+    let l_exit = a.new_label();
+    a.bra_p(Pred::P(1), l_exit, Ctrl::stall(5));
+    a.lea64_u32_mul_imm(8, 2, 5, 4, 10);
+    a.stg(MemWidth::B32, 8, 5, 0, Ctrl::stall(4));
+    a.bind_label(l_exit);
+    a.exit(Ctrl::stall(5));
+    a.bra_self();
+    a.finish_kernel("probe_smem_alloc_only_sm8x", 16, 1, 256, 32)
+}
+
+/// Diagnostic isolation probe 2: declares `smem=256 B`, executes `STS.32` + `LDS.32`, zero `BAR.SYNC`, zero `LDGSTS`.
+/// Params (`0x160`): `[p_out: u64, n: u32]`.
+pub fn emit_probe_smem_sts_lds_sm8x(target: AmpereTarget) -> GeneratedKernelSm8x {
+    let mut a = Sm8xAsm::new(target);
+    a.emit_prologue();
+    a.ldc64_param(2, 0x00, Ctrl::stall(2));
+    a.ldc32_param(4, 0x08, Ctrl::stall(2));
+    a.s2r(5, SReg::TidX, Ctrl::stall(2).wr(0));
+    a.isetp(CmpOp::Ge, false, 1, 5, 4, Ctrl::pred_stall().wait_bar(0));
+    let l_exit = a.new_label();
+    a.bra_p(Pred::P(1), l_exit, Ctrl::stall(5));
+    a.shf_l_imm(6, 5, 2, Ctrl::alu_stall()); // tid * 4 B
+    a.sts(MemWidth::B32, 6, 5, 0, Ctrl::stall(2).rd(4));
+    a.nop(Ctrl::stall(6).wait_bar(4));
+    a.lds(MemWidth::B32, 7, 6, 0, Ctrl::stall(2).wr(2));
+    a.lea64_u32_mul_imm(8, 2, 5, 4, 10);
+    a.stg(MemWidth::B32, 8, 7, 0, Ctrl::stall(4).wait_bar(2));
+    a.bind_label(l_exit);
+    a.exit(Ctrl::stall(5));
+    a.bra_self();
+    a.finish_kernel("probe_smem_sts_lds_sm8x", 16, 1, 256, 32)
+}
+
+/// Diagnostic isolation probe 3: declares `smem=256 B`, executes `STS.32` + `BAR.SYNC` + `LDS.32`, zero `LDGSTS`.
+/// Params (`0x160`): `[p_out: u64, n: u32]`.
+pub fn emit_probe_smem_bar_sync_sm8x(target: AmpereTarget) -> GeneratedKernelSm8x {
+    emit_probe_smem_bar_sync_variant_sm8x(target, "defer")
+        .expect("default 'defer' BAR.SYNC probe variant must exist")
+}
+
+/// Diagnostic variant builder for isolating GA100 (`0xC6C0`) `BAR.SYNC` behavior without altering
+/// production `sm_80`/`sm_86` kernels:
+/// `defer` (default), `blocking`, `yield`, `direct_lds`, `no_bra`, `sts_no_rd`,
+/// `bar_only`, `bar_only_blocking`, `no_bra_bar_only`.
+pub fn emit_probe_smem_bar_sync_variant_sm8x(
+    target: AmpereTarget,
+    variant: &str,
+) -> Result<GeneratedKernelSm8x, String> {
+    let mut a = Sm8xAsm::new(target);
+    a.emit_prologue();
+    a.ldc64_param(2, 0x00, Ctrl::stall(2));
+    a.ldc32_param(4, 0x08, Ctrl::stall(2));
+    a.s2r(5, SReg::TidX, Ctrl::stall(2).wr(0));
+    let l_exit = a.new_label();
+    match variant {
+        "no_bra" => {
+            a.nop(Ctrl::stall(2).wait_bar(0));
+            a.shf_l_imm(6, 5, 2, Ctrl::alu_stall());
+            a.sts(MemWidth::B32, 6, 5, 0, Ctrl::stall(2).rd(4));
+            a.nop(Ctrl::stall(2).wait_bar(4));
+            a.bar_sync(Ctrl::stall(6));
+            a.nop(Ctrl::stall(4));
+            a.lds(MemWidth::B32, 7, 6, 0, Ctrl::stall(2).wr(2));
+            a.lea64_u32_mul_imm(8, 2, 5, 4, 10);
+            a.stg(MemWidth::B32, 8, 7, 0, Ctrl::stall(4).wait_bar(2));
+            a.bind_label(l_exit);
+        }
+        "no_bra_bar_only" => {
+            a.nop(Ctrl::stall(2).wait_bar(0));
+            a.bar_sync(Ctrl::stall(6));
+            a.nop(Ctrl::stall(4));
+            a.isetp(CmpOp::Ge, false, 1, 5, 4, Ctrl::pred_stall());
+            a.bra_p(Pred::P(1), l_exit, Ctrl::stall(5));
+            a.lea64_u32_mul_imm(8, 2, 5, 4, 10);
+            a.stg(MemWidth::B32, 8, 5, 0, Ctrl::stall(4));
+            a.bind_label(l_exit);
+        }
+        "bar_only" | "bar_only_blocking" => {
+            a.isetp(CmpOp::Ge, false, 1, 5, 4, Ctrl::pred_stall().wait_bar(0));
+            a.bra_p(Pred::P(1), l_exit, Ctrl::stall(5));
+            if variant == "bar_only_blocking" {
+                a.bar_sync_blocking(Ctrl::stall(6));
+            } else {
+                a.bar_sync(Ctrl::stall(6));
+            }
+            a.nop(Ctrl::stall(4));
+            a.lea64_u32_mul_imm(8, 2, 5, 4, 10);
+            a.stg(MemWidth::B32, 8, 5, 0, Ctrl::stall(4));
+            a.bind_label(l_exit);
+        }
+        "defer" | "blocking" | "yield" | "direct_lds" | "sts_no_rd" => {
+            a.isetp(CmpOp::Ge, false, 1, 5, 4, Ctrl::pred_stall().wait_bar(0));
+            a.bra_p(Pred::P(1), l_exit, Ctrl::stall(5));
+            a.shf_l_imm(6, 5, 2, Ctrl::alu_stall()); // tid * 4 B
+            if variant == "sts_no_rd" {
+                a.sts(MemWidth::B32, 6, 5, 0, Ctrl::stall(4));
+            } else {
+                a.sts(MemWidth::B32, 6, 5, 0, Ctrl::stall(2).rd(4));
+                a.nop(Ctrl::stall(2).wait_bar(4));
+            }
+            match variant {
+                "blocking" => a.bar_sync_blocking(Ctrl::stall(6)),
+                "yield" => a.bar_sync(Ctrl::stall(6).with_yield()),
+                _ => a.bar_sync(Ctrl::stall(6)),
+            }
+            if variant != "direct_lds" {
+                a.nop(Ctrl::stall(4));
+            }
+            a.lds(MemWidth::B32, 7, 6, 0, Ctrl::stall(2).wr(2));
+            a.lea64_u32_mul_imm(8, 2, 5, 4, 10);
+            a.stg(MemWidth::B32, 8, 7, 0, Ctrl::stall(4).wait_bar(2));
+            a.bind_label(l_exit);
+        }
+        other => {
+            return Err(format!(
+                "unknown sm8x barrier probe variant '{other}' (expected defer|blocking|yield|direct_lds|no_bra|sts_no_rd|bar_only|bar_only_blocking|no_bra_bar_only|bar2|smem0_bar|bar_2warps)"
+            ));
+        }
+    }
+    a.exit(Ctrl::stall(5));
+    a.bra_self();
+    let name = if variant == "defer" {
+        "probe_smem_bar_sync_sm8x".to_string()
+    } else {
+        format!("probe_smem_bar_sync_{variant}_sm8x")
+    };
+    Ok(a.finish_kernel(&name, 16, 1, 256, 32))
+}
+
 /// 2. Native Ampere async-copy (`cp.async`) verification kernel (`LDGSTS.E.128` + `LDGDEPBAR` + `DEPBAR.LE SB0, 0x0`).
 /// Params (`0x160`): `[p_src: u64, p_dst: u64, n_vec4: u32]`.
 /// Launch: `block = (32, 1, 1)`, `smem = 512 B`.
@@ -117,9 +256,9 @@ pub fn emit_cp_async_copy_sm8x(target: AmpereTarget) -> GeneratedKernelSm8x {
     a.lea64_u32_mul_imm(12, 2, 9, 16, 14);
     a.lea64_u32_mul_imm(16, 4, 9, 16, 14);
     // Async copy 16 bytes directly Global -> Shared bypassing L1 (`cp.async.cg.shared.global`)
-    a.ldgsts_128(10, 12, true, Ctrl::stall(4).rd(1));
+    a.ldgsts_128(10, 12, true, Ctrl::stall(4));
     a.ldgdepbar(Ctrl::stall(2).wr(0));
-    a.depbar_le_sb0(Ctrl::stall(4));
+    a.depbar_le_sb0(Ctrl::stall(4).with_yield());
     a.bar_sync(Ctrl::stall(6));
     a.nop(Ctrl::stall(4));
     a.lds(MemWidth::B128, 20, 10, 0, Ctrl::stall(2).wr(2));
@@ -127,7 +266,7 @@ pub fn emit_cp_async_copy_sm8x(target: AmpereTarget) -> GeneratedKernelSm8x {
     a.bind_label(l_exit);
     a.exit(Ctrl::stall(5));
     a.bra_self();
-    a.finish_kernel("cp_async_copy_sm8x", 24, 1, 512, 32)
+    a.finish_kernel("cp_async_copy_sm8x", 32, 1, 512, 32)
 }
 
 /// 3. Shared helper for `HMMA.16816.{F32,BF16}` and `IMMA.16832.S8.S8` single-warp smoke/test kernels.
@@ -148,10 +287,13 @@ fn emit_mma_16x8_sm8x(target: AmpereTarget, name: &str, mode: u8) -> GeneratedKe
     a.lea64_u32_mul_imm(26, 16, 22, 16, 28); // p_b + lane*16
     a.ldg(MemWidth::B128, 8, 24, 0, Ctrl::stall(2).wr(1));
     a.ldg(MemWidth::B128, 12, 26, 0, Ctrl::stall(2).wr(2));
-    a.lea64_u32_mul_imm(24, 18, 22, 16, 28); // p_c + lane*16
-    a.ldg(MemWidth::B128, 4, 24, 0, Ctrl::stall(2).wr(3));
-    a.sts(MemWidth::B128, 23, 8, 0, Ctrl::stall(2).wait_bar(1));
-    a.sts(MemWidth::B128, 23, 12, 512, Ctrl::stall(2).wait_bar(2));
+    // Keep p_c in its own pair (R30..31) so LDG #1's R24..25 is never overwritten before issue.
+    a.lea64_u32_mul_imm(30, 18, 22, 16, 28); // p_c + lane*16
+    a.ldg(MemWidth::B128, 4, 30, 0, Ctrl::stall(2).wr(3));
+    // Track STS RF reads on SB4/SB5 and drain before BAR.SYNC so LDSM cannot clobber R8..15 early.
+    a.sts(MemWidth::B128, 23, 8, 0, Ctrl::stall(2).rd(4).wait_bar(1));
+    a.sts(MemWidth::B128, 23, 12, 512, Ctrl::stall(2).rd(5).wait_bar(2));
+    a.nop(Ctrl::stall(2).wait(0x30));
     a.bar_sync(Ctrl::stall(6));
     a.nop(Ctrl::stall(4));
     // LDSM warp matrix fragment load
@@ -166,7 +308,7 @@ fn emit_mma_16x8_sm8x(target: AmpereTarget, name: &str, mode: u8) -> GeneratedKe
     a.stg(MemWidth::B128, 26, 4, 0, Ctrl::stall(5));
     a.exit(Ctrl::stall(5));
     a.bra_self();
-    a.finish_kernel(name, 32, 1, 1024, 32)
+    a.finish_kernel(name, 40, 1, 1024, 32)
 }
 
 pub fn emit_hmma_16816_f32_sm8x(target: AmpereTarget) -> GeneratedKernelSm8x {
@@ -191,15 +333,18 @@ pub fn emit_dmma_884_f64_sm80() -> GeneratedKernelSm8x {
     a.ldc64_param(16, 0x10, Ctrl::stall(2)); // p_c
     a.ldc64_param(18, 0x18, Ctrl::stall(2)); // p_d
     a.s2r(20, SReg::LaneId, Ctrl::stall(2).wr(0));
+    // Wait for S2R LaneId (SB0) before computing addresses; keep distinct pairs R22/R24/R26.
+    a.nop(Ctrl::stall(2).wait_bar(0));
     a.lea64_u32_mul_imm(22, 12, 20, 8, 28);
     a.ldg(MemWidth::B64, 2, 22, 0, Ctrl::stall(2).wr(1));
-    a.lea64_u32_mul_imm(22, 14, 20, 8, 28);
-    a.ldg(MemWidth::B64, 4, 22, 0, Ctrl::stall(2).wr(2));
-    a.lea64_u32_mul_imm(22, 16, 20, 16, 28);
-    a.ldg(MemWidth::B128, 8, 22, 0, Ctrl::stall(2).wr(3));
-    a.dmma_884_f64(8, 2, 4, 8, Ctrl::stall(11).wait(0x0E));
+    a.lea64_u32_mul_imm(24, 14, 20, 8, 28);
+    a.ldg(MemWidth::B64, 4, 24, 0, Ctrl::stall(2).wr(2));
+    a.lea64_u32_mul_imm(26, 16, 20, 16, 28);
+    a.ldg(MemWidth::B128, 8, 26, 0, Ctrl::stall(2).wr(3));
+    // Track DMMA.884 completion on SB0 (matching ptxas -arch=sm_80) and wait before STG.E.128.
+    a.dmma_884_f64(8, 2, 4, 8, Ctrl::stall(11).wr(0).wait(0x0E));
     a.lea64_u32_mul_imm(22, 18, 20, 16, 28);
-    a.stg(MemWidth::B128, 22, 8, 0, Ctrl::stall(5));
+    a.stg(MemWidth::B128, 22, 8, 0, Ctrl::stall(5).wait_bar(0));
     a.exit(Ctrl::stall(5));
     a.bra_self();
     a.finish_kernel("dmma_884_f64_sm80", 32, 1, 0, 32)
@@ -401,7 +546,7 @@ pub fn emit_kv_append_f32_sm8x(target: AmpereTarget) -> GeneratedKernelSm8x {
     a.bind_label(l_exit);
     a.exit(Ctrl::stall(5));
     a.bra_self();
-    a.finish_kernel("kv_append_f32_sm8x", 24, 1, 0, 256)
+    a.finish_kernel("kv_append_f32_sm8x", 32, 1, 0, 256)
 }
 
 /// 10. Causal 4-tap Conv1D + state update + SiLU (`conv1d_silu_k4_sm8x`).
@@ -448,7 +593,7 @@ pub fn emit_conv1d_silu_k4_sm8x(target: AmpereTarget) -> GeneratedKernelSm8x {
     a.bind_label(l_exit);
     a.exit(Ctrl::stall(5));
     a.bra_self();
-    a.finish_kernel("conv1d_silu_k4_sm8x", 32, 1, 0, 256)
+    a.finish_kernel("conv1d_silu_k4_sm8x", 40, 1, 0, 256)
 }
 
 /// 11. Gated DeltaNet recurrent step (`d=128`, 1 warp/head, rank-1 state update + output dot).
@@ -617,7 +762,7 @@ pub fn emit_head_norm_rope_d256_sm8x(target: AmpereTarget) -> GeneratedKernelSm8
     a.bind_label(l_exit);
     a.exit(Ctrl::stall(5));
     a.bra_self();
-    a.finish_kernel("head_norm_rope_d256_sm8x", 32, 1, 0, 32)
+    a.finish_kernel("head_norm_rope_d256_sm8x", 40, 1, 0, 32)
 }
 
 /// 13. Online-softmax GQA gated attention decode (`d=256`, 1 warp/query head).
@@ -694,7 +839,7 @@ pub fn emit_attn_decode_d256_gated_sm8x(target: AmpereTarget) -> GeneratedKernel
     a.bind_label(l_exit);
     a.exit(Ctrl::stall(5));
     a.bra_self();
-    a.finish_kernel("attn_decode_d256_gated_sm8x", 40, 1, 0, 32)
+    a.finish_kernel("attn_decode_d256_gated_sm8x", 48, 1, 0, 32)
 }
 
 /// 14. Generic Ampere BF16 GEMV (`gemv_bf16_sm8x`) using native shift-left-16 BF16->FP32
@@ -842,7 +987,7 @@ fn emit_gemv_quant_sm8x(target: AmpereTarget, name: &str, kind: u8) -> Generated
     a.bind_label(l_exit);
     a.exit(Ctrl::stall(5));
     a.bra_self();
-    a.finish_kernel(name, 40, 1, 0, 32)
+    a.finish_kernel(name, 48, 1, 0, 32)
 }
 
 /// 16. Branchless `EXL3` trellis GEMV using `mul1` (`0x83DC_D12D`) + native `IDP.4A.S8.S8`.
@@ -1071,5 +1216,96 @@ mod tests {
         let rep = audit_kernel_sm8x(&bad);
         assert!(!rep.ok());
         assert!(rep.violations.iter().any(|v| v.contains("DMMA.884 is forbidden on sm_86")));
+    }
+
+    #[test]
+    fn sm80_mma_and_dmma_scoreboard_invariants() {
+        let insns = |code: &[u8]| -> Vec<(u64, u64)> {
+            code.chunks_exact(16)
+                .map(|c| {
+                    (
+                        u64::from_le_bytes(c[0..8].try_into().unwrap()),
+                        u64::from_le_bytes(c[8..16].try_into().unwrap()),
+                    )
+                })
+                .collect()
+        };
+
+        // DMMA.884 must wait on S2R LaneId SB0, write SB0 on DMMA, and wait SB0 before STG.E.128.
+        let k_dmma = emit_dmma_884_f64_sm80();
+        let d_insns = insns(&k_dmma.code);
+        let s2r_idx = d_insns.iter().position(|(lo, _)| (lo & 0xFFF) == 0x919).unwrap();
+        let dmma_idx = d_insns.iter().position(|(lo, _)| (lo & 0xFFF) == 0x23f).unwrap();
+        let stg_idx = d_insns.iter().position(|(lo, _)| (lo & 0xFFF) == 0x986).unwrap();
+        assert_eq!((d_insns[s2r_idx].1 >> 46) & 7, 0); // S2R wr=0
+        assert_ne!((d_insns[s2r_idx + 1].1 >> 52) & 0x3F & 1, 0); // wait SB0 before lea64
+        assert_eq!((d_insns[dmma_idx].1 >> 46) & 7, 0); // DMMA wr=0
+        assert_ne!((d_insns[stg_idx].1 >> 52) & 0x3F & 1, 0); // STG waits SB0
+
+        // HMMA.16816 must use distinct LDG address pairs and drain STS rd_bar(4/5) before BAR.SYNC.
+        let k_hmma = emit_hmma_16816_f32_sm8x(AmpereTarget::Sm80);
+        let rep = audit_kernel_sm8x(&k_hmma);
+        assert!(rep.ok(), "{:?}", rep.violations);
+        assert!((rep.max_gpr_used as u32) <= rep.declared_regs.saturating_sub(3));
+        let h_insns = insns(&k_hmma.code);
+        let ldg_addrs: Vec<u8> = h_insns
+            .iter()
+            .filter(|(lo, _)| (lo & 0xFFF) == 0x981)
+            .map(|(lo, _)| ((lo >> 24) & 0xFF) as u8)
+            .collect();
+        assert_eq!(ldg_addrs, vec![24, 26, 30]);
+        let sts_rds: Vec<u64> = h_insns
+            .iter()
+            .filter(|(lo, _)| (lo & 0xFFF) == 0x388)
+            .map(|(_, hi)| (hi >> 49) & 7)
+            .collect();
+        assert_eq!(sts_rds, vec![4, 5]);
+        let bar_idx = h_insns.iter().position(|(lo, _)| (lo & 0xFFF) == 0xb1d).unwrap();
+        assert_eq!((h_insns[bar_idx - 1].1 >> 52) & 0x3F, 0x30); // drain SB4|SB5 before BAR.SYNC
+    }
+
+    #[test]
+    fn smem_isolation_probes_pass_static_audit() {
+        for t in [AmpereTarget::Sm80, AmpereTarget::Sm86] {
+            for k in [
+                emit_probe_smem_alloc_only_sm8x(t),
+                emit_probe_smem_sts_lds_sm8x(t),
+                emit_probe_smem_bar_sync_sm8x(t),
+            ] {
+                let rep = audit_kernel_sm8x(&k);
+                assert!(rep.ok(), "{} audit failed: {:?}", k.name, rep.violations);
+                assert_eq!(k.smem_bytes, 256);
+            }
+            for variant in [
+                "defer",
+                "blocking",
+                "yield",
+                "direct_lds",
+                "no_bra",
+                "sts_no_rd",
+                "bar_only",
+                "bar_only_blocking",
+                "no_bra_bar_only",
+            ] {
+                let k = emit_probe_smem_bar_sync_variant_sm8x(t, variant).unwrap();
+                let rep = audit_kernel_sm8x(&k);
+                assert!(rep.ok(), "{} audit failed: {:?}", k.name, rep.violations);
+                assert_eq!(k.smem_bytes, 256);
+            }
+        }
+        // Confirm default probe BAR.SYNC.DEFER_BLOCKING matches ptxas -arch=sm_80 bit-for-bit,
+        // and blocking variant clears only hi[16].
+        let insn = |k: &GeneratedKernelSm8x, idx: usize| -> (u64, u64) {
+            let off = idx * 16;
+            (
+                u64::from_le_bytes(k.code[off..off + 8].try_into().unwrap()),
+                u64::from_le_bytes(k.code[off + 8..off + 16].try_into().unwrap()),
+            )
+        };
+        let k_def = emit_probe_smem_bar_sync_sm8x(AmpereTarget::Sm80);
+        assert_eq!(insn(&k_def, 10), (0x0000_0000_0000_7b1d, 0x000f_ec00_0001_0000));
+        let k_blk = emit_probe_smem_bar_sync_variant_sm8x(AmpereTarget::Sm80, "blocking").unwrap();
+        assert_eq!(insn(&k_blk, 10), (0x0000_0000_0000_7b1d, 0x000f_ec00_0000_0000));
+        assert!(emit_probe_smem_bar_sync_variant_sm8x(AmpereTarget::Sm80, "bogus").is_err());
     }
 }

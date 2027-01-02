@@ -12,12 +12,12 @@ dyalith-core.workspace = true
 dyalith-spec.workspace = true
 dyalith-hal-nvrm.workspace = true
 dyalith-formats.workspace = true
-dyalith-isa-sm6x.workspace = true
-dyalith-isa-sm70.workspace = true
-dyalith-isa-sm75.workspace = true
-dyalith-isa-sm8x.workspace = true
-dyalith-isa-sm89.workspace = true
-dyalith-isa-sm120.workspace = true
+dyalith-isa-sm6x = { workspace = true, optional = true }
+dyalith-isa-sm70 = { workspace = true, optional = true }
+dyalith-isa-sm75 = { workspace = true, optional = true }
+dyalith-isa-sm8x = { workspace = true, optional = true }
+dyalith-isa-sm89 = { workspace = true, optional = true }
+dyalith-isa-sm120 = { workspace = true, optional = true }
 dyalith-config.workspace = true
 dyalith-shield.workspace = true
 dyalith-exact-moe.workspace = true
@@ -26,4 +26,14 @@ dyalith-kv.workspace = true
 dyalith-brain.workspace = true
 dyalith-tokenizer.workspace = true
 dyalith-sampling.workspace = true
-dyalith-runtime.workspace = true
+dyalith-runtime = { path = "../dyalith-runtime", default-features = false }
+
+[features]
+default = ["nvidia-all"]
+nvidia-all = ["nvidia-sm5x-sm6x", "nvidia-sm70", "nvidia-sm75", "nvidia-sm8x", "nvidia-sm89", "nvidia-sm120"]
+nvidia-sm5x-sm6x = ["dep:dyalith-isa-sm6x", "dyalith-runtime/nvidia-sm5x-sm6x"]
+nvidia-sm70 = ["dep:dyalith-isa-sm70", "dyalith-runtime/nvidia-sm70"]
+nvidia-sm75 = ["dep:dyalith-isa-sm75", "dyalith-runtime/nvidia-sm75"]
+nvidia-sm8x = ["dep:dyalith-isa-sm8x", "dyalith-runtime/nvidia-sm8x"]
+nvidia-sm89 = ["dep:dyalith-isa-sm89", "dyalith-runtime/nvidia-sm89"]
+nvidia-sm120 = ["dep:dyalith-isa-sm120", "dyalith-runtime/nvidia-sm120"]

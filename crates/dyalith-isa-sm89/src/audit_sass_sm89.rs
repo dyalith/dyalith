@@ -65,6 +65,12 @@ pub fn audit_kernel_sm89(k: &GeneratedKernelSm89) -> KernelAuditReportSm89 {
             k.name, k.regs, limits.max_regs_per_thread
         ));
     }
+    if k.regs % 8 != 0 {
+        violations.push(format!(
+            "{}: declared regs {} is not a multiple of 8 (sm_89 allocates in 8-reg granules)",
+            k.name, k.regs
+        ));
+    }
     if k.smem_bytes > limits.max_smem_bytes {
         violations.push(format!(
             "{}: shared memory {} B exceeds sm_89 limit {} B",
@@ -93,6 +99,7 @@ pub fn audit_kernel_sm89(k: &GeneratedKernelSm89) -> KernelAuditReportSm89 {
     let mut imma_count = 0usize;
     let mut ldgsts_count = 0usize;
     let mut idp4a_count = 0usize;
+    let mut cycles_since_wr: [u32; 6] = [99; 6];
 
     let mut check_reg = |pc: usize, role: &str, r: u8, span: u8, violations: &mut Vec<String>| {
         if r == RZ {
@@ -123,6 +130,26 @@ pub fn audit_kernel_sm89(k: &GeneratedKernelSm89) -> KernelAuditReportSm89 {
                 k.name,
                 idx * 16
             ));
+        }
+        let stall_cyc = ((hi >> 41) & 0xF) as u32;
+        let wr_bar = ((hi >> 46) & 0x7) as usize;
+        let wait_mask = ((hi >> 52) & 0x3F) as u8;
+        for b in 0..6usize {
+            if (wait_mask & (1u8 << b)) != 0 && cycles_since_wr[b] < 2 {
+                violations.push(format!(
+                    "{}: pc=0x{:04x} wait_bar({b}) only {} cycle(s) after wr({b}) (require >= 2)",
+                    k.name,
+                    idx * 16,
+                    cycles_since_wr[b]
+                ));
+            }
+        }
+        for b in 0..6usize {
+            if b == wr_bar {
+                cycles_since_wr[b] = stall_cyc;
+            } else {
+                cycles_since_wr[b] = cycles_since_wr[b].saturating_add(stall_cyc);
+            }
         }
         let op12 = (lo & 0xFFF) as u16;
         let rd = ((lo >> 16) & 0xFF) as u8;
@@ -286,8 +313,29 @@ pub fn audit_kernel_sm89(k: &GeneratedKernelSm89) -> KernelAuditReportSm89 {
                     check_reg(idx, "SETP.Rb", rb, 1, &mut violations);
                 }
             }
-            // NOP / BAR.SYNC / ULDC / LDGDEPBAR / DEPBAR.LE
-            0x918 | 0xb1d | 0xab9 | 0x9af | 0x91a => {}
+            // LDGDEPBAR must write SB0 (wr_bar == 0) so DEPBAR.LE SB0, 0 waits for LDGSTS.
+            0x9af => {
+                if wr_bar != 0 {
+                    violations.push(format!(
+                        "{}: pc=0x{:04x} LDGDEPBAR wr_bar={wr_bar} (expected 0 / SB0)",
+                        k.name,
+                        idx * 16
+                    ));
+                }
+            }
+            // DEPBAR.LE must set yield_hint (hi[45] == 0) matching live-verified sm_86.
+            0x91a => {
+                let no_yield = (hi >> 45) & 1;
+                if no_yield != 0 {
+                    violations.push(format!(
+                        "{}: pc=0x{:04x} DEPBAR.LE missing yield hint",
+                        k.name,
+                        idx * 16
+                    ));
+                }
+            }
+            // NOP / BAR.SYNC / ULDC
+            0x918 | 0xb1d | 0xab9 => {}
             _ => {
                 violations.push(format!(
                     "{}: pc=0x{:04x} unrecognized sm_89 opcode 0x{:03x}",

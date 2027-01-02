@@ -11,9 +11,9 @@ use dyalith_kv::kv_store::{
 use dyalith_tokenizer::ds4_tokenizer::{ENGRAM_HASH_COLS, ENGRAM_HEAD_DIM};
 
 use super::constants::{
+    ds4_group_shard, ds4_head_shard, ds4_index_head_shard, ds4_sh_inter_shard, ds4_vocab_shard,
     DECODE_MAX_M, DSPARK_MARKOV_RANK, EXACT_MOE_MAX_M, HC_MULT, HIDDEN_DIM, MAX_BATCH_M, MOE_INTER,
-    N_HEADS, N_INDEX_HEADS, N_ROUTED_EXPERTS, O_GROUPS, O_LORA_RANK, PF_MOE_MAX_BATCH, Q_LORA_RANK, TOP_K,
-    VOCAB_SIZE,
+    N_INDEX_HEADS, N_ROUTED_EXPERTS, O_LORA_RANK, PF_MOE_MAX_BATCH, Q_LORA_RANK, TOP_K,
 };
 use super::weight_loader::{alloc_up, f32_bytes};
 
@@ -102,16 +102,17 @@ impl ScratchGpu {
         arena: &mut VramArena,
         dev: &mut VoltaDevice,
         stg_id: usize,
+        rank: usize,
         tp: usize,
         max_seq: usize,
         yarn_factor: f64,
         alloc_exact_moe: bool,
     ) -> Result<Self, String> {
-        let h_loc = N_HEADS / tp;
-        let g_loc = O_GROUPS / tp;
-        let sh_loc = MOE_INTER / tp;
-        let ih_loc = N_INDEX_HEADS / tp;
-        let v_loc = VOCAB_SIZE / tp;
+        let (_, h_loc) = ds4_head_shard(rank, tp);
+        let (_, g_loc) = ds4_group_shard(rank, tp);
+        let (_, sh_loc) = ds4_sh_inter_shard(rank, tp);
+        let (_, ih_loc) = ds4_index_head_shard(rank, tp);
+        let (_, v_loc) = ds4_vocab_shard(rank, tp);
         let pre_mean_host: Vec<f32> = vec![0.25f32; DECODE_MAX_M * HC_MULT];
         let pre_mean = alloc_up(arena, dev, stg_id, f32_bytes(&pre_mean_host))?;
 

@@ -1,0 +1,10 @@
+[package]
+name = "dyalith-isa-rdna"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Pure-Rust AMD RDNA 3 (gfx1100/gfx1151) and RDNA 4 (gfx1200/gfx1201) Wave32 AMDGPU ISA assembler, AMDHSA ELF64 code-object emitter, static waitcnt/WMMA auditor, and LLM inference kernels (0 external crates)"
+
+[dependencies]

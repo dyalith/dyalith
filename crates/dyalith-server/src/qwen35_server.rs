@@ -30,6 +30,7 @@ use crate::server::{
     check_bearer_auth, install_graceful_shutdown_handlers, parse_http_request,
     resolve_cors_origin, shutdown_requested, HttpRequest,
 };
+use crate::telemetry::ServerTelemetry;
 use crate::tool_stream_parser::{
     format_qwen35_chat_history_with_thinking, json_val_to_string, ParsedStreamEvent,
     ParsedToolCall, QwenChatMessage, ToolStreamParser,
@@ -438,8 +439,8 @@ struct Qwen35ServerState {
     gpu_ids: Vec<usize>,
     arch_label: &'static str,
     ar_label: &'static str,
-    requests_total: AtomicU64,
-    tool_calls_total: AtomicU64,
+    kv_mode_label: &'static str,
+    telemetry: ServerTelemetry,
 }
 
 fn prepare_cached_prefix(
@@ -510,18 +511,23 @@ fn handle_qwen35_conn(mut stream: TcpStream, state: Arc<Qwen35ServerState>) {
 
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/health") => {
+            let t = state.telemetry.snapshot();
             let body = format!(
-                "{{\"status\":\"ok\",\"engine\":\"dyalith-qwen35\",\"model\":{},\"arch\":{},\"tp\":{},\"gpus\":{:?},\"allreduce\":{},\"max_seq\":{},\"tools\":true,\"prefix_cache\":true}}",
+                "{{\"status\":\"ok\",\"engine\":\"dyalith-qwen35\",\"model\":{},\"arch\":{},\"tp\":{},\"gpus\":{:?},\"allreduce\":{},\"max_context\":{},\"max_seq\":{},\"kv_mode\":{},\"engine_ready\":true,\"zero_cuda\":true,\"uptime_sec\":{:.1},\"tools\":true,\"prefix_cache\":true}}",
                 json_quote(&state.model_id),
                 json_quote(state.arch_label),
                 state.tp,
                 state.gpu_ids,
                 json_quote(state.ar_label),
                 state.max_seq,
+                state.max_seq,
+                json_quote(state.kv_mode_label),
+                t.uptime_sec,
             );
             write_http_json(&mut stream, 200, "OK", &cors, &body);
         }
         ("GET", "/api/metrics") => {
+            let t = state.telemetry.snapshot();
             let (hits, cached_toks, snaps, pinned_snaps, cache_bytes, nvme_enabled, nvme_loads, nvme_saves, nvme_disk_bytes) = {
                 let rt = state.rt.lock().unwrap_or_else(|e| e.into_inner());
                 let pinned = rt.cache.entries.iter().filter(|e| e.pinned).count();
@@ -544,11 +550,25 @@ fn handle_qwen35_conn(mut stream: TcpStream, state: Arc<Qwen35ServerState>) {
                 )
             };
             let body = format!(
-                "{{\"engine\":\"dyalith-qwen35\",\"model\":{},\"tp\":{},\"requests_total\":{},\"tool_calls_total\":{},\"prefix_cache_hits\":{},\"cached_tokens_total\":{},\"cached_snapshots\":{},\"pinned_roots\":{},\"cache_bytes\":{},\"nvme_prefix_cache_enabled\":{},\"nvme_prefix_loads\":{},\"nvme_prefix_saves\":{},\"nvme_prefix_disk_bytes\":{}}}",
+                "{{\"engine\":\"dyalith-qwen35\",\"model\":{},\"arch\":{},\"tp\":{},\"gpus\":{:?},\"allreduce\":{},\"max_context\":{},\"max_seq\":{},\"kv_mode\":{},\"engine_ready\":true,\"zero_cuda\":true,\"uptime_sec\":{:.1},\"active_requests\":{},\"total_requests\":{},\"requests_total\":{},\"total_tokens_generated\":{},\"last_decode_tok_s\":{:.2},\"last_prefill_tok_s\":{:.2},\"last_prompt_tokens\":{},\"last_completion_tokens\":{},\"tool_calls_total\":{},\"prefix_cache_hits\":{},\"cached_tokens_total\":{},\"cached_snapshots\":{},\"pinned_roots\":{},\"cache_bytes\":{},\"nvme_prefix_cache_enabled\":{},\"nvme_prefix_loads\":{},\"nvme_prefix_saves\":{},\"nvme_prefix_disk_bytes\":{}}}",
                 json_quote(&state.model_id),
+                json_quote(state.arch_label),
                 state.tp,
-                state.requests_total.load(Ordering::Relaxed),
-                state.tool_calls_total.load(Ordering::Relaxed),
+                state.gpu_ids,
+                json_quote(state.ar_label),
+                state.max_seq,
+                state.max_seq,
+                json_quote(state.kv_mode_label),
+                t.uptime_sec,
+                t.active_requests,
+                t.total_requests,
+                t.total_requests,
+                t.total_tokens_generated,
+                t.last_decode_tok_s,
+                t.last_prefill_tok_s,
+                t.last_prompt_tokens,
+                t.last_completion_tokens,
+                t.tool_calls_total,
                 hits,
                 cached_toks,
                 snaps,
@@ -618,7 +638,7 @@ fn handle_qwen35_conn(mut stream: TcpStream, state: Arc<Qwen35ServerState>) {
             let req_id = format!("chatcmpl-q35-{req_num}");
             let call_prefix = format!("call_q35_{req_num}_");
             let created = unix_ts();
-            state.requests_total.fetch_add(1, Ordering::Relaxed);
+            let _active_guard = state.telemetry.begin_request();
 
             let mut rt = state.rt.lock().unwrap_or_else(|e| e.into_inner());
             let prompt_ids = rt.engine.tokenizer().encode(&prompt_str);
@@ -698,7 +718,7 @@ fn handle_qwen35_conn(mut stream: TcpStream, state: Arc<Qwen35ServerState>) {
                             }
                             ParsedStreamEvent::ToolCallDelta(tc) => {
                                 *saw_tc = true;
-                                state.tool_calls_total.fetch_add(1, Ordering::Relaxed);
+                                state.telemetry.add_tool_calls(1);
                                 format!("{{\"tool_calls\":[{}]}}", format_tool_call_json(&tc, true))
                             }
                         };
@@ -739,6 +759,13 @@ fn handle_qwen35_conn(mut stream: TcpStream, state: Arc<Qwen35ServerState>) {
 
                 let (finish_reason, prompt_toks, comp_toks) = match res {
                     Ok((st, fed_tokens)) => {
+                        state.telemetry.record_generation(
+                            st.prompt_tokens,
+                            st.prompt_tokens.saturating_sub(cached_len),
+                            st.completion_tokens,
+                            st.prefill_s,
+                            st.decode_s,
+                        );
                         if fed_tokens.len() > cached_len {
                             if let Ok(snap) = rt.engine.save_state_snapshot(fed_tokens.len()) {
                                 rt.cache.insert(fed_tokens, snap, false);
@@ -786,6 +813,13 @@ fn handle_qwen35_conn(mut stream: TcpStream, state: Arc<Qwen35ServerState>) {
                         return;
                     }
                 };
+                state.telemetry.record_generation(
+                    stats.prompt_tokens,
+                    stats.prompt_tokens.saturating_sub(cached_len),
+                    stats.completion_tokens,
+                    stats.prefill_s,
+                    stats.decode_s,
+                );
                 if fed_tokens.len() > cached_len {
                     if let Ok(snap) = rt.engine.save_state_snapshot(fed_tokens.len()) {
                         rt.cache.insert(fed_tokens, snap, false);
@@ -806,7 +840,7 @@ fn handle_qwen35_conn(mut stream: TcpStream, state: Arc<Qwen35ServerState>) {
                         ParsedStreamEvent::ContentDelta(s) => content.push_str(&s),
                         ParsedStreamEvent::ReasoningDelta(s) => reasoning.push_str(&s),
                         ParsedStreamEvent::ToolCallDelta(tc) => {
-                            state.tool_calls_total.fetch_add(1, Ordering::Relaxed);
+                            state.telemetry.add_tool_calls(1);
                             tool_calls.push(tc);
                         }
                     }
@@ -862,7 +896,7 @@ fn handle_qwen35_conn(mut stream: TcpStream, state: Arc<Qwen35ServerState>) {
             let sampling = parse_sampling_from_json(&v, &state.cfg.default_sampling);
             let req_id = format!("cmpl-q35-{}", QWEN_REQ_ID.fetch_add(1, Ordering::Relaxed));
             let created = unix_ts();
-            state.requests_total.fetch_add(1, Ordering::Relaxed);
+            let _active_guard = state.telemetry.begin_request();
 
             let mut rt = state.rt.lock().unwrap_or_else(|e| e.into_inner());
             let prompt_ids = rt.engine.tokenizer().encode(&prompt_str);
@@ -894,11 +928,20 @@ fn handle_qwen35_conn(mut stream: TcpStream, state: Arc<Qwen35ServerState>) {
                     }
                     true
                 });
+                let finish_reason = match &res {
+                    Ok(st) => {
+                        state.telemetry.record_generation(
+                            st.prompt_tokens,
+                            st.prompt_tokens,
+                            st.completion_tokens,
+                            st.prefill_s,
+                            st.decode_s,
+                        );
+                        st.finish_reason
+                    }
+                    Err(_) => "stop",
+                };
                 if !write_err {
-                    let finish_reason = match &res {
-                        Ok(st) => st.finish_reason,
-                        Err(_) => "stop",
-                    };
                     let end_line = format!(
                         "data: {{\"id\":{id_q},\"object\":\"text_completion\",\"created\":{created},\"model\":{model_q},\"choices\":[{{\"index\":0,\"text\":\"\",\"finish_reason\":{}}}]}}\n\n",
                         json_quote(finish_reason),
@@ -919,6 +962,13 @@ fn handle_qwen35_conn(mut stream: TcpStream, state: Arc<Qwen35ServerState>) {
                         return;
                     }
                 };
+                state.telemetry.record_generation(
+                    stats.prompt_tokens,
+                    stats.prompt_tokens,
+                    stats.completion_tokens,
+                    stats.prefill_s,
+                    stats.decode_s,
+                );
                 let body = format!(
                     "{{\"id\":{},\"object\":\"text_completion\",\"created\":{created},\"model\":{},\"choices\":[{{\"index\":0,\"text\":{},\"finish_reason\":{}}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{}}}}}",
                     json_quote(&req_id),
@@ -991,6 +1041,7 @@ pub fn run_qwen35_http_server(cfg: MayaConfig) -> Result<(), String> {
         None => None,
     };
 
+    let kv_mode_label = cfg.kv_cache_mode.as_str();
     let state = Arc::new(Qwen35ServerState {
         cfg,
         model_id,
@@ -1003,8 +1054,8 @@ pub fn run_qwen35_http_server(cfg: MayaConfig) -> Result<(), String> {
         gpu_ids,
         arch_label,
         ar_label,
-        requests_total: AtomicU64::new(0),
-        tool_calls_total: AtomicU64::new(0),
+        kv_mode_label,
+        telemetry: ServerTelemetry::new(),
     });
     let listener = TcpListener::bind(&bind_addr).map_err(|e| format!("bind {bind_addr}: {e}"))?;
     listener

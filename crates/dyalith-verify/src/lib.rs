@@ -1,20 +1,40 @@
 //! Dyalith silicon verification suites and benchmark runners.
 
-pub mod ampere_verify;
+#[cfg(feature = "nvidia-sm89")]
 pub mod ada_verify;
+#[cfg(any(feature = "amd-cdna", feature = "amd-vega-rdna2", feature = "amd-rdna"))]
+pub mod amd_live;
+#[cfg(feature = "nvidia-sm8x")]
+pub mod ampere_verify;
+#[cfg(feature = "nvidia-sm70")]
 pub mod ds4_bench;
+#[cfg(feature = "nvidia-sm70")]
 pub mod ds4_layer0;
+#[cfg(feature = "nvidia-sm70")]
 pub mod ds4_turbo_verify;
+#[cfg(feature = "nvidia-sm5x-sm6x")]
 pub mod pascal_verify;
+#[cfg(feature = "nvidia-sm70")]
 pub mod pr40_verify;
+#[cfg(feature = "nvidia-sm70")]
 pub mod pr41_verify;
+#[cfg(feature = "nvidia-sm70")]
 pub mod pr42_verify;
+#[cfg(feature = "nvidia-sm70")]
 pub mod pr43_verify;
+#[cfg(feature = "nvidia-sm70")]
 pub mod pr44_verify;
+#[cfg(feature = "nvidia-sm70")]
 pub mod pr45_verify;
+#[cfg(feature = "nvidia-sm70")]
 pub mod pr46_verify;
+#[cfg(feature = "nvidia-sm70")]
 pub mod pr52_verify;
+#[cfg(feature = "nvidia-sm70")]
 pub mod qwen35_verify;
+#[cfg(feature = "nvidia-sm70")]
 pub mod qwen35moe_verify;
+#[cfg(feature = "nvidia-sm120")]
 pub mod sm120_bench;
+#[cfg(feature = "nvidia-sm75")]
 pub mod turing_verify;

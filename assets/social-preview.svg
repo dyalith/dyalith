@@ -47,29 +47,29 @@
   <g transform="translate(96, 304)">
     <rect x="0" y="0" width="254" height="136" rx="12" fill="#0E131B" stroke="#232D3D" stroke-width="1.5"/>
     <rect x="0" y="0" width="254" height="3" rx="1.5" fill="#D8A24A"/>
-    <text x="24" y="50" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="34" font-weight="700" fill="#D8A24A">0 Crates</text>
+    <text x="24" y="50" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="32" font-weight="700" fill="#D8A24A">0 Crates</text>
     <text x="24" y="84" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="600" fill="#F2F4F8">Pure std Rust</text>
-    <text x="24" y="110" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13" fill="#707E93">19 crates · 13 MiB LTO</text>
+    <text x="24" y="110" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12.5" fill="#707E93">28 crates · 914 KiB–13.7 MiB</text>
 
     <rect x="278" y="0" width="254" height="136" rx="12" fill="#0E131B" stroke="#232D3D" stroke-width="1.5"/>
     <rect x="278" y="0" width="254" height="3" rx="1.5" fill="#34D399"/>
-    <text x="302" y="50" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="34" font-weight="700" fill="#34D399">0 CUDA</text>
+    <text x="302" y="50" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="27" font-weight="700" fill="#34D399">0 CUDA/ROCm</text>
     <text x="302" y="84" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="600" fill="#F2F4F8">Direct Linux ioctl</text>
-    <text x="302" y="110" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13" fill="#707E93">229 verified SASS kernels</text>
+    <text x="302" y="110" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12.5" fill="#707E93">17 archs · 818 kernels</text>
 
     <rect x="556" y="0" width="254" height="136" rx="12" fill="#0E131B" stroke="#232D3D" stroke-width="1.5"/>
     <rect x="556" y="0" width="254" height="3" rx="1.5" fill="#34D399"/>
-    <text x="580" y="50" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="34" font-weight="700" fill="#34D399">0 ULP</text>
-    <text x="580" y="84" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="600" fill="#F2F4F8">Exact GPU == CPU</text>
-    <text x="580" y="110" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13" fill="#707E93">Associative MXFP4 MoE</text>
+    <text x="580" y="50" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="32" font-weight="700" fill="#34D399">7 Live</text>
+    <text x="580" y="84" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="600" fill="#F2F4F8">NVIDIA + AMD GPUs</text>
+    <text x="580" y="110" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12.5" fill="#707E93">6 NVIDIA + MI350X gfx950</text>
 
     <rect x="834" y="0" width="254" height="136" rx="12" fill="#0E131B" stroke="#232D3D" stroke-width="1.5"/>
     <rect x="834" y="0" width="254" height="3" rx="1.5" fill="#D8A24A"/>
-    <text x="858" y="50" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="34" font-weight="700" fill="#D8A24A">10.5M</text>
+    <text x="858" y="50" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="32" font-weight="700" fill="#D8A24A">10.5M</text>
     <text x="858" y="84" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="600" fill="#F2F4F8">TurboQuant Context</text>
-    <text x="858" y="110" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13" fill="#707E93">102.2 t/s @ 829K · 4x V100</text>
+    <text x="858" y="110" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12.5" fill="#707E93">102.2 tok/s @ 829K · 4× V100</text>
   </g>
 
   <text x="96" y="544" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="18" fill="#D8A24A">dyalith.ai  ·  github.com/dyalith/dyalith</text>
-  <text x="1184" y="544" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="15.5" fill="#707E93">Pure Rust · 128-bit sm_70 SASS · OpenAI/SSE · Dyalith Shield</text>
+  <text x="1184" y="544" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="15.5" fill="#707E93">Pure Rust · 17 Archs · OpenAI/SSE · Dyalith Shield</text>
 </svg>

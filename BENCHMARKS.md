@@ -1,224 +1,307 @@
-# Dyalith v0.4.0 — Public Live-Silicon Benchmark Ledger
+# Dyalith v0.5.0: Public Hardware Benchmark Ledger
 
-> **Zero CUDA · Zero External Crates · Zero Estimates.**
-> Every measurement in this ledger was recorded directly on physical hardware using pure `std` Rust Dyalith (`RUSTFLAGS="-D warnings"`, `0` external crates in `Cargo.lock`, `ldd` linked solely against `libc`, `libm`, and `libgcc_s`). Values are reported verbatim with no extrapolations.
+> **Zero CUDA · Zero ROCm · Zero External Crates · Zero Estimates.**
+> Every value in this ledger comes directly from physical hardware running pure `std` Rust Dyalith (`RUSTFLAGS="-D warnings"`, `0` external crates in `Cargo.lock`, `ldd` linked solely to `libc`, `libm`, and `libgcc_s`).
 >
-> Live web edition: **[dyalith.ai/benchmarks](https://dyalith.ai/benchmarks)** · Release: **[v0.4.0](https://github.com/dyalith/dyalith/releases/tag/v0.4.0)** · Foundations: **[FOUNDATIONS.md](FOUNDATIONS.md)** · Credits: **[ACKNOWLEDGMENTS.md](ACKNOWLEDGMENTS.md)**
+> Web edition: **[dyalith.ai/benchmarks](https://dyalith.ai/benchmarks)** · Foundations: **[FOUNDATIONS.md](FOUNDATIONS.md)** · Credits: **[ACKNOWLEDGMENTS.md](ACKNOWLEDGMENTS.md)**
 
 ---
 
 ## Contents
 
-1. [Test Hardware Matrix (Public Specs)](#1-test-hardware-matrix-public-specs)
-2. [10-Architecture Static SASS Audit & Silicon Verification Matrix (`626` Kernels)](#2-10-architecture-static-sass-audit--silicon-verification-matrix)
-3. [Blackwell (`sm_120a`, RTX 5080 16 GiB) — PR #4 by Sergey Vetrogonov](#3-blackwell-sm_120a-rtx-5080-16-gib--pr-4-by-sergey-vetrogonov)
-4. [Volta (`sm_70`, 1× & 4× V100) — Full `Qwen3.5` / `Qwen3.8` Matrix vs `llama.cpp` CUDA](#4-volta-sm_70-1-and-4-v100--full-qwen35--qwen38-matrix-vs-llamacpp-cuda)
-5. [4-Way Concurrent Hermes Agent Tool-Calling & Prefix Cache Stress Suite (`4× V100 TP=4`)](#5-4-way-concurrent-hermes-agent-tool-calling--prefix-cache-stress-suite)
-6. [Volta (`sm_70`, 4× V100) — Modular `qwen35moe` / `qwen4exp` (`Qwen4-35B-A3B-Q8_0`) vs `llama.cpp-qwen4` CUDA](#6-volta-sm_70-4-v100--modular-qwen35moe--qwen4exp-vs-llamacpp-qwen4-cuda)
-7. [Volta (`sm_70`, 4× V100) — `DeepSeek-V4.1-Flash` (`ds4_engine`) Production & Fused Kernel 3-Arm A/B](#7-volta-sm_70-4-v100--deepseek-v41-flash-ds4_engine-production--3-arm-ab)
-8. [Pascal (`sm_61`, Physical 2016 GeForce GTX 1070 8 GB, Headless, `0 CUDA`)](#8-pascal-sm_61-physical-2016-geforce-gtx-1070-8-gb-headless-0-cuda)
-9. [Attribution & Primary Scientific Foundations](#9-attribution--primary-scientific-foundations)
+1. [Test Hardware Matrix](#1-test-hardware-matrix)
+2. [17-Architecture Audit and Silicon Matrix (`818` Kernels)](#2-17-architecture-audit-and-silicon-matrix)
+3. [Modular Build Sizes and Auto-Detection](#3-modular-build-sizes-and-auto-detection)
+4. [AMD CDNA 4 (`gfx950`, Instinct MI350X): 7/7 Live Pass, Zero ROCm](#4-amd-cdna-4-gfx950-instinct-mi350x)
+5. [NVIDIA Ampere and Ada Live Compute Suites (`sm_80`, `sm_86`, `sm_89`)](#5-nvidia-ampere-and-ada-live-compute-suites)
+6. [Volta (`sm_70`, 4x V100 PCIe): `DeepSeek-V4.1-Flash` (476 GiB)](#6-volta-sm_70-deepseek-v41-flash)
+7. [Volta (`sm_70`, 4x V100 PCIe): `Qwen4-35B-A3B` MoE vs CUDA](#7-volta-sm_70-qwen4-35b-a3b)
+8. [Volta (`sm_70`, 1x-4x V100 PCIe): Clean `TP=1/2/3/4` Scaling](#8-volta-sm_70-clean-tp1234-scaling)
+9. [Volta (`sm_70`, 4x V100 PCIe): 4-Way Hermes Agent Stress Suite](#9-volta-sm_70-4-way-hermes-stress-suite)
+10. [Blackwell (`sm_120a`, RTX 5080 16 GiB): `Qwen3.5-9B` and Kernel Suites](#10-blackwell-sm_120a-rtx-5080)
+11. [Pascal (`sm_61`, 2016 GeForce GTX 1070 8 GiB): `Qwen3.5-9B` and `0.8B`](#11-pascal-sm_61-gtx-1070)
+12. [Attribution and Scientific Foundations](#12-attribution-and-scientific-foundations)
 
 ---
 
-## 1. Test Hardware Matrix (Public Specs)
+## 1. Test Hardware Matrix
 
-| Platform | GPUs | Peak Memory BW | CPU / RAM / Storage | Architecture & Driver | Comparison Baselines |
+| Platform | GPUs | Peak Memory BW | Host / Driver | Backend | Scope |
 | --- | --- | --- | --- | --- | --- |
-| **Volta Workstation** | 4× NVIDIA Tesla V100 / PG500 32 GiB PCIe Gen3 ×16 (2× `PG500-216` + 2× `V100S-PCIE-32GB`, no NVLink) | ~876 GB/s per GPU (~3.5 TB/s aggregate HBM2) | Dual Intel Xeon Gold 6240R (48C/96T, AVX-512 VNNI), 640 GiB DDR4-2400 ECC, 2× NVMe RAID0 (+ spinning SATA HDD for cold large-model test) | Volta `sm_70`, Linux R580 `nvidia.ko` (0 CUDA user-space libs in Dyalith) | `llama.cpp` CUDA (`-fa 1`), `llama.cpp-qwen4` CUDA, Strata CUDA |
-| **Blackwell Rig** *(PR #4 by Sergey Vetrogonov)* | NVIDIA GeForce RTX 5080 16 GiB (GB203, 84 SMs) | 960 GB/s GDDR7 | AMD Ryzen 7 9800X3D | Blackwell `sm_120a`, Linux Open GPU Kernel Modules R620 (`620.85.02`) + GSP (`QmdV05_00`: `0xCEC0` / `0xCAB5` / `0xCA6F` / `0xC661`) | `llama.cpp` `llama-bench` CUDA (`-ngl 99 -n 128 -r 3`) |
-| **Pascal Rig** | NVIDIA GeForce GTX 1070 8 GiB (GP104, `0x1b81`, 15 SMs, headless) | 256 GB/s GDDR5 | Linux host, headless GPU (idle VRAM `35 / 8,192 MiB`) | Pascal `sm_61`, Linux R580 `nvidia.ko` (`580.159.03`, 0 CUDA toolkit) | Reference `fp32/off` parity baseline (CUDA 13 dropped Pascal) |
+| **Volta Workstation** | 4x Tesla V100 PCIe 32 GiB (no NVLink; 2x V100 + 2x V100S) | ~876 GB/s per GPU (~3.5 TB/s HBM2) | Dual Xeon Gold 6240R (48C/96T, AVX-512), 640 GiB DDR4, 2x NVMe RAID0, Linux R580 | `sm_70` (0 CUDA) | Full LLM + OpenAI/SSE serving |
+| **Blackwell Rig** *(with @Svette)* | GeForce RTX 5080 16 GiB (GB203, 84 SMs) | 960 GB/s GDDR7 | Ryzen 7 9800X3D, Open GPU Kernel Modules `620.85.02` + GSP | `sm_120a` (`QmdV05_00`, 0 CUDA) | Full LLM + OpenAI/SSE serving |
+| **Ampere DC Host** | A100 80 GB PCIe (`0x20b5`, 108 SMs, `81,152 MiB` usable) | PCIe Gen4 HBM2e | Driver `595.112.07` | `sm_80` (`0xC6C0`, `QmdV02_04`, 0 CUDA) | HAL, DMA, and compute suite |
+| **Ampere Workstation** | RTX A4000 16 GB | GDDR6 | OpenRM `595.112.13` | `sm_86` (`0xC7C0`, `QmdV03_00`, 0 CUDA) | HAL, DMA, and compute suite |
+| **Ada Lovelace Host** | NVIDIA L4 24 GB | GDDR6 | OpenRM `595` | `sm_89` (`0xC9C0`, 0 CUDA) | HAL, DMA, and FP8 compute suite |
+| **Pascal Host** | 2016 GeForce GTX 1070 8 GiB (GP104, 15 SMs) | 256 GB/s GDDR5 | Linux R580 (`580.159.03`) | `sm_61` (0 CUDA) | Full LLM + OpenAI/SSE serving |
+| **AMD CDNA 4 Host** | Instinct MI350X (`0x75a0`, 256 CUs, 8 XCC, `287.98 GiB` HBM3e) | HBM3e, 8192-bit bus | `/dev/kfd` ABI `1.23`, 64-bit doorbell v2.0 | `gfx950` (0 ROCm) | HAL, AQL, and Matrix Core suite |
 
 ---
 
-## 2. 10-Architecture Static SASS Audit & Silicon Verification Matrix
+## 2. 17-Architecture Audit and Silicon Matrix
 
-The unified **Dyalith v0.4.0** release binary contains **626 statically audited pure-Rust GPU kernels** across **10 NVIDIA architectures (2014–2026)** with **0 violations**, **0 external crates**, and **0 CUDA libraries** (`ldd` links only `libc.so.6`, `libm.so.6`, `libgcc_s.so.1`, and `ld-linux-x86-64.so.2`). All **406** offline workspace unit tests pass with `RUSTFLAGS="-D warnings"`, alongside **6/6** `--verify-ds4-turbo` CPU gates and **4/4** `--pr52-verify` Dyalith Shield gates.
+**Dyalith v0.5.0** includes **818 statically audited kernels** across **17 GPU architectures** with **0 violations**. That covers **10 NVIDIA targets (642 SASS kernels)** and **7 AMD targets (176 AMDGPU ISA kernels)**. All **536** unit tests pass with `RUSTFLAGS="-D warnings"`, zero external crates, zero CUDA libraries, and zero ROCm libraries.
 
-### 2A. Live-Silicon Verified Architectures (3 of 10)
+### 2A. Live-Tested Architectures on Physical Silicon (7 of 17)
 
-| Arch | Generation | Tested Hardware | Audited Kernels | Status & Highlights | Audit / Verify Commands |
+| Vendor | Arch | Hardware Tested | Kernels | Status and Result | Commands |
 | --- | --- | --- | ---: | --- | --- |
-| **`sm_61`** | Pascal GP102/104/106 | GeForce GTX 1070 8 GiB (headless) | **23 / 23** (0 viol.; `IDP4A` + EXL3) | **LIVE SILICON VERIFIED** — `18/18` gates (19 kernels) PASS, `Qwen3.5-9B-Q4_K_M`, `Qwen3.5-0.8B` BF16 SafeTensors, HTTP/SSE `tool_calls`, `0` XIDs | `--audit-sass-sm61` · `--verify-pascal` |
-| **`sm_70`** | Volta GV100 | 4× Tesla V100 / PG500 32 GiB PCIe | **382 / 382** (`133,592` insns, `2,087.4 KiB`, 0 viol.) | **LIVE SILICON VERIFIED** — `95/95` Qwen3.5 kernels PASS, 1× & 4× V100, 4-way Hermes `4/4`, `Qwen4-35B-A3B`, `DeepSeek-V4.1-Flash` `10.5M` TQ / `1M` MXFP4, `0` XIDs | `--audit-sass` · `--qwen35-verify` · `--verify-qwen35moe` |
-| **`sm_120a`** | Blackwell GB20x | GeForce RTX 5080 16 GiB (PR #4) | **57 / 57** (0 viol.; `OMMA`/`IMMA`/`HMMA`, `QMDV05_00`, `M=16/32` spec, EXL3) | **LIVE SILICON VERIFIED** — `140.09` raw / `987.85–1,138.29 tok/s` lossless (`8.28×`), `OMMA.SF` `429.61 TFLOP/s` | `--audit-sass-sm120` · `--sm120-suite` |
+| **NVIDIA** | **`sm_70`** | 4x Tesla V100 PCIe 32 GiB | **384** (`133,768` insns, `2,090.1 KiB`) | **LIVE** (`95/95` Qwen3.5 kernels, `TP=1..4`, DeepSeek 476 GiB, Qwen4-35B, 27B, 9B, 0.8B) | `--audit-sass` · `--verify` |
+| **NVIDIA** | **`sm_120a`** | GeForce RTX 5080 16 GiB | **65** | **LIVE** (`429.61 TFLOP/s` MXFP4, `140.19 tok/s` raw / `1,000.11–1,152.29 tok/s` spec) | `--audit-sass-sm120` · `--sm120-suite` |
+| **NVIDIA** | **`sm_80`** | A100 80 GB PCIe (`QmdV02_04`) | **24** | **LIVE (12/12 PASS)** (HAL, DMA, `DMMA` FP64, `HMMA` FP16/BF16, `IMMA` INT8, `LDGSTS`) | `--audit-sass-sm80` · `--verify-ampere` |
+| **NVIDIA** | **`sm_86`** | RTX A4000 16 GB (`QmdV03_00`) | **23** | **LIVE (PASS)** (HAL, DMA, `HMMA` FP16/BF16, `IMMA` INT8, `LDGSTS`) | `--audit-sass-sm86` · `--verify-ampere` |
+| **NVIDIA** | **`sm_89`** | NVIDIA L4 24 GB | **30** (`3,056` insns) | **LIVE (11/11 PASS)** (4x FP8 `QMMA.16832`, `HMMA`, `IMMA`, `LDGSTS`, DMA) | `--audit-sass-sm89` · `--verify-ada` |
+| **NVIDIA** | **`sm_61`** | 2016 GeForce GTX 1070 8 GiB | **25** | **LIVE** (`18/18` gates, `Qwen3.5-9B`, `Qwen3.5-0.8B` BF16, OpenAI/SSE) | `--audit-sass-sm61` · `--verify-pascal` |
+| **AMD** | **`gfx950`** | Instinct MI350X (`287.98 GiB`) | **30** | **LIVE (7/7 PASS)** (`/dev/kfd` ABI `1.23`, AQL, `v_mfma_f32_16x16x32_f16`, 0 ROCm) | `--audit-isa-gfx950` · `--amd-live-smoke` |
 
-### 2B. Statically-Audited + `nvdisasm`-Verified — NOT Yet Tested on Physical Hardware (7 of 10 · Call for Silicon Testers)
+### 2B. Static Audit Only: Call for Hardware Testers (10 of 17)
 
-> These seven backends pass offline pure-Rust static SASS audits with **0 violations** and clean `nvdisasm` decoding where indicated, but have **not yet been executed on physical GPUs**. If you own Maxwell, Tesla P100, Turing, Ampere, or Ada Lovelace hardware on Linux, please run the matching commands below and share the output in a [GitHub issue](https://github.com/dyalith/dyalith/issues).
+These 10 backends pass offline static audits with **0 violations**, but have not executed on physical GPUs yet.
 
-| Arch | Generation | Target GPUs | Audited Kernels | Status | Audit / Verify Commands |
-| --- | --- | --- | ---: | --- | --- |
-| **`sm_50`** | Maxwell 1st Gen | GTX 750 Ti, Quadro M1200 | **20 / 20** (0 viol.; `IDP4A=0`, `HFMA2=0`) | Statically-audited + `nvdisasm`-verified *(untested on hardware)* | `--audit-sass-sm50` · `--verify-maxwell` |
-| **`sm_52`** | Maxwell 2nd Gen | Tesla M40 24 GB, M60, TITAN X, GTX 980 Ti | **20 / 20** (0 viol.; `IDP4A=0`, `HFMA2=0`) | Statically-audited + `nvdisasm`-verified *(untested on hardware)* | `--audit-sass-sm52` · `--verify-maxwell` |
-| **`sm_60`** | Pascal GP100 | Tesla P100 12/16 GB (`HFMA2`, `IDP4A=0`) | **21 / 21** (0 viol.; `IDP4A=0`) | Statically-audited + `nvdisasm`-verified *(untested on hardware)* | `--audit-sass-sm60` · `--verify-pascal` |
-| **`sm_75`** | Turing TU10x/TU11x | Tesla T4, RTX 2080 Ti (incl. 22 GB mod), RTX 2060/2070/2080 | **30 / 30** (`5,014` insns, `QMDV02_03`, 0 viol.) | Statically-audited + `nvdisasm -b SM75` (`0 ???`) *(untested on hardware)* | `--audit-sass-sm75` · `--verify-turing` |
-| **`sm_80`** | Ampere GA100 | A100 40/80 GB, A30, CMP 170HX (`QMDV03_00`) | **24 / 24** (`HMMA`/`IMMA`/`DMMA`/`LDGSTS`, 0 viol.) | Statically-audited + `nvdisasm -b SM80` (`0 ???`) *(untested on hardware)* | `--audit-sass-sm80` · `--verify-ampere` |
-| **`sm_86`** | Ampere GA102–107 | RTX 3090/3080/3060, A6000, A40, A10, CMP 90HX | **23 / 23** (`HMMA`/`IMMA`/`LDGSTS`, 0 viol.) | Statically-audited + `nvdisasm -b SM86` (`0 ???`) *(untested on hardware)* | `--audit-sass-sm86` · `--verify-ampere` |
-| **`sm_89`** | Ada Lovelace AD10x | RTX 4090/4080/4060, L40S, L4 (`QMDV03_00`) | **26 / 26** (`2,896` insns, native FP8 `QMMA.16832`, 0 viol.) | Statically-audited + `nvdisasm -b SM89` (`0 ???`) *(untested on hardware)* | `--audit-sass-sm89` · `--verify-ada` |
-
-**Total:** `20 + 20 + 21 + 23 + 382 + 30 + 24 + 23 + 26 + 57` = **`626 / 626` kernels · `0` violations**.
-
----
-
-## 3. Blackwell (`sm_120a`, RTX 5080 16 GiB) — PR #4 by Sergey Vetrogonov
-
-Tested on NVIDIA GeForce RTX 5080 (GB203, `sm_120a`, 84 SMs, 16 GiB GDDR7 @ 960 GB/s), AMD Ryzen 7 9800X3D, Linux Open GPU Kernel Modules `620.85.02` + GSP, `QmdV05_00` (`0xCEC0` / `0xCAB5` / `0xCA6F` / `0xC661`).
-
-### 3A. Real-Model Head-to-Head: `Qwen3.5-9B-Q4_K_M.gguf` vs `llama.cpp` CUDA
-
-Full 32-layer hybrid architecture (24 Gated DeltaNet recurrent layers + 8 Full Gated GQA `d=256` layers with QK-Norm, partial NeoX RoPE, 8-warp Split-K FlashDecoding, 248K vocab LM head, and 2-stage GPU argmax), losslessly repacked from stock `Q4_K_M` GGUF (`5.20 GiB` VRAM in `1.97 s`). Runs **381 fused pure-Rust `sm_120a` SASS ops/token** via `ReplayTemplate` + `QmdV05_00::DEPENDENT_QMD`, GPU-resident `Q4` embeddings, pinned sysmem token I/O (0 CE DMAs/tok), `HMMA.16816.BF16` Tensor Core prefill, and V100S-ported `SamDrafter` lossless speculative decoding verified in a single GDDR7 pass via fused `M=16/32` `Q4/Q5/Q6 -> BF16 -> HMMA.16816.F32.BF16` kernels.
-
-| Engine / Mode | Backend & Workload | Throughput | Latency | Measured Notes |
-| --- | --- | ---: | ---: | --- |
-| **Dyalith `--sm120-qwen35`** (Raw `M=1` `tg128`, 0 spec) | Pure Rust `sm_120a` (**0 CUDA, 0 crates**) | **140.09 tok/s** | **7.14 ms/tok** | **+17.6% vs `llama-bench` CUDA** · **781.5 GB/s** GDDR7 (**81.4%** peak); `142.33 tok/s` cold chat |
-| **`llama.cpp` `llama-bench`** (`-ngl 99 -n 128 -r 3`) | CUDA + cuBLAS + CUDA Graphs (`tg128`) | 119.16 ± 0.19 tok/s | 8.39 ms/tok | Stock `llama.cpp` CUDA on identical RTX 5080 & GGUF |
-| **Dyalith `SamDrafter`** (`CHAT COLD`, lossless spec) | Pure Rust `sm_120a` (cold prose, 64 toks) | **142.50 tok/s** | **7.02 ms/tok** | **0% slowdown** vs `142.33 tok/s` raw `M=1` (`1.03×/step`, **100% exact greedy parity**) |
-| **Dyalith `SamDrafter`** (`CODE EDIT`, `SuffixDecoding`) | Pure Rust `sm_120a` (fused `M=16/32` HMMA) | **987.85 tok/s** | **1.01 ms/tok** | **7.19×** vs raw `M=1` (`11.58×/step`, `M1=8 M16=3 M32=8 rb=4`, **100% exact parity**, `2,441 tok/s` prefill) |
-| **Dyalith `COPY_FIRST`** (OpenAI `prediction`) | Pure Rust `sm_120a` (fused `M=16/32` HMMA) | **1,138.29 tok/s** | **0.88 ms/tok** | **8.28×** vs raw `M=1` (`12.94×/step`, `M1=8 M16=3 M32=6 rb=3`, **100% exact parity**) |
-| **Dyalith TC Prefill** (26-tok / `pp128` / `pp512`) | Pure Rust `sm_120a` (`HMMA.16816.BF16`) | **1,846 / 1,871 / 3,297 tok/s** | 14.1 / 68.4 / 155.3 ms | **12.7×–22.4×** vs seq decode · `llama-bench` CUDA: `4,231 ± 644` (`pp128`) / `6,047 ± 482` (`pp512`) |
-
-### 3B. Blackwell (`sm_120a`) Kernel, Bandwidth & Synthetic Transformer Suites
-
-| Suite / Kernel | Shape / Workload | Precision / Exactness | Measured Speed | Notes |
+| Vendor | Arch | Target GPUs | Kernels | Audit and Test Commands |
 | --- | --- | --- | ---: | --- |
-| **`OMMA.SF.16864`** (`--sm120-suite`) | `4096×4096×16384` / `4096³` MXFP4 | **`0.00e0`** (2.15B MMAs / 0 err) | **429.61 / 404.93 TFLOP/s** | `1.280 / 0.339 ms`, `regs=128`, 2 CTAs/SM, `FpCharacterizationGate` cleared |
-| **`IMMA.16832.S8`** (`--sm120-suite`) | `4096³` INT8 GEMM (`128×128×64`) | **`0 ULP`** exact `s8×s8→s32` | **291.96 TOP/s** (`0.471 ms`) | `regs=128`, 2 CTAs/SM, `ExactnessObligation` proven |
-| **`HMMA.16816.F32`** (`--sm120-suite`) | `4096³` FP16 / BF16 GEMM | **`0.00e0`** exact vs FP32 | **102.47 / 102.43 TFLOP/s** | `1.341 / 1.342 ms`, `regs=128`, 2 CTAs/SM |
-| **Fused `M=16/32` Quant→HMMA** | `4096×4096` `Q4`/`Q5`/`Q6` → `HMMA.16816.BF16` | `max_abs = 4.20e-5..4.96e-5` | **`14.5 / 23.0 µs`** (`Q4`) | **723 GB/s** (`M=16`) / **457 GB/s** (`M=32`) single-pass GDDR7, double-buffered XOR SMEM |
-| **Quantized GEMVs (`Q4`/`Q5`/`Q6`/`Q8`)** | `32768×4096` uncached (>64 MiB L2) | `max_abs = 1.18e-5..1.07e-4` | **890.1–900.3 GB/s GDDR7** | **92.7%–93.8%** of peak GDDR7 (zero-`I2FP` IEEE-754 unpack + 0-conflict SMEM `x`-tile) |
-| **`deltanet_step_d128_f32_sm120`** | `32H × 128 × 128` Gated DeltaNet | `max_abs = 1.02e-8` | **`3.90–4.19 µs`** | Register-resident state recurrence (`4,096` warps, 0 SMEM) |
-| **`gemv_bf16_f32_sm120`** (`--sm120-ops`) | `14336×4096` BF16 decode GEMV | `max_abs = 2.21e-6` | **899.5 GB/s GDDR7** (`130.6 µs`) | **93.7%** of 960 GB/s peak |
-| **`attention_causal_multi` (Split-K)** | `16Q/4KV`, `d=256`, 8-warp Split-K | `max_abs = 2.98e-8..5.96e-8` | `8,320 B` SMEM | Multi-token causal FlashDecoding + fused sigmoid gate |
-| **`Sm120GqaEngine` Q8 / BF16** | 32L Llama-3-8B (`6.51 / 13.00 GiB`) | `max_abs = 4.47e-6 / 2.15e-6` | **103.66 / 59.06 tok/s** | **724.1 / 824.5 GB/s** GDDR7 (**85.9%** peak), `513` kernels / 1 doorbell |
-| **PCIe DMA (`0xCAB5`)** (`--probe`) | 16 MiB H2D / D2H roundtrip | **bit-exact** | **43.14 / 51.41 GB/s** | Dual dedicated async Copy Engines |
+| **NVIDIA** | **`sm_50`** | Maxwell 1st Gen (GTX 750 Ti, Quadro M1200) | **20** | `--audit-sass-sm50` · `--verify-maxwell` |
+| **NVIDIA** | **`sm_52`** | Maxwell 2nd Gen (GTX 980 Ti, Tesla M40, M60) | **20** | `--audit-sass-sm52` · `--verify-maxwell` |
+| **NVIDIA** | **`sm_60`** | Pascal GP100 (Tesla P100 12/16 GB) | **21** | `--audit-sass-sm60` · `--verify-pascal` |
+| **NVIDIA** | **`sm_75`** | Turing (Tesla T4, RTX 2080 Ti, RTX 2060) | **30** | `--audit-sass-sm75` · `--verify-turing` |
+| **AMD** | **`gfx906`** | Vega 20 (Instinct MI50, MI60, Radeon VII) | **24** | `--audit-isa-gfx906` · `--amd-live-smoke` |
+| **AMD** | **`gfx90a`** | CDNA 2 (Instinct MI210, MI250X) | **24** | `--audit-isa-gfx90a` · `--amd-live-smoke` |
+| **AMD** | **`gfx942`** | CDNA 3 (Instinct MI300X, MI325X) | **26** | `--audit-isa-gfx942` · `--amd-live-smoke` |
+| **AMD** | **`gfx1030`** | RDNA 2 (RX 6800, RX 6900 XT) | **24** | `--audit-isa-gfx1030` · `--amd-live-smoke` |
+| **AMD** | **`gfx1100`** | RDNA 3 (RX 7900 XTX, Strix Halo) | **23** | `--audit-isa-gfx1100` · `--amd-live-smoke` |
+| **AMD** | **`gfx1200`** | RDNA 4 (RX 9070, RX 9070 XT) | **25** (`1,061` insns) | `--audit-isa-gfx1200` · `--amd-live-smoke` |
 
-*(Note: Combined uncached GEMV peak spans **890–901 GB/s** GDDR7 across `Q4_K`/`Q5_K`/`Q6_K`/`Q8_0`/`BF16`.)*
-
----
-
-## 4. Volta (`sm_70`, 1× and 4× V100) — Full `Qwen3.5` / `Qwen3.8` Matrix vs `llama.cpp` CUDA
-
-> **Dyalith v0.4.0 (`95/95` live Volta `sm_70` `Qwen3.5` kernels PASS, `--max-context 65536`, `16/16` exact greedy parity vs `llama.cpp` CUDA `-fa 1`):**
-> - **Volta GPUs:** GPU 0 & 3 = `Tesla PG500-216` (32 GiB), GPU 1 & 2 = `Tesla V100S-PCIE-32GB` (32 GiB), no NVLink.
-> - **VRAM compression:** `Qwen3.8-27B-UD-IQ4_XS.gguf` dropped from `17.89 GiB` (early baseline) to **`13.00 GiB`** — leaner than `llama.cpp` CUDA (`13.36 GiB`).
-> - **Volta `HMMA` chunked prefill + coalesced BF16 3-peer BAR1 AllReduce:** accelerated `pp512` by **11.2×–29.9×** over the `M=1` baseline; Dyalith beats `llama.cpp` CUDA on **both `tg128` and `pp512` (`TP=4`)**.
-> - **Live 1× V100 `IDP.4A` 16-w/lane GEMV microbench bandwidth:** `Q6_G16 = 973.4 GB/s`, `Q4_G32 = 962.0 GB/s`, `Q5_G32 = 953.3 GB/s`, `Q3_G16 = 842.8 GB/s`, `IQ4_XS = 838.0 GB/s`, `IQ2_G16 = 744.9 GB/s`, `IQ3_XXS = 711.3 GB/s`, `IQ3_S = 664.7 GB/s`, `BF16 = 1,017–1,025 GB/s`.
-
-### 4A. Full Verbatim Dyalith v0.4.0 Matrix vs `llama.cpp` CUDA (`-fa 1`)
-
-| Model | Config | `llama.cpp` CUDA (`-fa 1`) `tg128` / `pp512` / `pp2048` | Dyalith (0 CUDA) `tg128` | Dyalith `pp512` / `pp2048` (vs `M=1` `pp512`) | Dyalith `tg128` vs `llama.cpp` | Dyalith `pp512` vs `llama.cpp` | Eff. BW (`tg128`) / Warm Load |
-| --- | --- | --- | ---: | --- | ---: | ---: | --- |
-| **`Qwen3.5-9B-Q4_K_M`** (`5.20 GiB`) | 1× GPU 0 (PG500) | `109.22` / `2,804.27` / `2,790.91` | **141.06 tok/s** (`7.09 ms`) | `2,413.51` / `2,001.13` | **+29.1%** | -13.9% | `787.0 GB/s` / `3.68 s` |
-| **`Qwen3.5-9B-Q4_K_M`** (`5.20 GiB`) | 1× GPU 1 (V100S) | `111.03` / `2,879.45` / `2,871.00` | **145.59 tok/s** (`6.87 ms`) | `2,498.89` / `2,063.05` | **+31.1%** | -13.2% | `812.3 GB/s` / `3.63 s` |
-| **`Qwen3.5-9B-Q4_K_M`** (`1.30 GiB/GPU`) | **4× V100 (`TP=4`)** | `107.26` / `2,829.71` / `5,978.85` | **247.70 tok/s** (`4.04 ms`) | **`2,948.45`** / `2,811.25` *(11.5× vs `255.5`)* | **+130.9% (2.31×)** | **+4.2% WIN** | `1,382.8 GB/s` / `1.52 s` |
-| **`Qwen3.8-27B-UD-IQ4_XS`** (`13.00 GiB`) | 1× GPU 0 (PG500) | `40.55` / `833.29` / `824.25` | **49.97 tok/s** (`20.01 ms`) | `707.98` / `600.29` | **+23.2%** | -15.0% | `697.6 GB/s` / `8.82 s` |
-| **`Qwen3.8-27B-UD-IQ4_XS`** (`13.00 GiB`) | 1× GPU 1 (V100S) | `41.34` / `852.35` / `845.22` | **54.03 tok/s** (`18.51 ms`) | `788.19` / `655.51` | **+30.7%** | -7.5% | `754.2 GB/s` / `8.87 s` |
-| **`Qwen3.8-27B-UD-IQ4_XS`** (`3.25 GiB/GPU`) | **4× V100 (`TP=4`)** | `41.00` / `809.88` / `1,492.66` | **101.14 tok/s** (`9.89 ms`) | **`1,137.35`** / `1,072.20` *(11.2× vs `101.4`)* | **+146.7% (2.47×)** | **+40.4% WIN** | `1,412.6 GB/s` / `3.22 s` |
-| **`Qwen/Qwen3.5-9B` BF16 ST** (`14.79 GiB`) | 1× GPU 0 (PG500) | — | **59.17 tok/s** (`16.90 ms`) | `1,817.44` / `1,574.62` | — | — | `939.4 GB/s` / `7.39 s` |
-| **`Qwen/Qwen3.5-9B` BF16 ST** (`14.79 GiB`) | 1× GPU 1 (V100S) | — | **60.88 tok/s** (`16.43 ms`) | `1,968.21` / `1,693.97` *(29.9× vs `65.8`)* | — | — | **966.5 GB/s** / `7.45 s` |
-| **`Qwen/Qwen3.5-9B` BF16 ST** (`3.70 GiB/GPU`) | **4× V100 (`TP=4`)** | — | **155.02 tok/s** (`6.45 ms`) | **`2,822.88`** / `2,699.66` *(17.1× vs `165.1`)* | — | — | **2,461.5 GB/s** / `3.54 s` |
-
-### 4B. Baseline-to-v0.4.0 Decode Progression (`sm_70`, Zero-Host BAR1 GPU-AR)
-
-| Model | Early Baseline `TP=1` / `TP=4` | v0.4.0 `TP=1` (V100S) / `TP=4` | Gain (`TP=4`) | Notes |
-| --- | --- | --- | ---: | --- |
-| **`Qwen3.5-9B-Q4_K_M`** | `103.33` / `166.05 tok/s` | `145.59` / **`247.70 tok/s`** | **+49.2%** | `16/16` exact greedy parity vs `llama.cpp` CUDA |
-| **`Qwen3.8-27B-UD-IQ4_XS`** | `30.33` (`17.89 GiB`) / `62.54 tok/s` | `54.03` (`13.00 GiB`) / **`101.14 tok/s`** | **+61.7%** | `-4.89 GiB` VRAM via compact sub-4b repacking, `16/16` parity |
-| **`Qwen/Qwen3.5-9B` BF16 ST** | `55.93` / `123.37 tok/s` | `60.88` / **`155.02 tok/s`** | **+25.7%** | `16/16` exact greedy parity, `2,461.5 GB/s` agg HBM2 |
-| **`Qwen/Qwen3.5-0.8B` BF16 ST** | — / `422.56 tok/s` (`2.37 ms/tok`) | — / *(baseline ref)* | — | 24L tied BF16 SafeTensors (`1.62 GiB`) |
+**Totals:** NVIDIA `20 + 20 + 21 + 25 + 384 + 30 + 24 + 23 + 30 + 65 = 642`. AMD `24 + 24 + 26 + 30 + 24 + 23 + 25 = 176`. Combined `818 / 818` kernels, `0` violations.
 
 ---
 
-## 5. 4-Way Concurrent Hermes Agent Tool-Calling & Prefix Cache Stress Suite
+## 3. Modular Build Sizes and Auto-Detection
 
-Executed live on 4× V100 (`TP=4` Zero-Host BAR1 GPU-AR, `--max-context 65536`, exact Qwen2/3/3.5 BPE pre-tokenizer, `0 CUDA`, clean `SIGTERM` release to `1 MiB` / `0%` GPU):
+`dyalith --probe`, `dyalith --verify`, and `dyalith --serve` automatically detect NVIDIA (`/dev/nvidiactl`) and AMD (`/dev/kfd`) GPUs and route to the right backend without architecture flags. Explicit flags (`--verify-*`, `--amd-probe`, `--amd-live-smoke`, `--serve-sm120`) remain as aliases.
 
-| Model | Format | Context / Warm Load | Direct Turn-1/2 Tool Call + SSE | Prefix Cache Hit | 4× Parallel Wall Time | Artifact Pass Rate | `/api/metrics` Totals |
-| --- | --- | --- | --- | --- | ---: | --- | --- |
-| **`Qwen/Qwen3.5-9B`** | BF16 SafeTensors (`14.79 GiB`) | `65,536` / `3.59 s` | `PASS` (`{'city': 'Tokyo'}` + SSE) | `260` cached tokens | **32 s** | **4/4 EXACT** (`fib.py=6765`, `SUM=150 AVG=30`, `sha256`, `PASS_ADD_42`) | `requests=19`, `tool_calls=13`, `hits=17`, **`cached_tokens=78,484`** (`snapshots=10`, `pinned=2`) |
-| **`Qwen3.8-27B-UD-IQ4_XS`** | GGUF (`13.01 GiB`) | `65,536` / `3.15 s` | `PASS` (`{'city': 'Tokyo'}` + SSE) | `260` cached tokens | **41 s** (`exit 0,0,0,0`) | **4/4 EXACT** (`fib.py=6765`, `SUM=150 AVG=30`, `sha256`, `PASS_ADD_42`) | `requests=17`, `tool_calls=11`, `hits=15`, **`cached_tokens=68,720`** (`snapshots=5`, `pinned=2`) |
-
----
-
-## 6. Volta (`sm_70`, 4× V100) — Modular `qwen35moe` / `qwen4exp` vs `llama.cpp-qwen4` CUDA
-
-First live 4× V100 silicon run of **`Qwen4-35B-A3B-abliterated-Q8_0`** (`38.23 GB` + `21.76 GB` PLE shard, 40 layers, 256 experts top-8, `hc=4`, 16-head n-gram PLE, **0 CUDA**). `--verify-qwen35moe` passed on live V100 (`BF16` MoE residual reduced `3.217 → 3.28e-7`).
-
-| Engine | Backend | `tg128` Decode | `pp512` | `pp2048` | VRAM / GPU | Load Time & Status |
-| --- | --- | ---: | ---: | ---: | --- | --- |
-| **Dyalith (`--qwen35moe`)** | Pure Rust `sm_70` (**0 CUDA, 0 crates**) | **112.02 tok/s** (`8.93 ms/tok`) | `109.58 tok/s` (`4,672.4 ms`, token-by-token) | `106.57 tok/s` (`19,217.8 ms`, token-by-token) | `9.41 GiB × 4` (+383.9 MiB state, `max_seq=1.14M`) | `6.97 s` warm / `329.56 s` cold HDD |
-| **`llama.cpp-qwen4` CUDA** | CUDA + cuBLAS (`-ngl 99 -sm layer`) | `87.4 tok/s` (`79.7–84.3` long prompts) | **1,294.6 tok/s** | **2,466.7 tok/s** | `9,780 / 9,832 / 8,942 / 7,712 MiB` | ~10–15 s load |
-| **`llama.cpp` CUDA** | CUDA + cuBLAS | Unsupported | Unsupported | Unsupported | — | `unknown pre-tokenizer type: 'qwen4'` |
-| **Strata (`strata-native` v0.1.45.7)** | CUDA 12 | Shape mismatch | Shape mismatch | Shape mismatch | — | `layer 0 blob is 3342336 B` (`ff_exp=800` build; rejects `ff_exp=512` pack) |
-| **`strata-inkling` (`v0.1.71`)** | CUDA 12.9 | Unsupported | Unsupported | Unsupported | — | Targets `Inkling-2-Mini` (`unknown option: --pack`) |
-
-- **Decode Advantage:** Dyalith `TP=4` runs **+28.2% to +32.9% faster** than `llama.cpp-qwen4` CUDA on identical 4× V100 GPUs and GGUF weights.
-- **Prefill Disclosure:** Dyalith `qwen35moe` / `qwen4exp` prefill currently executes **token-by-token** (`109.58` / `106.57 tok/s` vs `1,294.6` / `2,466.7 tok/s` batched CUDA). Batched Tensor-Core prefill for `qwen35moe`/`qwen4exp` is planned for the next release cycle.
+| Cargo Build Profile | Flags | Size | Tested Live |
+| --- | --- | ---: | --- |
+| **AMD CDNA lean** | `--no-default-features --features amd-cdna,verify` | **914 KiB** | **7/7 PASS** on Instinct MI350X (`gfx950`) |
+| **NVIDIA Volta** | `--no-default-features --features nvidia-sm70` | **8.2 MiB** | Volta `sm_70` engine and server |
+| **Universal (17 archs)** | default (`all`) | **13.7 MiB** (`14,337,968 B`, down from `18.8 MiB`) | **7/7 PASS** MI350X, **12/12 PASS** A100 |
 
 ---
 
-## 7. Volta (`sm_70`, 4× V100) — `DeepSeek-V4.1-Flash` (`ds4_engine`) Production & 3-Arm A/B
+## 4. AMD CDNA 4 (`gfx950`, Instinct MI350X)
 
-### 7A. Flagship Production Metrics (`10.5M` TurboQuant / `1M` MXFP4, `0 ULP` Exact `GPU == CPU`)
+Measured on AMD Instinct MI350X (`0x75a0`, `gfx_target_version=90500`, 256 CUs, 1,024 SIMDs, 8 XCC, Wave64, `160 KiB` LDS, `fclk=2,200 MHz`). The card reports `287.98 GiB` VRAM (`287.41 GiB` free) on an 8192-bit bus with 1 PCIe and 7 XGMI links (`76,000 MB/s` each). The pure-Rust AMDHSA ELF64 payload is `20,864` bytes (`30` kernels) with `userptr` queue BOs on `/dev/kfd` ABI `1.23`.
+
+**Runtime maps check (both before and after run, both binaries):** `rocm_maps=0, hip_maps=0, hsa_maps=0, cuda_maps=0, llvm_maps=0`. `ldd` shows only `libgcc_s.so.1`, `libm.so.6`, `libc.so.6`, and `ld-linux-x86-64.so.2`.
+
+| Step / Kernel | Result | Lean `914 KiB` Latency | Universal `13.7 MiB` Latency |
+| --- | --- | ---: | ---: |
+| **Zero-shader AQL `BARRIER_AND`** | signal `1 -> 0` | `11.3 us` | `11.6 us` |
+| **1/7 `smoke_noop_store`** | exact magic `0x4459414C` (64 lanes) | `12.7 us` | `13.0 us` |
+| **2/7 `residual_add_f32`** | `max_abs_err=0.00e0` (`0 ULP`, 256 f32) | `12.6 us` | `12.7 us` |
+| **3/7 `rmsnorm_f32`** | `max_abs_err=3.58e-7` (`< 1e-4`, `dim=64`) | `13.5 us` | `13.0 us` |
+| **4/7 `swiglu_f32`** | `max_abs_err=4.77e-7` (`< 1e-3`, `n=64`) | `11.8 us` | `12.0 us` |
+| **5/7 `gemv_f16_f32`** | `err=3.58e-7` (`< 1e-2`, `k=64`) | `12.1 us` | `11.7 us` |
+| **6/7 `gemv_s8_ubyte_unpack`** | `err=9.54e-6` (`< 1e-3`, `words=64`) | `12.3 us` | `12.1 us` |
+| **7/7 `mfma_f16_16x16x32`** (`v_mfma_f32_16x16x32_f16`) | `max_abs_err=0.00e0` (`256/256` f32 `== 32.0`, `LDS=2 KiB`) | `12.3 us` | `12.1 us` |
+| **100-iter host GTT `residual_add_f32`** (`12.58 MB`) | median `198.2 us` / `200.5 us` | **63.49 GB/s** | **62.77 GB/s** |
+
+*Note: This confirms HAL, AQL, DMA, and CDNA 4 Matrix Core execution on physical MI350X hardware. We have not run full LLM benchmarks on AMD GPUs yet.*
+
+---
+
+## 5. NVIDIA Ampere and Ada Live Compute Suites
+
+All three GPUs auto-detected via `dyalith --probe` and `dyalith --verify` with `0` CUDA libraries in `ldd`. Full LLM inference benchmarks on these three cards are next.
+
+### 5A. Ampere DC (`sm_80`, A100 80 GB PCIe, `0x20b5`, `0xC6C0`, `QmdV02_04`): 12/12 PASS
+
+Hardware: `108` SMs, `81,152 MiB` usable VRAM, `sm_version=0x802`, `sass=0x82`, `dual_ce=true`, classes `usermode=0xC561`, `gpfifo=0xC56F`, `compute=0xC6C0`, `dma=0xC6B5`, driver `595.112.07`.
+
+| # | Check | Measured Result |
+| ---: | --- | --- |
+| 1 | `smoke_write_tid_sm8x` | PASS |
+| 2 | `vec_add_f32_sm8x` | PASS (`0.03 ms`) |
+| 3 | `gemv_bf16_sm8x` | PASS (`8x64` exact) |
+| 4 | `dmma_884_f64_sm80` | PASS (`64/64` exact `= 25.0`) |
+| 5 | `probe_smem_alloc_only_sm8x` | PASS |
+| 6 | `probe_smem_sts_lds_sm8x` | PASS |
+| 7 | `probe_smem_bar_sync_sm8x` | PASS |
+| 8 | `cp_async_copy_sm8x` (`LDGSTS.E.BYPASS.128`) | PASS |
+| 9 | `hmma_16816_f32_sm8x` | PASS (`128/128` exact `= 18.5`) |
+| 10 | `hmma_16816_bf16_sm8x` | PASS (`128/128` exact `= 30.5`) |
+| 11 | `imma_16832_s8_sm8x` | PASS (`128/128` exact `= -92`) |
+| 12 | DMA (`0xC6B5`) 16 MiB roundtrip | PASS (`H2D=26.73 GB/s`, `D2H=24.94 GB/s`, bit-exact) |
+
+*(Probe 16 MiB DMA measured `H2D=26.74 GB/s`, `D2H=25.00 GB/s`, bit-exact.)*
+
+### 5B. Ampere (`sm_86`, RTX A4000 16 GB, `0xC7C0`, `QmdV03_00`): PASS
+
+Passed `smoke`, `vec_add`, `gemv_bf16`, `LDGSTS.E.BYPASS.128`, `HMMA FP16/BF16` (`128/128` exact), `IMMA INT8` (`128/128` exact), and PCIe DMA (`H2D=12.04 GB/s`, `D2H=13.12 GB/s`, bit-exact, `0` CUDA).
+
+### 5C. Ada Lovelace (`sm_89`, NVIDIA L4 24 GB, `0xC9C0`): 11/11 PASS
+
+Passed all 4 FP8 `QMMA.16832` variants (`E4M3xE4M3`, `E5M2xE5M2`, `E4M3xE5M2`, `E5M2xE4M3`, `128/128` exact), `HMMA FP16/BF16`, `IMMA INT8`, `LDGSTS`, and PCIe DMA (`H2D=13.30 GB/s`, `D2H=13.16 GB/s`, bit-exact, `0` CUDA).
+
+---
+
+## 6. Volta (`sm_70`): `DeepSeek-V4.1-Flash` (476 GiB MoE)
+
+Reference rig: 4x Tesla V100 PCIe 32 GiB (128 GiB HBM2, no NVLink), dual Xeon Gold 6240R, 640 GiB DDR4-2400 ECC, 2x NVMe RAID0.
+
+### 6A. Production Flagship (`10.5M` TurboQuant / `1M` MXFP4, `0 ULP` `GPU == CPU`)
 
 | Format / Mode | Workload | Decode | Prefill / Latency | Notes |
 | --- | --- | ---: | ---: | --- |
-| **`IQ2_XXS` (GGUF)** | Code / Warm / 80K Cold | **284.1 / 115.4 tok/s** | **3,834 tok/s** (20.9 s) | 95%–99% VRAM expert hit, 0 CUDA |
-| **`IQ2_XXS` (`10.5M` TQ)** | Live Agent (`300K / 829K` ctx) | **188.6 / 102.2 tok/s** | **3,580 / 3,326 tok/s** (`pk 4,460`) | 1,020 gen @ 188.6 (`15.44×` acc); 1.14M+ live across hot slots, 99.2% hit |
-| **Native `MXFP4` (Cold)** | Cold (`248K / 488K / 813K`) | 45–82.6 tok/s | **2,537 / 2,987 / 3,647 tok/s** | Peak **5,224 tok/s** @ 813K (741 W); **3.4×–5.1×** vs CUDA |
-| **Native `MXFP4` (Live)** | Coding (`90K / 277K / 1M` ctx) | **111.9 / 107.1 tok/s** | 182–795 ms TTFT | Peak **142.3 tok/s** (`1M` FP4 KV, `1.01M–1.24M` hot across 4 slots), `0 ULP` |
-| **Native `MXFP4` (Warm)** | Inline CED (`8K / 16K / 32K`) | — | **1,520 / 2,020 / 2,713 tok/s** | 5.38 / 8.03 / 12.11 s, `0 ULP` |
-| **Native `MXFP4` (Tree)** | Lossless TreeSpark (`T=0 / T=1`) | **58.5–68.8 / 50.3 tok/s** | — | `1.52× / 1.20×` lossless (`TVD=0/1`, `16/16` SHA-16 match) |
-| **Native `MXFP4` (`B=2..4`)** | Continuous Batching (`B=2 / B=4`) | **47.5 / 55.9 agg** | 87 ms (`B=1`) | `3.30×` MoE scaling (`B=4`) |
-| **Single-V100S SASS** | `2304³ / 4096³` GEMM & `MXFP4` MoE | **876 GB/s** (~97% HBM2) | **97.01 eff TF** (1.48× cuBLAS) | `77.94 TF` (+19.1% vs cuBLAS FP16); `4096³` 2-bit `93.00 TF`; `6.75 µs` decode GEMV (4.16× FP16 floor); `32×6912×2304` `32.4 µs` (31.49 TFLOP/s) |
-| **Zero-Host BAR1 AR** | `M = 1/4/6/12` (40 layers) | — | **13.7–38.5 µs** | **37×** less host wait |
-| **`10.5M` KV & `.brain`** | TurboQuant + SHA-256 Persistence | **1.24M hot** (4 slots) | **582.7 µs** (10M step) | `50.8 ms` `.brain`, `~3.0 s` `VTKV0001` shared-memory warm recovery |
-| **63-Task Quality Suite** | Sealed `bwrap` (`T=1.0`) | **62 / 63 (98.4%)** | 242 / 243 checks | Matches CUDA baseline, 0 malformed JSON |
+| **`IQ2_XXS` (GGUF)** | Code / Warm / 80K Cold | **284.1 / 115.4 tok/s** | **3,834 tok/s** (20.9 s) | 95%-99% VRAM expert hit, 0 CUDA |
+| **`IQ2_XXS` (`10.5M` TQ)** | Live Agent (300K / 829K ctx) | **188.6 / 102.2 tok/s** | **3,580 / 3,326 tok/s** (`pk 4,460`) | 1,020 gen at 188.6 (`15.44x` acc); 1.14M+ live hot slots |
+| **Native `MXFP4` (Cold)** | Cold (248K / 488K / 813K) | 45-82.6 tok/s | **2,537 / 2,987 / 3,647 tok/s** | Peak **5,224 tok/s** at 813K (741 W); **3.4x-5.1x** vs CUDA |
+| **Native `MXFP4` (Live)** | Coding (90K / 277K / 1M ctx) | **111.9 / 107.1 tok/s** | 182-795 ms TTFT | Peak **142.3 tok/s** (`1M` FP4 KV), `0 ULP` |
+| **Native `MXFP4` (Warm)** | Inline CED (8K / 16K / 32K) | - | **1,520 / 2,020 / 2,713 tok/s** | 5.38 / 8.03 / 12.11 s, `0 ULP` |
+| **Native `MXFP4` (Tree)** | Lossless TreeSpark (`T=0 / T=1`) | **58.5-68.8 / 50.3 tok/s** | - | `1.52x / 1.20x` lossless (`16/16` SHA-16 match) |
+| **Native `MXFP4` (`B=2..4`)** | Continuous Batching (`B=2 / B=4`) | **47.5 / 55.9 agg** | 87 ms (`B=1`) | `3.30x` MoE scaling (`B=4`) |
+| **Single-V100S SASS** | `2304^3 / 4096^3` GEMM and MoE | **876 GB/s** (~97% HBM2) | **97.01 eff TF** (1.48x cuBLAS) | `77.94 TF` (+19.1% vs cuBLAS FP16); `6.75 us` decode GEMV |
+| **Zero-Host BAR1 AR** | `M = 1/4/6/12` (40 layers) | - | **13.7-38.5 us** | **37x** less host wait |
+| **`10.5M` KV and `.brain`** | TurboQuant + SHA-256 Persistence | **1.24M hot** (4 slots) | **582.7 us** (10M step) | `50.8 ms` `.brain`, ~`3.0 s` `VTKV0001` warm recovery |
+| **63-Task Quality Suite** | Sealed sandbox (`T=1.0`) | **62 / 63 (98.4%)** | 242 / 243 checks | Matches CUDA baseline, 0 bad JSON |
 
-- **Resource footprint (4× Volta 32 GiB):** `32,007 / 32,768 MiB` per GPU (`6,332` expert slots/GPU, `26.75 GiB/GPU`, `107.0 GiB` total = 41.2%); `259.7 GiB` NUMA-pinned 2 MiB hugepages; `189.17 GiB` `Engram` 100% resident (0 decode disk faults); `8 GiB` `KvShadowCache` + `2 GiB` `SystemPrefixCache`; warm boot `169–180 s` (`VTQ2DSP1` `~3.2 s`, `VTKV0001` `~3.0 s`).
+- **Resource footprint:** `32,007 / 32,768 MiB` per GPU (`6,332` expert slots/GPU, `107.0 GiB` total = 41.2%), `259.7 GiB` NUMA-pinned 2 MiB hugepages, `189.17 GiB` `Engram` resident in RAM, warm boot `169–180 s`.
 
-### 7B. Fused Kernel 3-Arm Live A/B (`Maya-S IQ2_XXS`, `ds4_turbo_sm70.rs` RAW-Hazard Fix)
+### 6B. Fused Kernel 3-Arm A/B (`Maya-S IQ2_XXS`)
 
-After fixing two live-silicon `shf_l stall(1) -> imad` RAW hazards (`stall(1)` → `stall(6)`) in `ds4_turbo_sm70.rs`, all three arms reported `zero_cuda: true`, `engine_ready: true`, **`120` `/api/metrics` keys**, **`0 XIDs`**, and cleanly released all 4 V100 GPUs to `1 MiB` on shutdown:
-
-| Arm | Boot Time | `parity` (`8` tok) | `tg128` (`128` tok) | `ar_ms` (`tg128`) | `p99` Decode Jitter | `pp512` (`685` tok) | Exact Parity vs Arm A | VRAM / GPU |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- | ---: |
-| **Arm A (`DYALITH_DS4_FUSED=0`)** | `76.26 s` | `79.58 tok/s` (`acc=4.0`, `ar=4.091 ms`) | `74.36 tok/s` (`1.814 s`, `acc=2.67`) | `2.628 ms` | `44.72 ms` | `813.73 tok/s` (`1.066 s`, uncached) | baseline | `32,102 MiB × 4` |
-| **Arm B (`DYALITH_DS4_FUSED=1`)** | `76.37 s` | **85.05 tok/s** (**+6.9%**, `ar=3.747 ms`) | **76.00 tok/s** (**+2.2%**, `1.768 s`, `acc=2.78`) | **2.546 ms** (-3.1%) | **41.77 ms** (**-6.6%**) | `0.290 s` (prefix-cache hit) | **True / True (128/128 exact)** | `32,102 MiB × 4` |
-| **Arm B2 (`FUSED=1 --mtp-pruned-vocab 40500`)** | `76.34 s` | **85.12 tok/s** (**+7.0%**, `ar=3.831 ms`) | `75.19 tok/s` (`1.789 s`, `acc=2.72`) | `2.598 ms` | `42.52 ms` | `0.287 s` (prefix-cache hit) | `True` / prefix match | `32,102 MiB × 4` |
+| Arm | Boot | Short Parity (8 tok) | Decode (128 tok) | AllReduce Mean | `p99` Jitter | Parity vs A |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| **Arm A (`DYALITH_DS4_FUSED=0`)** | `76.26 s` | `79.58 tok/s` | `74.36 tok/s` (`acc=2.67`) | `2.628 ms` | `44.72 ms` | baseline |
+| **Arm B (`DYALITH_DS4_FUSED=1`)** | `76.37 s` | **85.05 tok/s** (+6.9%) | **76.00 tok/s** (+2.2%) | **2.546 ms** | **41.77 ms** | **128/128 exact** |
+| **Arm B2 (`FUSED=1 --mtp-pruned-vocab 40500`)** | `76.34 s` | **85.12 tok/s** (+7.0%) | `75.19 tok/s` (`acc=2.72`) | `2.598 ms` | `42.52 ms` | exact match |
 
 ---
 
-## 8. Pascal (`sm_61`, Physical 2016 GeForce GTX 1070 8 GB, Headless, `0 CUDA`)
+## 7. Volta (`sm_70`): `Qwen4-35B-A3B` MoE vs CUDA
 
-Measured directly on a headless 2016 **NVIDIA GeForce GTX 1070 8 GiB** (`GP104`, `0x1b81`, 15 SMs, 256 GB/s GDDR5, Linux R580 `580.159.03`, `0` CUDA toolkit, `35 / 8,192 MiB` idle, **`0 XIDs`**):
+40 layers, 256 experts top-8, `hc=4`, 16-head n-gram PLE (`38.23 GB` + `21.76 GB` PLE shard, `Q8_0`), 0 CUDA.
 
-- **PCIe DMA Engine (`0xC1B5`):** **`H2D = 12.47 GB/s | D2H = 12.45 GB/s | bit-exact = true`**.
-- **18 / 18 Live-Silicon Pascal `sm_61` Gates (19 kernels) PASS** (`QMDV02_01` + `0xC1C0`, `max_abs <= 1.81e-6`, `0` XIDs):
-  - `gemv_bf16_sm_61` (`4096×4096`): **`225.7–228.9 GB/s`** (**`88.2%–89.4%`** of 256 GB/s GDDR5 peak).
-  - `gemv_q4g32_sm61` (`4096×12288`): **`198.0–199.3 GB/s`** (**`77.3%–77.8%`** peak).
-  - Native `IDP.4A.U8.S8` (`3.65 µs`) / `IDP.4A.S8.S8` (`3.71 µs`), `deltanet_step_d128` (`6.50 µs`, `1.82e-8`), `attention_decode_d256_gated` (`10.75 µs`, `8.21e-9`), exact `argmax`.
-- **OpenAI `--serve` HTTP/SSE + `tool_calls`** (`Qwen3.5-9B-Q4_K_M`, headless GTX 1070): `/health`, `/v1/models`, JSON, SSE, and `tool_calls` (`get_weather`) ALL **`200 OK` PASS** (`5,491 / 8,192 MiB` peak VRAM, `39.6 W`, `57 °C`, `0` XIDs).
+| Engine | Backend | Decode (128 tok) | Prefill 512 | Prefill 2048 | VRAM / GPU | Notes |
+| --- | --- | ---: | ---: | ---: | --- | --- |
+| **Dyalith (`--qwen35moe`)** | Pure Rust `sm_70` (0 CUDA) | **112.02 tok/s** (`8.93 ms`) | `109.58 tok/s` | `106.57 tok/s` | `9.41 GiB x 4` | `6.97 s` warm load; token-by-token prefill |
+| **`llama.cpp-qwen4`** | CUDA + cuBLAS (`-sm layer`) | `87.4 tok/s` | **1,294.6 tok/s** | **2,466.7 tok/s** | `7.7-9.8 GiB` | ~10-15 s load |
+| **`llama.cpp` CUDA** | CUDA + cuBLAS | Unsupported | Unsupported | Unsupported | - | `unknown pre-tokenizer type: 'qwen4'` |
+| **Strata (`v0.1.45.7`)** | CUDA 12 | Shape mismatch | Shape mismatch | Shape mismatch | - | Rejects `ff_exp=512` pack |
 
-| GPU | Arch | Model & Mode | `pp` / Cold–Warm Load / Peak VRAM | `tg128` (`--release`, headless) | Eff. BW (`%` of 256 GB/s) | Parity & Stability |
-| --- | --- | --- | --- | ---: | --- | --- |
-| GeForce GTX 1070 8 GiB | `sm_61` | **18/18 Pascal `sm_61` gates** (19 kernels) | DMA `12.47 / 12.45 GB/s` | `2.05–11.39 µs` | **`225.7–228.9 GB/s`** BF16 (`88–89%`) / **`198–199 GB/s`** Q4 (`77%`) | **18/18 PASS** (`<= 1.81e-6`, `0` XIDs) |
-| GeForce GTX 1070 8 GiB | `sm_61` | **`Qwen3.5-9B-Q4_K_M.gguf`** (`auto/auto`: **`SealKV4` `max_seq=216,064`** + `disk-mmap` `-0.53 GiB`) | `pp9=37.3` / `pp123=38.1` / `pp549=30.5` · `12.37s`/`4.95s` · **`5,491 MiB`** (`2.7 GiB` free) | **33.03 tok/s** (`30.28 ms/tok`; `35.00` `tg16`) | **184.2 GB/s** (`72.0%`) (`195.3` `tg16`) | **100% char-for-char parity** vs `fp32/off`, `--serve` `tool_calls` PASS, `0` XIDs |
-| GeForce GTX 1070 8 GiB | `sm_61` | **`Qwen3.5-9B-Q4_K_M.gguf`** (`fp32/off`, `max_seq=2048`) | `5,611 MiB` peak VRAM | **35.57 tok/s** (`28.12 ms/tok`) | **198.4 GB/s** (`77.5%`) | Baseline reference, `0` XIDs |
-| GeForce GTX 1070 8 GiB | `sm_61` | **`Qwen/Qwen3.5-0.8B`** (Full-Weight **BF16 SafeTensors**, `auto/auto`: `SealKV4` `max_seq=1.60M` + `mmap` `-0.47 GiB`) | `pp9=173.0` / `pp123=160.8` / `pp549=114.4` · `4.09s`/`1.51s` · **`1,545 MiB`** (`6.6 GiB` free) | **117.15 tok/s** (`8.54 ms/tok`; `127.44` `tg16`) | **176.4 GB/s** (`68.9%`) (`191.9` `tg16`) | Coherent BF16 generation on 2016 Pascal, `0` XIDs |
-| GeForce GTX 1070 8 GiB | `sm_61` | **`Qwen/Qwen3.5-0.8B`** (Full-Weight **BF16 SafeTensors**, `fp32/off`) | `1,584 MiB` peak VRAM | **129.52 tok/s** (`7.72 ms/tok`) | **195.0 GB/s** (`76.2%`) | Coherent BF16 reference, `0` XIDs |
-| Tesla M40 24 GiB *(target)* | `sm_52` | `Qwen3.8-27B-UD-IQ4_XS.gguf` | *queued* | *queued* | *queued* | *Call for silicon testers* |
+Dyalith decode runs **+28.2% to +32.9% faster** than `llama.cpp-qwen4` CUDA on identical GPUs and weights. Next release adds batched Tensor-Core prefill for `qwen4exp`.
 
 ---
 
-## 9. Attribution & Primary Scientific Foundations
+## 8. Volta (`sm_70`, 1x-4x V100 PCIe): Clean `TP=1/2/3/4` Scaling
 
-Dyalith keeps **primary scientific and mathematical pioneers** strictly separate from **code contributors and open-source engineering adaptations**:
+Clean uncontended scaling across `1`, `2`, `3`, and `4` Volta 32 GiB PCIe GPUs (0 CUDA, zero kernel faults), ordered strictly from largest model to smallest.
 
-- **[FOUNDATIONS.md](FOUNDATIONS.md)** *(also at [dyalith.ai/foundations](https://dyalith.ai/foundations))*: Ranked table of **57 verified primary scientific works** (including Soviet/Russian Empire, European, Asian, and American foundational works with original years and titles).
-- **[ACKNOWLEDGMENTS.md](ACKNOWLEDGMENTS.md)** *(also at [dyalith.ai/foundations#acknowledgments](https://dyalith.ai/foundations#acknowledgments))*: Credits **Ivan Vetrohonov** (founder and lead architect), **Sergey Vetrogonov** (Blackwell `sm_120a` bring-up PR #2/#3 & PR #4), and every open-source engine, author, and paper whose engineering adaptations inspired Dyalith modules (`Strata` / `qwen4-opt` / `llm.asm`, `Basalt-Ada`, `ExLlamaV3` / `QTIP`, `powderluv/plasm` / `DFlash-2`, *Zero-Entropy Speculative Decoding*, `warpgrid 1.0`, `ReFrame`, `PhaseGlimmer`, `SGLang`, `llama.cpp` / `ik_llama.cpp` / `ggml`, `tinygrad`, NVIDIA `open-gpu-doc`, Mesa Nouveau, `envytools`, `MaxAs`, `TuringAs`, and `CuAssembler`).
+### 8A. `DeepSeek-V4.1-Flash` (`--serve`, Warm vs Cold LRU)
+
+| Model Variant | Mode | TP | Boot (s) | Hit % | Decode (`tok/s`) | Prefill (`tok/s`) | AR (`ms`) | Parity (24t) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| **`ds4_iq2xxs_1m_tq`** | Warm (`prewarm=70`) | 4 | `77.05` | 95.22% | **79.20** | **363.90** | `2.574` | **exact** |
+| **`ds4_iq2xxs_1m_tq`** | Warm (`prewarm=70`) | 3 | `117.07` | 81.24% | **48.56** | **141.64** | `5.500` | baseline |
+| **`ds4_mxfp4_64k_fp4`** | Warm (`prewarm=70`) | 4 | `139.08` | 72.13% | **31.38** | **95.88** | `3.687` | **exact** |
+| **`ds4_mxfp4_64k_fp4`** | Warm (`prewarm=70`) | 3 | `161.10` | 59.21% | **22.53** | **63.07** | `4.103` | baseline |
+| **`ds4_iq2xxs_1m_tq`** | Cold (`prewarm=0`) | 4 | `72.04` | 11.22% | **22.09** | **64.95** | `14.012` | **exact** |
+| **`ds4_iq2xxs_1m_tq`** | Cold (`prewarm=0`) | 3 | `62.05` | 10.07% | **19.74** | **51.44** | `9.649` | **exact** |
+| **`ds4_iq2xxs_1m_tq`** | Cold (`prewarm=0`) | 2 | `76.04` | 10.00% | **19.67** | **54.77** | `11.164` | **exact** |
+| **`ds4_iq2xxs_1m_tq`** | Cold (`prewarm=0`) | 1 | `88.05` | 4.71% | **13.50** | **31.95** | `0.181` | baseline |
+| **`ds4_mxfp4_64k_fp4`** | Cold (`prewarm=0`) | 4 | `123.06` | 12.61% | **14.87** | **38.11** | `16.117` | **exact** |
+| **`ds4_mxfp4_64k_fp4`** | Cold (`prewarm=0`) | 3 | `136.07` | 10.64% | **15.79** | **37.04** | `4.911` | **exact** |
+| **`ds4_mxfp4_64k_fp4`** | Cold (`prewarm=0`) | 2 | `165.09` | 7.91% | **14.72** | **40.01** | `15.554` | **exact** |
+| **`ds4_mxfp4_64k_fp4`** | Cold (`prewarm=0`) | 1 | `143.07` | 4.95% | **9.03** | **23.43** | `1.061` | baseline |
+
+### 8B. `Qwen4`, `Qwen3.8`, `Qwen3.5` (Warm OS Page Cache, `16/16` Exact Parity)
+
+| Model | TP | Load (s) | Weights | Decode (`tok/s`) | `ms/tok` | Prefill 512 (`tok/s`) | Prefill 2048 (`tok/s`) | CUDA Baseline Decode |
+| --- | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| **`Qwen4-35B-A3B-Q8_0`** | 2 | `9.07` | `18.34 GiB x 2` | **114.94** | `8.70` | `118.84` | `111.38` | `87.7` (short) |
+| **`Qwen4-35B-A3B-Q8_0`** | 3 | `7.87` | `13.82 / 11.64 / 11.70 GiB` | **108.70** | `9.20` | `111.38` | `104.28` | `89.3` (short) |
+| **`Qwen4-35B-A3B-Q8_0`** | 4 | `6.64` | `9.41 GiB x 4` | **111.62** | `8.96` | `113.68` | `106.22` | `87.6` (short) |
+| **`Qwen3.8-27B-UD-IQ4_XS`** | 1 | `8.87` | `13.00 GiB` | **54.17** | `18.46` | `789.95` | `656.91` | `41.12` |
+| **`Qwen3.8-27B-UD-IQ4_XS`** | 2 | `5.03` | `6.50 GiB x 2` | **80.92** | `12.36` | `1,130.90` | `1,009.74` | `41.11` |
+| **`Qwen3.8-27B-UD-IQ4_XS`** *(256-aligned)* | 3 | `4.47` | `13.47 GiB` | **89.17** | `11.22` | `1,094.33` | `974.15` | `41.87` |
+| **`Qwen3.8-27B-UD-IQ4_XS`** | 4 | `3.23` | `3.25 GiB x 4` | **101.07** | `9.89` | `1,138.10` | `1,073.45` | `41.01` |
+| **`Qwen3.5-9B-BF16`** | 1 | `8.82` | `14.79 GiB` | **60.87** | `16.43` | `1,973.02` | `1,693.59` | - |
+| **`Qwen3.5-9B-BF16`** | 2 | `5.47` | `7.39 GiB x 2` | **105.76** | `9.46` | `3,081.65` | `2,796.42` | - |
+| **`Qwen3.5-9B-BF16`** | 3 | `3.98` | `14.79 GiB` | **130.87** | `7.64` | `2,998.62` | `2,700.51` | - |
+| **`Qwen3.5-9B-BF16`** | 4 | `3.11` | `3.70 GiB x 4` | **155.07** | `6.45` | `2,940.81` | `2,795.28` | - |
+| **`Qwen3.5-9B-Q4_K_M`** | 1 | `3.66` | `5.20 GiB` | **145.63** | `6.87` | `2,517.28` | `2,070.96` | `110.38` |
+| **`Qwen3.5-9B-Q4_K_M`** | 2 | `2.13` | `2.60 GiB x 2` | **203.55** | `4.91` | `3,406.55` | `3,078.09` | `107.83` |
+| **`Qwen3.5-9B-Q4_K_M`** | 3 | `1.79` | `5.29 GiB` | **226.34** | `4.42` | `3,246.62` | `2,904.03` | `109.08` |
+| **`Qwen3.5-9B-Q4_K_M`** | 4 | `1.54` | `1.30 GiB x 4` | **248.07** | `4.03` | `2,977.86` | `2,827.26` | `107.26` |
+| **`Qwen3.5-0.8B-BF16`** | 1 | `1.43` | `1.40 GiB` | **429.34** | `2.33` | `13,522.26` | `9,982.65` | - |
+| **`Qwen3.5-0.8B-BF16`** | 2 | `0.97` | `0.70 GiB x 2` | **548.76** | `1.82` | `15,168.64` | `12,923.72` | - |
+| **`Qwen3.5-0.8B-BF16`** | 3 | `0.92` | `1.41 GiB` | **575.44** | `1.74` | `13,145.38` | `11,460.78` | - |
+| **`Qwen3.5-0.8B-BF16`** | 4 | `0.92` | `0.35 GiB x 4` | **598.00** | `1.67` | `13,336.29` | `12,231.41` | - |
+
+*(Note: `Qwen4-35B-A3B-Q8_0` at `TP=1` exceeds 32 GiB VRAM. Earlier `v0.4.0` `TP=4` runs recorded `247.70 tok/s` (`2.31x` vs CUDA `107.26 tok/s`) on `Qwen3.5-9B-Q4_K_M`. They also recorded `101.14 tok/s` (`2.47x` vs CUDA `41.00 tok/s`) on `Qwen3.8-27B-UD-IQ4_XS`. On `TP=3`, 256-element FFN alignment dropped `27B` VRAM from `16.62` to `13.47 GiB` and lifted decode from `82.19` to `89.17 tok/s`.)*
 
 ---
 
-<sub>Licensed under <a href="LICENSE">MIT-NoClaude-OpenAI-1.0</a> · Dyalith v0.4.0 · Created by Copersil.</sub>
+## 9. Volta (`sm_70`): 4-Way Hermes Agent Stress Suite
+
+Run on 4x Tesla V100 PCIe 32 GiB (`TP=4`, `--max-context 65536`, 0 CUDA, clean release to `1 MiB`).
+
+| Model | Format | Load | Parallel Wall Time | Result | Cached Tokens |
+| --- | --- | ---: | ---: | --- | ---: |
+| **`Qwen3.8-27B-UD-IQ4_XS`** | GGUF (`13.01 GiB`) | `3.15 s` | **41 s** | **4/4 exact** | `68,720` (`15` hits) |
+| **`Qwen3.5-9B`** | BF16 SafeTensors (`14.79 GiB`) | `3.59 s` | **32 s** | **4/4 exact** | `78,484` (`17` hits) |
+
+---
+
+## 10. Blackwell (`sm_120a`, RTX 5080 16 GiB)
+
+Built with **@Svette** on GeForce RTX 5080 (GB203, 84 SMs, 960 GB/s GDDR7). Host uses Ryzen 7 9800X3D, Open GPU Kernel Modules `620.85.02`, `QmdV05_00`, **65 audited `sm_120a` kernels**, and 0 CUDA.
+
+### 10A. Real-Model Head-to-Head: `Qwen3.5-9B-Q4_K_M.gguf` vs `llama.cpp` CUDA
+
+| Engine / Mode | Backend and Workload | Speed | Latency | Notes |
+| --- | --- | ---: | ---: | --- |
+| **Dyalith `--sm120-qwen35`** (Raw) | Pure Rust `sm_120a` (0 CUDA) | **140.19 tok/s** | `7.13 ms/tok` | **+17.6%** vs CUDA; **782.1 GB/s** (81.5% GDDR7) |
+| **`llama.cpp` `llama-bench`** | CUDA + cuBLAS + Graphs | `119.16 ± 0.19 tok/s` | `8.39 ms/tok` | Same RTX 5080 and GGUF |
+| **Dyalith Lossless Spec** (Cold chat) | Pure Rust `sm_120a` | **142.69 tok/s** | `7.01 ms/tok` | **0% slowdown**, 100% exact parity |
+| **Dyalith Lossless Spec** (Code edit) | Fused `M=16/32` HMMA | **1,000.11 tok/s** | `1.00 ms/tok` | **7.27x** vs raw (`11.58x/step`, exact parity) |
+| **Dyalith Copy-First** (OpenAI `prediction`) | Fused `M=16/32` HMMA | **1,152.29 tok/s** | `0.87 ms/tok` | **8.38x** vs raw (`807.6 tok/s` over HTTP SSE) |
+| **Dyalith Fused TC Prefill** (128 / 512 tok) | `64x64`/`128x128` HMMA | **3,696 / 4,350 tok/s** | `34.6 / 117.7 ms` | 0 BF16 weight VRAM; CUDA: `4,231 / 6,047 tok/s` |
+
+### 10B. Kernel and 8B Synthetic GQA Suites
+
+| Suite / Kernel | Workload | Exactness | Measured Speed |
+| --- | --- | --- | ---: |
+| **`OMMA.SF.16864`** (`--sm120-suite`) | `4096x4096x16384` / `4096^3` MXFP4 | **`0.00e0`** (2.15B MMAs, 0 mismatch) | **429.61 / 404.93 TFLOP/s** |
+| **`IMMA.16832.S8`** (`--sm120-suite`) | `4096^3` INT8 GEMM | **`0 ULP`** exact | **291.96 TOP/s** (`0.471 ms`) |
+| **`HMMA.16816.F32`** (`--sm120-suite`) | `4096^3` FP16 / BF16 GEMM | **`0.00e0`** exact | **102.47 / 102.43 TFLOP/s** |
+| **Fused `64x64x32` Quant to HMMA** | `512x4096x4096` `Q4/Q5/Q6` | **`0.00e0`** | **82.6 / 80.7 / 66.0 TFLOP/s** |
+| **Quantized GEMVs (`Q4/Q5/Q6/Q8`)** | `32768x4096` uncached | `1.18e-5..1.07e-4` | **890.6-900.1 GB/s** (92.8%-93.8% peak) |
+| **`Sm120GqaEngine` (Llama-3 8B Q8 / BF16)** | 32 layers (`6.51 / 13.00 GiB`) | `4.47e-6 / 2.15e-6` | **103.66 / 59.06 tok/s** (`513` kernels / 1 doorbell) |
+| **PCIe DMA (`0xCAB5`)** | 16 MiB H2D / D2H | bit-exact | **43.14 / 51.41 GB/s** |
+
+---
+
+## 11. Pascal (`sm_61`, 2016 GeForce GTX 1070 8 GiB)
+
+Measured on a 2016 GeForce GTX 1070 8 GiB (GP104, 15 SMs, 256 GB/s GDDR5, Linux R580 `580.159.03`, 0 CUDA).
+
+- **PCIe DMA (`0xC1B5`):** `H2D=12.47 GB/s`, `D2H=12.45 GB/s`, bit-exact.
+- **18/18 Pascal kernel gates PASS:** BF16 GEMV microbench reached **`225.7-228.9 GB/s`** (**88.2%-89.4%** of GDDR5 peak); Q4 GEMV reached **`198.0-199.3 GB/s`**.
+- **OpenAI/SSE serving (`--serve`):** `/health`, `/v1/models`, JSON, SSE, and `tool_calls` all returned `200 OK` (`5,491 / 8,192 MiB` VRAM, `39.6 W`, `57 C`).
+
+| Model | Mode | Peak VRAM | Decode (`tok/s`) | Eff. BW | Parity |
+| --- | --- | ---: | ---: | ---: | --- |
+| **`Qwen3.5-9B-Q4_K_M`** | Auto `SealKV4` (`216K` ctx) + disk `mmap` | `5,491 MiB` | **33.03** (`35.00` short) | `184.2 GB/s` (`72.0%`) | 100% match vs FP32 |
+| **`Qwen3.5-9B-Q4_K_M`** | FP32 KV (`2K` ctx) | `5,611 MiB` | **35.57** | `198.4 GB/s` (`77.5%`) | baseline |
+| **`Qwen3.5-0.8B` (BF16 ST)** | Auto `SealKV4` (`1.60M` ctx) + `mmap` | `1,545 MiB` | **117.15** (`127.44` short) | `176.4 GB/s` (`68.9%`) | coherent BF16 |
+| **`Qwen3.5-0.8B` (BF16 ST)** | FP32 KV | `1,584 MiB` | **129.52** | `195.0 GB/s` (`76.2%`) | baseline |
+
+---
+
+## 12. Attribution and Scientific Foundations
+
+- **[FOUNDATIONS.md](FOUNDATIONS.md):** Ranked list of **66 primary scientific works** (country, author, year, title, and subsystem).
+- **[ACKNOWLEDGMENTS.md](ACKNOWLEDGMENTS.md):** Credits **Ivan Vetrohonov**, **@Svette**, and open-source engineering references (NVIDIA `open-gpu-doc`, Mesa Nouveau/NVK, Linux `amdkfd`, HSA AQL, LLVM AMDGPU, `Strata`, `Basalt-Ada`, `ExLlamaV3`, `powderluv/plasm`, `warpgrid`, `BLACKADDER`, `magneto`, `Basalt-Pulse`, `MFlashKV`, `llama.cpp`, and `tinygrad`).
+
+---
+
+<sub>Licensed under <a href="LICENSE">MIT-NoClaude-OpenAI-1.0</a> · Dyalith v0.5.0 · Created by Copersil.</sub>

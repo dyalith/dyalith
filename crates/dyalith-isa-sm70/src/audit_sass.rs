@@ -748,6 +748,8 @@ pub fn collect_all_sm70_kernels() -> Vec<GeneratedKernel> {
     ks.extend(sealkv_sm70::all_sm70_sealkv_kernels());
     // 19. `exl3_sm70.rs` (EXL3 trellis GEMV + mixed-bitrate bundle router + FWHT-128 scale)
     ks.extend(crate::exl3_sm70::all_sm70_exl3_kernels());
+    // 20. `frost_l2_sm70.rs` (FROST F4G32 sign-bit dual-codebook GEMV + Split-K INT8 decode)
+    ks.extend(crate::frost_l2_sm70::all_sm70_frost_l2_kernels());
 
     // 16. `ds4_turbo_sm70.rs` (9 DS4 Turbo single-pass RMSNorm / Add / AR4 / HC-Post-Pre-RMSNorm kernels)
     ks.extend(crate::ds4_turbo_sm70::all_sm70_ds4_turbo_kernels());

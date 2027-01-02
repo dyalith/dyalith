@@ -5,7 +5,9 @@ use dyalith_runtime::multi_volta::{
 };
 
 use super::RankCtx;
-use super::super::constants::{AR_PING_STRIDE, HIDDEN_DIM};
+use super::super::constants::{
+    ds4_vocab_max, ds4_vocab_shard, AR_PING_STRIDE, HIDDEN_DIM, VOCAB_SIZE,
+};
 use super::super::weight_loader::{pu32, pu64};
 
 impl RankCtx {
@@ -18,6 +20,83 @@ impl RankCtx {
             self.hub.all_reduce_sum_f32(self.rank, len);
         }
         self.allreduce_us += t0.elapsed().as_secs_f64() * 1e6;
+    }
+
+    /// Gather a single row of sharded `[v_loc]` FP32 logits (`row_va`) into Rank 0's `row_logits[0..VOCAB_SIZE]`.
+    /// Zero padding overhead when `VOCAB_SIZE % tp == 0`; pads to `ds4_vocab_max(tp)` when uneven (`TP = 3`).
+    pub(super) fn gather_vocab_logits_row(
+        &mut self,
+        row_va: u64,
+        row_logits: &mut Vec<f32>,
+    ) -> Result<(), String> {
+        let (_, v_loc_u) = ds4_vocab_shard(self.rank, self.tp);
+        let v_stride = ds4_vocab_max(self.tp);
+        self.dev.dma_copy(self.ar_out_va, row_va, v_loc_u * 4)?;
+        let t_ar = Instant::now();
+        self.hub.all_gather_f32(self.rank, v_stride);
+        self.allreduce_us += t_ar.elapsed().as_secs_f64() * 1e6;
+        if self.rank == 0 {
+            if row_logits.len() < VOCAB_SIZE {
+                row_logits.resize(VOCAB_SIZE, 0.0);
+            }
+            let flat = self.read_ar_in_f32(self.tp * v_stride);
+            if VOCAB_SIZE % self.tp == 0 {
+                row_logits[..VOCAB_SIZE].copy_from_slice(&flat[..VOCAB_SIZE]);
+            } else {
+                for r in 0..self.tp {
+                    let (rs, rl) = ds4_vocab_shard(r, self.tp);
+                    let src = r * v_stride;
+                    row_logits[rs..rs + rl].copy_from_slice(&flat[src..src + rl]);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Gather `n_rows` contiguous rows of sharded `[n_rows, v_loc]` FP32 logits (`src_va`) into `ar_in`
+    /// with per-rank row stride `v_stride = ds4_vocab_max(tp)` (zero padding when `VOCAB_SIZE % tp == 0`).
+    pub(super) fn gather_vocab_logits_batch(
+        &mut self,
+        src_va: u64,
+        n_rows: usize,
+    ) -> Result<usize, String> {
+        let (_, v_loc_u) = ds4_vocab_shard(self.rank, self.tp);
+        let v_stride = ds4_vocab_max(self.tp);
+        if v_loc_u == v_stride {
+            self.dev.dma_copy(self.ar_out_va, src_va, n_rows * v_loc_u * 4)?;
+        } else {
+            let xfers: Vec<(u64, u64, usize)> = (0..n_rows)
+                .map(|mi| {
+                    (
+                        self.ar_out_va + (mi * v_stride * 4) as u64,
+                        src_va + (mi * v_loc_u * 4) as u64,
+                        v_loc_u * 4,
+                    )
+                })
+                .collect();
+            self.dev.dma_copy_batch_sync(&xfers)?;
+        }
+        let t_ar = Instant::now();
+        self.hub.all_gather_f32(self.rank, n_rows * v_stride);
+        self.allreduce_us += t_ar.elapsed().as_secs_f64() * 1e6;
+        Ok(v_stride)
+    }
+
+    /// Unpack row `mi` from a buffer produced by [`Self::gather_vocab_logits_batch`] into `out[0..VOCAB_SIZE]`.
+    #[inline]
+    pub(super) fn unpack_gathered_vocab_row(
+        flat: &[f32],
+        n_rows: usize,
+        mi: usize,
+        v_stride: usize,
+        tp: usize,
+        out: &mut [f32],
+    ) {
+        for r in 0..tp {
+            let (rs, rl) = ds4_vocab_shard(r, tp);
+            let s_off = (r * n_rows + mi) * v_stride;
+            out[rs..rs + rl].copy_from_slice(&flat[s_off..s_off + rl]);
+        }
     }
 
     #[inline]

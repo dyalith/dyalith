@@ -1811,3 +1811,124 @@ fn test_fp16_indexer_slice_m_prevents_ar_out_oob_and_preserves_control_slots() {
         }
     }
 }
+
+#[test]
+fn test_ds4_tp3_uneven_sharding_exact_partition_and_parity() {
+    use super::constants::{
+        ds4_dspark_expert_shard, ds4_engram_max, ds4_engram_shard, ds4_group_shard,
+        ds4_head_shard, ds4_index_head_max, ds4_index_head_shard, ds4_sh_inter_shard,
+        ds4_supports_tp, ds4_vocab_max, ds4_vocab_shard, DSPARK_EXPERTS, HIDDEN_DIM, MOE_INTER,
+        N_HEADS, N_INDEX_HEADS, O_GROUPS, O_LORA_RANK, VOCAB_SIZE,
+    };
+    use dyalith_config::maya_config::{resolve_dspark_vram_experts_schedule, static_arena_exact_bytes};
+
+    assert!(ds4_supports_tp(1));
+    assert!(ds4_supports_tp(2));
+    assert!(ds4_supports_tp(3));
+    assert!(ds4_supports_tp(4));
+    assert!(!ds4_supports_tp(0));
+    assert!(!ds4_supports_tp(9));
+
+    // Exact TP=3 partitions
+    let groups: Vec<_> = (0..3).map(|r| ds4_group_shard(r, 3)).collect();
+    assert_eq!(groups, vec![(0, 3), (3, 3), (6, 2)]);
+    let heads: Vec<_> = (0..3).map(|r| ds4_head_shard(r, 3)).collect();
+    assert_eq!(heads, vec![(0, 24), (24, 24), (48, 16)]);
+    assert!(heads.iter().all(|&(_, h)| h % 8 == 0));
+
+    let iheads: Vec<_> = (0..3).map(|r| ds4_index_head_shard(r, 3)).collect();
+    assert_eq!(iheads, vec![(0, 11), (11, 11), (22, 10)]);
+    assert_eq!(ds4_index_head_max(3), 11);
+
+    let shs: Vec<_> = (0..3).map(|r| ds4_sh_inter_shard(r, 3)).collect();
+    assert_eq!(shs, vec![(0, 768), (768, 768), (1536, 768)]);
+
+    let engs: Vec<_> = (0..3).map(|r| ds4_engram_shard(r, 3)).collect();
+    assert_eq!(engs, vec![(0, 8576), (8576, 8512), (17088, 8512)]);
+    assert_eq!(ds4_engram_max(3), 8576);
+    assert!(engs.iter().all(|&(_, n)| n % 64 == 0));
+
+    let vocs: Vec<_> = (0..3).map(|r| ds4_vocab_shard(r, 3)).collect();
+    assert_eq!(vocs, vec![(0, 43_136), (43_136, 43_072), (86_208, 43_072)]);
+    assert_eq!(ds4_vocab_max(3), 43_136);
+    assert!(vocs.iter().all(|&(_, v)| v % 64 == 0));
+    assert_eq!(vocs.iter().map(|&(_, v)| v).sum::<usize>(), VOCAB_SIZE);
+
+    let exps: Vec<_> = (0..3).map(|r| ds4_dspark_expert_shard(r, 3)).collect();
+    assert_eq!(exps, vec![(0, 43), (43, 43), (86, 42)]);
+    assert_eq!(exps.iter().map(|&(_, e)| e).sum::<usize>(), DSPARK_EXPERTS);
+
+    // TP=1,2,4 unchanged from uniform division
+    for tp in [1usize, 2, 4] {
+        for r in 0..tp {
+            assert_eq!(ds4_group_shard(r, tp), (r * (O_GROUPS / tp), O_GROUPS / tp));
+            assert_eq!(ds4_head_shard(r, tp), (r * (N_HEADS / tp), N_HEADS / tp));
+            assert_eq!(ds4_index_head_shard(r, tp), (r * (N_INDEX_HEADS / tp), N_INDEX_HEADS / tp));
+            assert_eq!(ds4_sh_inter_shard(r, tp), (r * (MOE_INTER / tp), MOE_INTER / tp));
+            assert_eq!(ds4_engram_shard(r, tp), (r * (5 * HIDDEN_DIM / tp), 5 * HIDDEN_DIM / tp));
+            assert_eq!(ds4_vocab_shard(r, tp), (r * (VOCAB_SIZE / tp), VOCAB_SIZE / tp));
+            assert_eq!(ds4_dspark_expert_shard(r, tp), (r * (DSPARK_EXPERTS / tp), DSPARK_EXPERTS / tp));
+        }
+    }
+
+    // Verify padded vocab batch AllGather unpack reproduces exact [m, VOCAB_SIZE] matrix on TP=3!
+    let m = 3usize;
+    let v_stride = ds4_vocab_max(3);
+    let mut flat = vec![-999.0f32; 3 * m * v_stride];
+    for r in 0..3 {
+        let (rs, rl) = ds4_vocab_shard(r, 3);
+        for mi in 0..m {
+            for j in 0..rl {
+                flat[(r * m + mi) * v_stride + j] = ((mi * VOCAB_SIZE + rs + j) as f32) * 0.001;
+            }
+        }
+    }
+    let mut row = vec![0.0f32; VOCAB_SIZE];
+    for mi in 0..m {
+        for r in 0..3 {
+            let (rs, rl) = ds4_vocab_shard(r, 3);
+            let s_off = (r * m + mi) * v_stride;
+            row[rs..rs + rl].copy_from_slice(&flat[s_off..s_off + rl]);
+        }
+        for j in 0..VOCAB_SIZE {
+            assert_eq!(row[j], ((mi * VOCAB_SIZE + j) as f32) * 0.001);
+        }
+    }
+
+    // Verify `wo_b` K-dim split `[3072, 3072, 2048]` sums exactly to full `O_GROUPS * O_LORA_RANK = 8192`.
+    let total_k = O_GROUPS * O_LORA_RANK;
+    let mut k_sum = 0usize;
+    for r in 0..3 {
+        let (gs, gl) = ds4_group_shard(r, 3);
+        assert_eq!(gs * O_LORA_RANK, k_sum);
+        k_sum += gl * O_LORA_RANK;
+    }
+    assert_eq!(k_sum, total_k);
+
+    // Verify Rank-0 arena sizing grows safely for uneven TP=3 (`3/8` attn + `1/3` FFN + `43` DSpark experts).
+    let sched3_mxfp4 = resolve_dspark_vram_experts_schedule(3, false);
+    let arena3_mxfp4 = static_arena_exact_bytes(3, 40, 65_536, false, true, true, sched3_mxfp4, true);
+    let arena4_mxfp4 = static_arena_exact_bytes(
+        4,
+        40,
+        65_536,
+        false,
+        true,
+        true,
+        resolve_dspark_vram_experts_schedule(4, false),
+        true,
+    );
+    assert!(arena3_mxfp4 > arena4_mxfp4, "TP=3 arena ({arena3_mxfp4}) must exceed TP=4 ({arena4_mxfp4})");
+    assert_eq!(arena3_mxfp4 % (2 * 1024 * 1024), 0);
+    let arena3_iq2 = static_arena_exact_bytes(
+        3,
+        40,
+        65_536,
+        true,
+        false,
+        true,
+        resolve_dspark_vram_experts_schedule(3, true),
+        false,
+    );
+    assert!(arena3_iq2 > arena4_mxfp4);
+}

@@ -21,6 +21,7 @@ use std::path::Path;
 
 use dyalith_core::dtype::{bf16_to_f32, f16_to_f32, f32_to_bf16};
 use dyalith_core::json::{parse_json, JsonVal};
+use dyalith_core::sharding::can_shard_gqa_uneven;
 
 use crate::gguf::{
     dequant_ggml_row, pack_f32_rows_to_q8g32_f32, GgufBpeTokenizer, GgufSet,
@@ -414,18 +415,15 @@ impl DenseGqaArchConfig {
         Ok(())
     }
 
-    /// Return `true` when Tensor Parallel degree `tp` evenly divides Q/KV/FFN shards.
+    /// Return `true` when Tensor Parallel degree `tp` supports exact (even or uneven 32-aligned) sharding.
     pub fn supports_tp(&self, tp: usize) -> bool {
         if tp == 0 {
             return false;
         }
-        if self.n_heads % tp != 0 {
+        if !can_shard_gqa_uneven(self.n_heads, self.n_kv_heads, tp) {
             return false;
         }
-        if !(self.n_kv_heads >= tp && self.n_kv_heads % tp == 0 || tp % self.n_kv_heads == 0) {
-            return false;
-        }
-        if self.inter_dim % tp != 0 || (self.inter_dim / tp) % 32 != 0 {
+        if self.inter_dim % 32 != 0 || self.inter_dim / 32 < tp {
             return false;
         }
         true
@@ -1025,7 +1023,7 @@ mod tests {
         assert!(!c_q3.rope_interleaved);
         assert!(c_q3.tied_embeddings);
         assert_eq!(c_q3.head_dim, 64);
-        assert!(c_q3.supports_tp(1) && c_q3.supports_tp(2) && c_q3.supports_tp(4));
+        assert!(c_q3.supports_tp(1) && c_q3.supports_tp(2) && c_q3.supports_tp(3) && c_q3.supports_tp(4));
 
         // 2. Qwen2.5: QK-norm = false, QKV bias = true, NeoX RoPE, untied embeddings
         let q2_path = dir.join("qwen2.gguf");

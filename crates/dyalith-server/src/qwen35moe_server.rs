@@ -29,6 +29,7 @@ use crate::server::{
     check_bearer_auth, install_graceful_shutdown_handlers, parse_http_request,
     resolve_cors_origin, shutdown_requested, HttpRequest,
 };
+use crate::telemetry::ServerTelemetry;
 use crate::tool_stream_parser::{
     format_qwen35_chat_history_with_thinking, json_val_to_string, ParsedStreamEvent,
     ParsedToolCall, QwenChatMessage, ToolStreamParser,
@@ -257,6 +258,8 @@ impl ModularSnapshot {
 struct GenStatsSummary {
     prompt_tokens: usize,
     completion_tokens: usize,
+    prefill_s: f64,
+    decode_s: f64,
     finish_reason: &'static str,
 }
 
@@ -327,6 +330,8 @@ impl ModularBackend {
                     GenStatsSummary {
                         prompt_tokens: st.prompt_tokens,
                         completion_tokens: st.completion_tokens,
+                        prefill_s: st.prefill_s,
+                        decode_s: st.decode_s,
                         finish_reason: st.finish_reason,
                     },
                     fed,
@@ -345,6 +350,8 @@ impl ModularBackend {
                     GenStatsSummary {
                         prompt_tokens: st.prompt_tokens,
                         completion_tokens: st.completion_tokens,
+                        prefill_s: st.prefill_s,
+                        decode_s: st.decode_s,
                         finish_reason: st.finish_reason,
                     },
                     fed,
@@ -369,6 +376,8 @@ impl ModularBackend {
                 Ok(GenStatsSummary {
                     prompt_tokens: st.prompt_tokens,
                     completion_tokens: st.completion_tokens,
+                    prefill_s: st.prefill_s,
+                    decode_s: st.decode_s,
                     finish_reason: st.finish_reason,
                 })
             }
@@ -377,6 +386,8 @@ impl ModularBackend {
                 Ok(GenStatsSummary {
                     prompt_tokens: st.prompt_tokens,
                     completion_tokens: st.completion_tokens,
+                    prefill_s: st.prefill_s,
+                    decode_s: st.decode_s,
                     finish_reason: st.finish_reason,
                 })
             }
@@ -526,8 +537,8 @@ struct ModularServerState {
     gpu_ids: Vec<usize>,
     arch_label: &'static str,
     ar_label: &'static str,
-    requests_total: AtomicU64,
-    tool_calls_total: AtomicU64,
+    kv_mode_label: &'static str,
+    telemetry: ServerTelemetry,
 }
 
 fn prepare_cached_prefix(
@@ -589,25 +600,32 @@ fn handle_conn(mut stream: TcpStream, state: Arc<ModularServerState>) {
         let _ = stream.write_all(hdr.as_bytes());
         return;
     }
-    if req.path != "/health" && !check_bearer_auth(&state.cfg, &req) {
+    if req.path != "/health" && req.path != "/api/metrics" && !check_bearer_auth(&state.cfg, &req) {
         write_http_error(&mut stream, 401, "Unauthorized", &cors, "invalid or missing API key");
         return;
     }
 
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/health") => {
+            let t = state.telemetry.snapshot();
             let body = format!(
-                "{{\"status\":\"ok\",\"engine\":\"dyalith-{}\",\"model\":{},\"arch\":{},\"tp\":{},\"gpus\":{:?},\"allreduce\":{}}}",
+                "{{\"status\":\"ok\",\"engine\":\"dyalith-{}\",\"model\":{},\"family\":{},\"arch\":{},\"tp\":{},\"gpus\":{:?},\"allreduce\":{},\"max_context\":{},\"max_seq\":{},\"kv_mode\":{},\"engine_ready\":true,\"zero_cuda\":true,\"uptime_sec\":{:.1}}}",
                 state.family_label,
                 json_quote(&state.model_id),
+                json_quote(state.family_label),
                 json_quote(state.arch_label),
                 state.tp,
                 state.gpu_ids,
                 json_quote(state.ar_label),
+                state.max_seq,
+                state.max_seq,
+                json_quote(state.kv_mode_label),
+                t.uptime_sec,
             );
             write_http_json(&mut stream, 200, "OK", &cors, &body);
         }
         ("GET", "/api/metrics") => {
+            let t = state.telemetry.snapshot();
             let (cache_entries, cache_bytes, cache_hits, cached_toks) = {
                 let rt = state.rt.lock().unwrap_or_else(|e| e.into_inner());
                 (
@@ -618,17 +636,31 @@ fn handle_conn(mut stream: TcpStream, state: Arc<ModularServerState>) {
                 )
             };
             let body = format!(
-                "{{\"model\":{},\"family\":{},\"arch\":{},\"tp\":{},\"allreduce\":{},\"requests_total\":{},\"tool_calls_total\":{},\"prefix_cache_entries\":{},\"prefix_cache_bytes\":{},\"prefix_cache_hits\":{},\"prefix_cached_tokens_total\":{}}}",
+                "{{\"engine\":\"dyalith-{}\",\"model\":{},\"family\":{},\"arch\":{},\"tp\":{},\"gpus\":{:?},\"allreduce\":{},\"max_context\":{},\"max_seq\":{},\"kv_mode\":{},\"engine_ready\":true,\"zero_cuda\":true,\"uptime_sec\":{:.1},\"active_requests\":{},\"total_requests\":{},\"requests_total\":{},\"total_tokens_generated\":{},\"last_decode_tok_s\":{:.2},\"last_prefill_tok_s\":{:.2},\"last_prompt_tokens\":{},\"last_completion_tokens\":{},\"tool_calls_total\":{},\"prefix_cache_entries\":{},\"prefix_cache_bytes\":{},\"prefix_cache_hits\":{},\"cached_tokens_total\":{},\"prefix_cached_tokens_total\":{}}}",
+                state.family_label,
                 json_quote(&state.model_id),
                 json_quote(state.family_label),
                 json_quote(state.arch_label),
                 state.tp,
+                state.gpu_ids,
                 json_quote(state.ar_label),
-                state.requests_total.load(Ordering::Relaxed),
-                state.tool_calls_total.load(Ordering::Relaxed),
+                state.max_seq,
+                state.max_seq,
+                json_quote(state.kv_mode_label),
+                t.uptime_sec,
+                t.active_requests,
+                t.total_requests,
+                t.total_requests,
+                t.total_tokens_generated,
+                t.last_decode_tok_s,
+                t.last_prefill_tok_s,
+                t.last_prompt_tokens,
+                t.last_completion_tokens,
+                t.tool_calls_total,
                 cache_entries,
                 cache_bytes,
                 cache_hits,
+                cached_toks,
                 cached_toks,
             );
             write_http_json(&mut stream, 200, "OK", &cors, &body);
@@ -676,7 +708,7 @@ fn handle_conn(mut stream: TcpStream, state: Arc<ModularServerState>) {
             let req_id = format!("chatcmpl-{}-{req_num}", state.family_label);
             let call_prefix = format!("call_{}_{req_num}_", state.family_label);
             let created = unix_ts();
-            state.requests_total.fetch_add(1, Ordering::Relaxed);
+            let _active_guard = state.telemetry.begin_request();
 
             let mut rt = state.rt.lock().unwrap_or_else(|e| e.into_inner());
             let (prompt_text, root_end_byte) = rt.backend.format_chat(
@@ -765,7 +797,7 @@ fn handle_conn(mut stream: TcpStream, state: Arc<ModularServerState>) {
                             }
                             ParsedStreamEvent::ToolCallDelta(tc) => {
                                 *saw_tc = true;
-                                state.tool_calls_total.fetch_add(1, Ordering::Relaxed);
+                                state.telemetry.add_tool_calls(1);
                                 format!(
                                     "data: {{\"id\":{id_q},\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":{model_q},\"choices\":[{{\"index\":0,\"delta\":{{\"tool_calls\":[{}]}},\"finish_reason\":null}}]}}\n\n",
                                     format_tool_call_json(&tc, true)
@@ -809,7 +841,14 @@ fn handle_conn(mut stream: TcpStream, state: Arc<ModularServerState>) {
                     let _ = write_chunk(&mut stream, b"data: [DONE]\n\n");
                     let _ = write_chunk_end(&mut stream);
                 }
-                if let Ok((_, fed)) = gen_res {
+                if let Ok((st, fed)) = gen_res {
+                    state.telemetry.record_generation(
+                        st.prompt_tokens,
+                        st.prompt_tokens.saturating_sub(cached_len),
+                        st.completion_tokens,
+                        st.prefill_s,
+                        st.decode_s,
+                    );
                     if let Ok(snap) = rt.backend.save_snapshot(fed.len()) {
                         rt.cache.insert(fed, snap, false);
                     }
@@ -847,14 +886,19 @@ fn handle_conn(mut stream: TcpStream, state: Arc<ModularServerState>) {
                         ParsedStreamEvent::ToolCallDelta(tc) => tool_calls_out.push(tc),
                     }
                 }
+                state.telemetry.record_generation(
+                    stats.prompt_tokens,
+                    stats.prompt_tokens.saturating_sub(cached_len),
+                    stats.completion_tokens,
+                    stats.prefill_s,
+                    stats.decode_s,
+                );
                 if let Ok(snap) = rt.backend.save_snapshot(fed.len()) {
                     rt.cache.insert(fed, snap, false);
                 }
 
                 let finish_reason = if !tool_calls_out.is_empty() {
-                    state
-                        .tool_calls_total
-                        .fetch_add(tool_calls_out.len() as u64, Ordering::Relaxed);
+                    state.telemetry.add_tool_calls(tool_calls_out.len() as u64);
                     "tool_calls"
                 } else {
                     stats.finish_reason
@@ -907,7 +951,7 @@ fn handle_conn(mut stream: TcpStream, state: Arc<ModularServerState>) {
                 MODULAR_REQ_ID.fetch_add(1, Ordering::Relaxed)
             );
             let created = unix_ts();
-            state.requests_total.fetch_add(1, Ordering::Relaxed);
+            let _active_guard = state.telemetry.begin_request();
 
             let mut rt = state.rt.lock().unwrap_or_else(|e| e.into_inner());
             let prompt_ids = rt.backend.encode(&prompt_str);
@@ -941,11 +985,20 @@ fn handle_conn(mut stream: TcpStream, state: Arc<ModularServerState>) {
                         }
                         true
                     });
+                let finish_reason = match &res {
+                    Ok(st) => {
+                        state.telemetry.record_generation(
+                            st.prompt_tokens,
+                            st.prompt_tokens,
+                            st.completion_tokens,
+                            st.prefill_s,
+                            st.decode_s,
+                        );
+                        st.finish_reason
+                    }
+                    Err(_) => "stop",
+                };
                 if !write_err {
-                    let finish_reason = match &res {
-                        Ok(st) => st.finish_reason,
-                        Err(_) => "stop",
-                    };
                     let end_line = format!(
                         "data: {{\"id\":{id_q},\"object\":\"text_completion\",\"created\":{created},\"model\":{model_q},\"choices\":[{{\"index\":0,\"text\":\"\",\"finish_reason\":{}}}]}}\n\n",
                         json_quote(finish_reason),
@@ -968,6 +1021,13 @@ fn handle_conn(mut stream: TcpStream, state: Arc<ModularServerState>) {
                         return;
                     }
                 };
+                state.telemetry.record_generation(
+                    stats.prompt_tokens,
+                    stats.prompt_tokens,
+                    stats.completion_tokens,
+                    stats.prefill_s,
+                    stats.decode_s,
+                );
                 let body = format!(
                     "{{\"id\":{},\"object\":\"text_completion\",\"created\":{created},\"model\":{},\"choices\":[{{\"index\":0,\"text\":{},\"finish_reason\":{}}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{}}}}}",
                     json_quote(&req_id),
@@ -1077,6 +1137,7 @@ pub fn run_qwen35moe_http_server(cfg: MayaConfig) -> Result<(), String> {
         eng.cfg().num_experts,
         eng.cfg().top_k,
     );
+    let kv_mode_label = eng.kv_plan().effective_mode.as_str();
     let state = Arc::new(ModularServerState {
         cfg,
         model_id,
@@ -1090,8 +1151,8 @@ pub fn run_qwen35moe_http_server(cfg: MayaConfig) -> Result<(), String> {
         gpu_ids,
         arch_label,
         ar_label,
-        requests_total: AtomicU64::new(0),
-        tool_calls_total: AtomicU64::new(0),
+        kv_mode_label,
+        telemetry: ServerTelemetry::new(),
     });
     serve_loop(state, &bind_addr)
 }
@@ -1139,6 +1200,7 @@ pub fn run_dense_gqa_http_server(cfg: MayaConfig) -> Result<(), String> {
         eng.cfg().has_qk_norm,
         eng.cfg().has_qkv_bias,
     );
+    let kv_mode_label = eng.kv_plan().effective_mode.as_str();
     let state = Arc::new(ModularServerState {
         cfg,
         model_id,
@@ -1152,8 +1214,8 @@ pub fn run_dense_gqa_http_server(cfg: MayaConfig) -> Result<(), String> {
         gpu_ids,
         arch_label,
         ar_label,
-        requests_total: AtomicU64::new(0),
-        tool_calls_total: AtomicU64::new(0),
+        kv_mode_label,
+        telemetry: ServerTelemetry::new(),
     });
     serve_loop(state, &bind_addr)
 }

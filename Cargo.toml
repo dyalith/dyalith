@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/dyalith-core",
     "crates/dyalith-hal-nvrm",
+    "crates/dyalith-hal-amdkfd",
     "crates/dyalith-spec",
     "crates/dyalith-formats",
     "crates/dyalith-isa-sm6x",
@@ -11,6 +12,9 @@ members = [
     "crates/dyalith-isa-sm8x",
     "crates/dyalith-isa-sm89",
     "crates/dyalith-isa-sm120",
+    "crates/dyalith-isa-vega-rdna2",
+    "crates/dyalith-isa-cdna",
+    "crates/dyalith-isa-rdna",
     "crates/dyalith-config",
     "crates/dyalith-shield",
     "crates/dyalith-exact-moe",
@@ -37,6 +41,7 @@ homepage = "https://dyalith.ai"
 [workspace.dependencies]
 dyalith-core = { path = "crates/dyalith-core" }
 dyalith-hal-nvrm = { path = "crates/dyalith-hal-nvrm" }
+dyalith-hal-amdkfd = { path = "crates/dyalith-hal-amdkfd" }
 dyalith-spec = { path = "crates/dyalith-spec" }
 dyalith-formats = { path = "crates/dyalith-formats" }
 dyalith-isa-sm6x = { path = "crates/dyalith-isa-sm6x" }
@@ -45,6 +50,9 @@ dyalith-isa-sm75 = { path = "crates/dyalith-isa-sm75" }
 dyalith-isa-sm8x = { path = "crates/dyalith-isa-sm8x" }
 dyalith-isa-sm89 = { path = "crates/dyalith-isa-sm89" }
 dyalith-isa-sm120 = { path = "crates/dyalith-isa-sm120" }
+dyalith-isa-vega-rdna2 = { path = "crates/dyalith-isa-vega-rdna2" }
+dyalith-isa-cdna = { path = "crates/dyalith-isa-cdna" }
+dyalith-isa-rdna = { path = "crates/dyalith-isa-rdna" }
 dyalith-config = { path = "crates/dyalith-config" }
 dyalith-shield = { path = "crates/dyalith-shield" }
 dyalith-exact-moe = { path = "crates/dyalith-exact-moe" }
@@ -53,10 +61,6 @@ dyalith-kv = { path = "crates/dyalith-kv" }
 dyalith-brain = { path = "crates/dyalith-brain" }
 dyalith-tokenizer = { path = "crates/dyalith-tokenizer" }
 dyalith-sampling = { path = "crates/dyalith-sampling" }
-dyalith-runtime = { path = "crates/dyalith-runtime" }
-dyalith-engine = { path = "crates/dyalith-engine" }
-dyalith-server = { path = "crates/dyalith-server" }
-dyalith-verify = { path = "crates/dyalith-verify" }
 
 [package]
 name = "dyalith-cli"
@@ -77,29 +81,72 @@ path = "src/main.rs"
 
 [dependencies]
 dyalith-core.workspace = true
-dyalith-hal-nvrm.workspace = true
+dyalith-hal-nvrm = { workspace = true, optional = true }
+dyalith-hal-amdkfd = { workspace = true, optional = true }
 dyalith-spec.workspace = true
 dyalith-formats.workspace = true
-dyalith-isa-sm6x.workspace = true
-dyalith-isa-sm70.workspace = true
-dyalith-isa-sm75.workspace = true
-dyalith-isa-sm8x.workspace = true
-dyalith-isa-sm89.workspace = true
-dyalith-isa-sm120.workspace = true
+dyalith-isa-sm6x = { workspace = true, optional = true }
+dyalith-isa-sm70 = { workspace = true, optional = true }
+dyalith-isa-sm75 = { workspace = true, optional = true }
+dyalith-isa-sm8x = { workspace = true, optional = true }
+dyalith-isa-sm89 = { workspace = true, optional = true }
+dyalith-isa-sm120 = { workspace = true, optional = true }
+dyalith-isa-vega-rdna2 = { workspace = true, optional = true }
+dyalith-isa-cdna = { workspace = true, optional = true }
+dyalith-isa-rdna = { workspace = true, optional = true }
 dyalith-config.workspace = true
 dyalith-shield.workspace = true
 dyalith-exact-moe.workspace = true
 dyalith-cpu.workspace = true
-dyalith-kv.workspace = true
+dyalith-kv = { workspace = true, optional = true }
 dyalith-brain.workspace = true
 dyalith-tokenizer.workspace = true
 dyalith-sampling.workspace = true
-dyalith-runtime.workspace = true
-dyalith-engine.workspace = true
-dyalith-server.workspace = true
-dyalith-verify.workspace = true
+dyalith-runtime = { path = "crates/dyalith-runtime", default-features = false, optional = true }
+dyalith-engine = { path = "crates/dyalith-engine", default-features = false, optional = true }
+dyalith-server = { path = "crates/dyalith-server", default-features = false, optional = true }
+dyalith-verify = { path = "crates/dyalith-verify", default-features = false, optional = true }
+
+[features]
+default = ["all"]
+all = ["nvidia", "amd", "verify"]
+nvidia = ["nvidia-sm5x-sm6x", "nvidia-sm70", "nvidia-sm75", "nvidia-sm8x", "nvidia-sm89", "nvidia-sm120"]
+amd = ["amd-cdna", "amd-vega-rdna2", "amd-rdna"]
+nvidia-sm5x-sm6x = ["dep:dyalith-hal-nvrm", "dep:dyalith-isa-sm6x", "dyalith-runtime?/nvidia-sm5x-sm6x", "dyalith-engine?/nvidia-sm5x-sm6x", "dyalith-server?/nvidia-sm5x-sm6x", "dyalith-verify?/nvidia-sm5x-sm6x"]
+nvidia-sm70 = ["dep:dyalith-hal-nvrm", "dep:dyalith-isa-sm70", "dep:dyalith-kv", "dep:dyalith-runtime", "dep:dyalith-engine", "dep:dyalith-server", "dyalith-runtime?/nvidia-sm70", "dyalith-engine?/nvidia-sm70", "dyalith-server?/nvidia-sm70", "dyalith-verify?/nvidia-sm70"]
+nvidia-sm75 = ["dep:dyalith-hal-nvrm", "dep:dyalith-isa-sm75", "dyalith-runtime?/nvidia-sm75", "dyalith-engine?/nvidia-sm75", "dyalith-verify?/nvidia-sm75"]
+nvidia-sm8x = ["dep:dyalith-hal-nvrm", "dep:dyalith-isa-sm8x", "dyalith-runtime?/nvidia-sm8x", "dyalith-engine?/nvidia-sm8x", "dyalith-verify?/nvidia-sm8x"]
+nvidia-sm89 = ["dep:dyalith-hal-nvrm", "dep:dyalith-isa-sm89", "dyalith-runtime?/nvidia-sm89", "dyalith-engine?/nvidia-sm89", "dyalith-verify?/nvidia-sm89"]
+nvidia-sm120 = ["dep:dyalith-hal-nvrm", "dep:dyalith-isa-sm120", "dep:dyalith-kv", "dep:dyalith-runtime", "dep:dyalith-engine", "dyalith-runtime?/nvidia-sm120", "dyalith-engine?/nvidia-sm120", "dyalith-server?/nvidia-sm120", "dyalith-verify?/nvidia-sm120"]
+amd-cdna = ["dep:dyalith-hal-amdkfd", "dep:dyalith-isa-cdna", "dyalith-verify?/amd-cdna"]
+amd-vega-rdna2 = ["dep:dyalith-hal-amdkfd", "dep:dyalith-isa-vega-rdna2", "dyalith-verify?/amd-vega-rdna2"]
+amd-rdna = ["dep:dyalith-hal-amdkfd", "dep:dyalith-isa-rdna", "dyalith-verify?/amd-rdna"]
+verify = ["dep:dyalith-verify"]
 
 [profile.release]
 opt-level = 3
 lto = true
 codegen-units = 1
+strip = "symbols"
+panic = "abort"
+
+[profile.release.package.dyalith-isa-sm6x]
+opt-level = "s"
+[profile.release.package.dyalith-isa-sm70]
+opt-level = "s"
+[profile.release.package.dyalith-isa-sm75]
+opt-level = "s"
+[profile.release.package.dyalith-isa-sm8x]
+opt-level = "s"
+[profile.release.package.dyalith-isa-sm89]
+opt-level = "s"
+[profile.release.package.dyalith-isa-sm120]
+opt-level = "s"
+[profile.release.package.dyalith-isa-cdna]
+opt-level = "s"
+[profile.release.package.dyalith-isa-vega-rdna2]
+opt-level = "s"
+[profile.release.package.dyalith-isa-rdna]
+opt-level = "s"
+[profile.release.package.dyalith-verify]
+opt-level = "s"

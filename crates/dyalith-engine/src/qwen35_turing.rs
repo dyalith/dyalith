@@ -12,7 +12,7 @@
 //! - **Zero-VRAM `mmap` embeddings** (`EmbdMmapMode::Auto`, `MmapEmbdTable`)
 //! - **P2P / Host-AR fallback** (`select_turing_allreduce_mode()`)
 //!
-//! Verification status: `statically-audited + nvdisasm-verified (awaiting live silicon)`.
+//! Status: static audit + nvdisasm check; not yet tested on physical GPU.
 //! License: MIT-NoClaude-OpenAI-1.0.
 
 use std::path::Path;

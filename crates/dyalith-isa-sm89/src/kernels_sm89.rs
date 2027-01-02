@@ -137,12 +137,12 @@ pub fn emit_fp8_qmma_16832_sm89(fmt: QmmaFp8Fmt) -> GeneratedKernelSm89 {
     a.shf_l_imm(20, 18, 4, Ctrl::alu_stall().wait_bar(2)); // lane * 16
     a.mov_imm(21, 0, Ctrl::alu_stall().wait_bar(1));
     a.iadd64(2, 2, 20, Ctrl::addr_stall());
-    a.ldgsts(LdgstsWidth::BypassB128, 20, 0, 2, 0, Ctrl::stall(2));
+    a.ldgsts(LdgstsWidth::BypassB128, 20, 0, 2, 0, Ctrl::stall(4));
     a.isetp_imm(CmpOp::Lt, false, 0, 18, 16, Ctrl::pred_stall());
     a.iadd64(14, 14, 20, Ctrl::addr_stall());
-    a.ldgsts_p(Pred::P(0), LdgstsWidth::BypassB128, 20, 512, 14, 0, Ctrl::stall(2));
-    a.ldgdepbar(Ctrl::stall(4));
-    a.depbar_le(0, Ctrl::stall(4));
+    a.ldgsts_p(Pred::P(0), LdgstsWidth::BypassB128, 20, 512, 14, 0, Ctrl::stall(4));
+    a.ldgdepbar(Ctrl::stall(2).wr(0));
+    a.depbar_le(0, Ctrl::stall(4).with_yield());
     a.bar_sync(Ctrl::stall(6));
 
     // Load A frag (R4..7) and B frag (R8..9) from SMEM, zero accumulator D (R24..27; keeps R1 SP intact).
@@ -155,7 +155,9 @@ pub fn emit_fp8_qmma_16832_sm89(fmt: QmmaFp8Fmt) -> GeneratedKernelSm89 {
     a.nop(Ctrl::alu_stall().wait_bar(3));
 
     // Native Ada 4th-gen FP8 Tensor Core MMA: D[16x8 f32] = A[16x32 fp8] * B[32x8 fp8] + C
-    a.qmma_16832_fp8(fmt, 24, 4, 8, 24, Ctrl::stall(8));
+    a.qmma_16832_fp8(fmt, 24, 4, 8, 24, Ctrl::stall(11));
+    // Pad past Ada Tensor Core writeback latency (>= 24 cycles per ptxas -arch=sm_89).
+    a.nop(Ctrl::stall(14));
 
     // Store 4 f32 accumulator registers per lane -> 128 f32s.
     a.iadd64(16, 16, 20, Ctrl::addr_stall());
@@ -179,11 +181,64 @@ pub fn emit_fp8_qmma_16832_sm89(fmt: QmmaFp8Fmt) -> GeneratedKernelSm89 {
     }
 }
 
+/// Native Ada async-copy (`cp.async.cg`) smoke: `LDGSTS.E.BYPASS.128` + `LDGDEPBAR` + `DEPBAR.LE`.
+/// Mirrors live-verified `cp_async_copy_sm8x` (`sm_86`) 1:1 on `sm_89`.
+///
+/// Params at `c[0x0][0x160]` (20 B): `[p_src: u64, p_dst: u64, n_vec4: u32]`.
+/// Launch: `grid = ((n_vec4 + 31) / 32, 1, 1)`, `block = (32, 1, 1)`, `smem = 512 B`, `regs = 32`, `barriers = 1`.
+pub fn emit_cp_async_copy_sm89() -> GeneratedKernelSm89 {
+    let mut a = Sm89Asm::new();
+    a.emit_prologue();
+    a.ldc64(2, SM89_CBUF0_PARAM_BASE, Ctrl::stall(1).wr(1));
+    a.ldc64(4, SM89_CBUF0_PARAM_BASE + 8, Ctrl::stall(1).wr(1));
+    a.ldc(6, SM89_CBUF0_PARAM_BASE + 16, Ctrl::stall(1).wr(1));
+    a.s2r(7, SReg::TidX, Ctrl::stall(1).wr(2));
+    a.s2r(8, SReg::CtaIdX, Ctrl::stall(2).wr(2));
+    a.imad_imm(9, 8, 32, 7, Ctrl::alu_stall().wait_bar(2));
+    a.isetp(CmpOp::Ge, false, 0, 9, 6, Ctrl::pred_stall().wait_bar(1));
+    let l_exit = a.new_label();
+    a.bra_p(Pred::P(0), l_exit, Ctrl::stall(5));
+    a.shf_l_imm(10, 7, 4, Ctrl::alu_stall()); // smem_off = tid * 16
+    a.shf_l_imm(12, 9, 4, Ctrl::alu_stall()); // byte_off_lo = gid * 16
+    a.mov_imm(13, 0, Ctrl::alu_stall());
+    a.iadd64(2, 2, 12, Ctrl::addr_stall());
+    a.iadd64(4, 4, 12, Ctrl::addr_stall());
+    a.ldgsts(LdgstsWidth::BypassB128, 10, 0, 2, 0, Ctrl::stall(4));
+    a.ldgdepbar(Ctrl::stall(2).wr(0));
+    a.depbar_le(0, Ctrl::stall(4).with_yield());
+    a.bar_sync(Ctrl::stall(6));
+    a.lds(MemWidth::B128, 16, 10, 0, Ctrl::stall(2).wr(3));
+    a.stg(MemWidth::B128, 4, 16, 0, Ctrl::stall(5).wait_bar(3));
+    a.bind_label(l_exit);
+    a.exit(Ctrl::stall(5));
+    a.bra_self();
+    GeneratedKernelSm89 {
+        name: "cp_async_copy_sm89".into(),
+        code: a.finish(),
+        regs: 32,
+        barriers: 1,
+        smem_bytes: 512,
+        block_x: 32,
+    }
+}
+
+/// Native Ada FP16 Tensor Core kernel: `HMMA.16816.F32` with `LDGSTS` (`cp.async`) + `LDSM`.
+///
+/// Params at `c[0x0][0x160]` (24 B): `[p_a: u64, p_b: u64, p_d: u64]`.
+/// Launch: `grid = (1, 1, 1)`, `block = (32, 1, 1)`, `smem = 1024 B`, `regs = 32`, `barriers = 1`.
+pub fn emit_hmma_16816_f32_sm89() -> GeneratedKernelSm89 {
+    emit_hmma_16816_sm89_inner("hmma_16816_f32_sm89", false)
+}
+
 /// Native Ada BF16 Tensor Core kernel: `HMMA.16816.F32.BF16` with `LDGSTS` (`cp.async`) + `LDSM`.
 ///
 /// Params at `c[0x0][0x160]` (24 B): `[p_a: u64, p_b: u64, p_d: u64]`.
 /// Launch: `grid = (1, 1, 1)`, `block = (32, 1, 1)`, `smem = 1024 B`, `regs = 32`, `barriers = 1`.
 pub fn emit_bf16_hmma_16816_sm89() -> GeneratedKernelSm89 {
+    emit_hmma_16816_sm89_inner("bf16_hmma_16816_sm89", true)
+}
+
+fn emit_hmma_16816_sm89_inner(name: &str, is_bf16: bool) -> GeneratedKernelSm89 {
     let mut a = Sm89Asm::new();
     a.emit_prologue();
     a.ldc64(2, SM89_CBUF0_PARAM_BASE, Ctrl::stall(1).wr(1));
@@ -194,12 +249,12 @@ pub fn emit_bf16_hmma_16816_sm89() -> GeneratedKernelSm89 {
     a.shf_l_imm(20, 18, 4, Ctrl::alu_stall().wait_bar(2)); // lane * 16
     a.mov_imm(21, 0, Ctrl::alu_stall().wait_bar(1));
     a.iadd64(2, 2, 20, Ctrl::addr_stall());
-    a.ldgsts(LdgstsWidth::BypassB128, 20, 0, 2, 0, Ctrl::stall(2));
+    a.ldgsts(LdgstsWidth::BypassB128, 20, 0, 2, 0, Ctrl::stall(4));
     a.isetp_imm(CmpOp::Lt, false, 0, 18, 16, Ctrl::pred_stall());
     a.iadd64(14, 14, 20, Ctrl::addr_stall());
-    a.ldgsts_p(Pred::P(0), LdgstsWidth::BypassB128, 20, 512, 14, 0, Ctrl::stall(2));
-    a.ldgdepbar(Ctrl::stall(4));
-    a.depbar_le(0, Ctrl::stall(4));
+    a.ldgsts_p(Pred::P(0), LdgstsWidth::BypassB128, 20, 512, 14, 0, Ctrl::stall(4));
+    a.ldgdepbar(Ctrl::stall(2).wr(0));
+    a.depbar_le(0, Ctrl::stall(4).with_yield());
     a.bar_sync(Ctrl::stall(6));
 
     // Use LDSM warp matrix shared loads directly into MMA fragments.
@@ -209,14 +264,19 @@ pub fn emit_bf16_hmma_16816_sm89() -> GeneratedKernelSm89 {
         a.mov_reg(r, RZ, Ctrl::stall(1));
     }
     a.nop(Ctrl::alu_stall().wait_bar(3));
-    a.hmma_16816_f32_bf16(24, 4, 8, 24, Ctrl::stall(8));
+    if is_bf16 {
+        a.hmma_16816_f32_bf16(24, 4, 8, 24, Ctrl::stall(11));
+    } else {
+        a.hmma_16816_f32(24, 4, 8, 24, Ctrl::stall(11));
+    }
+    a.nop(Ctrl::stall(14));
 
     a.iadd64(16, 16, 20, Ctrl::addr_stall());
     a.stg(MemWidth::B128, 16, 24, 0, Ctrl::stall(5));
     a.exit(Ctrl::stall(5));
     a.bra_self();
     GeneratedKernelSm89 {
-        name: "bf16_hmma_16816_sm89".into(),
+        name: name.into(),
         code: a.finish(),
         regs: 32,
         barriers: 1,
@@ -240,12 +300,12 @@ pub fn emit_imma_16832_s8_sm89() -> GeneratedKernelSm89 {
     a.shf_l_imm(20, 18, 4, Ctrl::alu_stall().wait_bar(2));
     a.mov_imm(21, 0, Ctrl::alu_stall().wait_bar(1));
     a.iadd64(2, 2, 20, Ctrl::addr_stall());
-    a.ldgsts(LdgstsWidth::BypassB128, 20, 0, 2, 0, Ctrl::stall(2));
+    a.ldgsts(LdgstsWidth::BypassB128, 20, 0, 2, 0, Ctrl::stall(4));
     a.isetp_imm(CmpOp::Lt, false, 0, 18, 16, Ctrl::pred_stall());
     a.iadd64(14, 14, 20, Ctrl::addr_stall());
-    a.ldgsts_p(Pred::P(0), LdgstsWidth::BypassB128, 20, 512, 14, 0, Ctrl::stall(2));
-    a.ldgdepbar(Ctrl::stall(4));
-    a.depbar_le(0, Ctrl::stall(4));
+    a.ldgsts_p(Pred::P(0), LdgstsWidth::BypassB128, 20, 512, 14, 0, Ctrl::stall(4));
+    a.ldgdepbar(Ctrl::stall(2).wr(0));
+    a.depbar_le(0, Ctrl::stall(4).with_yield());
     a.bar_sync(Ctrl::stall(6));
 
     a.ldsm(LdsmMode::M88x4, 4, 20, 0, Ctrl::stall(1).wr(3));
@@ -254,7 +314,8 @@ pub fn emit_imma_16832_s8_sm89() -> GeneratedKernelSm89 {
         a.mov_reg(r, RZ, Ctrl::stall(1));
     }
     a.nop(Ctrl::alu_stall().wait_bar(3));
-    a.imma_16832_s8(24, 4, 8, 24, Ctrl::stall(8));
+    a.imma_16832_s8(24, 4, 8, 24, Ctrl::stall(11));
+    a.nop(Ctrl::stall(14));
 
     a.iadd64(16, 16, 20, Ctrl::addr_stall());
     a.stg(MemWidth::B128, 16, 24, 0, Ctrl::stall(5));
@@ -354,10 +415,10 @@ pub fn emit_exl3_gemv_idp4a_sm89() -> GeneratedKernelSm89 {
 
     // Async stage 64 signed int8 activations via cp.async (LDGSTS.E)
     a.isetp_imm(CmpOp::Lt, false, 2, R_TID, 16, Ctrl::pred_stall());
-    a.ldgsts_p(Pred::P(2), LdgstsWidth::B32, R_SMEM, 0, R_PXQ, 0, Ctrl::stall(2));
-    a.ldgdepbar(Ctrl::stall(2));
+    a.ldgsts_p(Pred::P(2), LdgstsWidth::B32, R_SMEM, 0, R_PXQ, 0, Ctrl::stall(4));
+    a.ldgdepbar(Ctrl::stall(2).wr(0));
     a.ldg(MemWidth::B32, R_XS, R_PXS, 0, Ctrl::stall(2).wr(4));
-    a.depbar_le(0, Ctrl::stall(4));
+    a.depbar_le(0, Ctrl::stall(4).with_yield());
     a.bar_sync(Ctrl::stall(6));
 
     // Each lane decodes 2 trellis states (64 weights / 32 lanes) -> packed i8 dot product.
@@ -510,10 +571,10 @@ pub fn emit_exl3_gemv_imma_sm89() -> GeneratedKernelSm89 {
     a.mov_reg(R_TMP64, R_SMEM, Ctrl::stall(1));
     a.mov_reg(R_TMP64 + 1, RZ, Ctrl::alu_stall());
     a.iadd64(R_T0, R_T0, R_TMP64, Ctrl::addr_stall());
-    a.ldgsts_p(Pred::P(1), LdgstsWidth::B32, R_SMEM, 0, R_T0, 0, Ctrl::stall(2));
-    a.ldgdepbar(Ctrl::stall(2));
+    a.ldgsts_p(Pred::P(1), LdgstsWidth::B32, R_SMEM, 0, R_T0, 0, Ctrl::stall(4));
+    a.ldgdepbar(Ctrl::stall(2).wr(0));
     a.ldg(MemWidth::B32, R_XS, R_PXS, 0, Ctrl::stall(2).wr(4));
-    a.depbar_le(0, Ctrl::stall(4));
+    a.depbar_le(0, Ctrl::stall(4).with_yield());
     a.bar_sync(Ctrl::stall(6));
 
     for r in 0..4u8 {
@@ -545,7 +606,7 @@ pub fn emit_exl3_gemv_imma_sm89() -> GeneratedKernelSm89 {
     }
 
     a.lds(MemWidth::B64, R_FRAG_B, R_SMEM, 0, Ctrl::stall(2).wr(3));
-    a.imma_16832_s8(R_ACC0, R_FRAG_A, R_FRAG_B, R_ACC0, Ctrl::stall(6).wait_bar(3));
+    a.imma_16832_s8(R_ACC0, R_FRAG_A, R_FRAG_B, R_ACC0, Ctrl::stall(11).wait_bar(3));
 
     a.mov_reg(R_T0, R_ROW_STR, Ctrl::stall(1));
     a.mov_reg(R_T0 + 1, RZ, Ctrl::alu_stall());
@@ -644,15 +705,15 @@ pub fn emit_gemv_q4g32_sm89() -> GeneratedKernelSm89 {
     a.isetp(CmpOp::Lt, false, 0, 36, 11, Ctrl::stall(1));
     a.isetp(CmpOp::Lt, false, 2, 37, 11, Ctrl::pred_stall());
     // Async copy x-tile directly from global -> SMEM via cp.async.cg!
-    a.ldgsts_p(Pred::P(0), LdgstsWidth::BypassB128, 14, 0, 6, 0, Ctrl::stall(1));
-    a.ldgdepbar(Ctrl::stall(1));
+    a.ldgsts_p(Pred::P(0), LdgstsWidth::BypassB128, 14, 0, 6, 0, Ctrl::stall(4));
+    a.ldgdepbar(Ctrl::stall(2).wr(0));
     a.ldg_p(Pred::P(2), MemWidth::B128, 24, 2, 0, Ctrl::stall(1).wr(3));
     a.ldg_p(Pred::P(2), MemWidth::B32, 22, 4, 0, Ctrl::stall(2).wr(5));
     a.iadd_imm(17, 17, 32, Ctrl::stall(1));
     for &r in &[21u8, 13, 18, 19, 23, 40, 41, 42] {
         a.mov_imm(r, 0, Ctrl::stall(1));
     }
-    a.depbar_le(0, Ctrl::stall(4));
+    a.depbar_le(0, Ctrl::stall(4).with_yield());
     a.bar_sync(Ctrl::stall(6));
 
     for w in 0..4usize {
@@ -806,15 +867,15 @@ pub fn emit_gemv_q5g32_sm89() -> GeneratedKernelSm89 {
     a.iadd(37, 17, 15, Ctrl::alu_stall());
     a.isetp(CmpOp::Lt, false, 0, 36, 11, Ctrl::stall(1));
     a.isetp(CmpOp::Lt, false, 2, 37, 11, Ctrl::pred_stall());
-    a.ldgsts_p(Pred::P(0), LdgstsWidth::BypassB128, 14, 0, 6, 0, Ctrl::stall(1));
-    a.ldgdepbar(Ctrl::stall(1));
+    a.ldgsts_p(Pred::P(0), LdgstsWidth::BypassB128, 14, 0, 6, 0, Ctrl::stall(4));
+    a.ldgdepbar(Ctrl::stall(2).wr(0));
     a.ldg_p(Pred::P(2), MemWidth::B128, 24, 2, 0, Ctrl::stall(1).wr(3));
     a.ldg_p(Pred::P(2), MemWidth::B64, 44, 4, 0, Ctrl::stall(2).wr(5)); // R44=dm, R45=qh
     a.iadd_imm(17, 17, 32, Ctrl::stall(1));
     for &r in &[21u8, 13, 18, 19, 23, 40, 41, 42] {
         a.mov_imm(r, 0, Ctrl::stall(1));
     }
-    a.depbar_le(0, Ctrl::stall(4));
+    a.depbar_le(0, Ctrl::stall(4).with_yield());
     a.bar_sync(Ctrl::stall(6));
 
     for w in 0..4usize {
@@ -1002,13 +1063,13 @@ pub fn emit_gemv_q6g16_sm89() -> GeneratedKernelSm89 {
     a.iadd(37, 17, 15, Ctrl::alu_stall());
     a.isetp(CmpOp::Lt, false, 0, 36, 11, Ctrl::stall(1));
     a.isetp(CmpOp::Lt, false, 2, 37, 11, Ctrl::pred_stall());
-    a.ldgsts_p(Pred::P(0), LdgstsWidth::BypassB128, 14, 0, 8, 0, Ctrl::stall(1));
-    a.ldgdepbar(Ctrl::stall(1));
+    a.ldgsts_p(Pred::P(0), LdgstsWidth::BypassB128, 14, 0, 8, 0, Ctrl::stall(4));
+    a.ldgdepbar(Ctrl::stall(2).wr(0));
     a.ldg_p(Pred::P(2), MemWidth::B128, 24, 2, 0, Ctrl::stall(1).wr(3));
     a.ldg_p(Pred::P(2), MemWidth::B64, 44, 4, 0, Ctrl::stall(1).wr(3));
     a.ldg_p(Pred::P(2), MemWidth::B32, 22, 6, 0, Ctrl::stall(2).wr(5));
     a.iadd_imm(17, 17, 32, Ctrl::stall(1));
-    a.depbar_le(0, Ctrl::stall(4));
+    a.depbar_le(0, Ctrl::stall(4).with_yield());
     a.bar_sync(Ctrl::stall(6));
 
     for half16 in 0..2usize {
@@ -1231,15 +1292,15 @@ pub fn emit_gemv_iq4xs_sm89() -> GeneratedKernelSm89 {
     a.iadd(R_T1, R_GBASE, R_LANE, Ctrl::alu_stall());
     a.isetp(CmpOp::Lt, false, 0, R_T0, R_NG, Ctrl::stall(1));
     a.isetp(CmpOp::Lt, false, 2, R_T1, R_NG, Ctrl::pred_stall());
-    a.ldgsts_p(Pred::P(0), LdgstsWidth::BypassB128, R_SMST, 0, R_PX, 0, Ctrl::stall(1));
-    a.ldgdepbar(Ctrl::stall(1));
+    a.ldgsts_p(Pred::P(0), LdgstsWidth::BypassB128, R_SMST, 0, R_PX, 0, Ctrl::stall(4));
+    a.ldgdepbar(Ctrl::stall(2).wr(0));
     a.ldg_p(Pred::P(2), MemWidth::B128, R_QS, R_PQS, 0, Ctrl::stall(1).wr(3));
     a.ldg_p(Pred::P(2), MemWidth::B32, R_SC, R_PSC, 0, Ctrl::stall(2).wr(5));
     a.iadd_imm(R_GBASE, R_GBASE, 32, Ctrl::stall(1));
     for r in 0..4u8 {
         a.mov_reg(R_DQ + r, RZ, Ctrl::stall(1));
     }
-    a.depbar_le(0, Ctrl::stall(4));
+    a.depbar_le(0, Ctrl::stall(4).with_yield());
     a.bar_sync(Ctrl::stall(6));
 
     for w in 0..4usize {
@@ -1595,7 +1656,7 @@ pub fn emit_rmsnorm_f32_sm89() -> GeneratedKernelSm89 {
     GeneratedKernelSm89 {
         name: "rmsnorm_f32_sm89".into(),
         code: a.finish(),
-        regs: 36,
+        regs: 40,
         barriers: 1,
         smem_bytes: 256,
         block_x: 256,
@@ -1663,7 +1724,7 @@ pub fn emit_rmsnorm_gated_d128_sm89() -> GeneratedKernelSm89 {
     GeneratedKernelSm89 {
         name: "rmsnorm_gated_d128_sm89".into(),
         code: a.finish(),
-        regs: 36,
+        regs: 40,
         barriers: 1,
         smem_bytes: 256,
         block_x: 128,
@@ -2309,7 +2370,7 @@ pub fn emit_argmax_stage1_sm89() -> GeneratedKernelSm89 {
     GeneratedKernelSm89 {
         name: "argmax_stage1_sm89".into(),
         code: a.finish(),
-        regs: 44,
+        regs: 48,
         barriers: 1,
         smem_bytes: 256,
         block_x: 256,
@@ -2368,7 +2429,7 @@ pub fn emit_argmax_stage2_sm89() -> GeneratedKernelSm89 {
     GeneratedKernelSm89 {
         name: "argmax_stage2_sm89".into(),
         code: a.finish(),
-        regs: 44,
+        regs: 48,
         barriers: 1,
         smem_bytes: 256,
         block_x: 256,
@@ -2378,7 +2439,7 @@ pub fn emit_argmax_stage2_sm89() -> GeneratedKernelSm89 {
 /// Multi-GPU `TP=2..8` FP32 `vec4` AllReduce sum (`out[i] += sum_{r=0..tp} shard[r][i]`).
 /// Supports both L40S/L4/RTX 6000 Ada BAR1 P2P buffers and pinned Host-AR sysmem buffers.
 /// Params at `c[0x0][0x160]` (44 B): `[p_x: u64, s0: u64, s1: u64, s2: u64, s3: u64, n_vec4: u32]`.
-/// Launch: `grid = ((n_vec4 + 255) / 256, 1, 1)`, `block = (256, 1, 1)`, `regs = 32`.
+/// Launch: `grid = ((n_vec4 + 255) / 256, 1, 1)`, `block = (256, 1, 1)`, `regs = 40`.
 pub fn emit_gpu_ar_f32_reduce_add_sm89(tp: u8) -> GeneratedKernelSm89 {
     assert!((2..=4).contains(&tp), "reduce-add tile supports 2..=4 shards per pass (chain 2 passes for TP=8)");
     let mut a = Sm89Asm::new();
@@ -2405,18 +2466,18 @@ pub fn emit_gpu_ar_f32_reduce_add_sm89(tp: u8) -> GeneratedKernelSm89 {
     a.mov_imm(31, 0, Ctrl::alu_stall());
     a.iadd64(16, 16, 30, Ctrl::stall(1));
     a.iadd64(18, 18, 30, Ctrl::stall(1));
-    a.iadd64(20, 20, 30, Ctrl::stall(1));
+    a.iadd64(20, 20, 30, if tp == 2 { Ctrl::addr_stall() } else { Ctrl::stall(1) });
     if tp >= 3 {
-        a.iadd64(22, 22, 30, Ctrl::stall(1));
+        a.iadd64(22, 22, 30, if tp == 3 { Ctrl::addr_stall() } else { Ctrl::stall(1) });
     }
     if tp >= 4 {
-        a.iadd64(24, 24, 30, Ctrl::stall(1));
+        a.iadd64(24, 24, 30, Ctrl::addr_stall());
     }
     a.ldg(MemWidth::B128, 0, 16, 0, Ctrl::stall(1).wr(3));
     a.ldg(MemWidth::B128, 4, 18, 0, Ctrl::stall(1).wr(3));
-    a.ldg(MemWidth::B128, 8, 20, 0, Ctrl::stall(1).wr(3));
+    a.ldg(MemWidth::B128, 8, 20, 0, Ctrl::stall(2).wr(3));
     if tp >= 3 {
-        a.ldg(MemWidth::B128, 12, 22, 0, Ctrl::stall(1).wr(4));
+        a.ldg(MemWidth::B128, 12, 22, 0, Ctrl::stall(2).wr(4));
     }
     for k in 0..4u8 {
         a.fadd(k, k, 4 + k, false, if k == 0 { Ctrl::stall(1).wait_bar(3) } else { Ctrl::stall(1) });
@@ -2442,7 +2503,7 @@ pub fn emit_gpu_ar_f32_reduce_add_sm89(tp: u8) -> GeneratedKernelSm89 {
     GeneratedKernelSm89 {
         name: format!("gpu_ar_f32_reduce_add_tp{tp}_sm89"),
         code: a.finish(),
-        regs: 32,
+        regs: 40,
         barriers: 0,
         smem_bytes: 0,
         block_x: 256,
@@ -2454,8 +2515,12 @@ pub fn emit_gpu_ar_f32_reduce_add_sm89(tp: u8) -> GeneratedKernelSm89 {
 pub fn all_sm89_kernels() -> Vec<GeneratedKernelSm89> {
     vec![
         emit_smoke_write_tid_sm89(),
+        emit_cp_async_copy_sm89(),
         emit_fp8_qmma_16832_sm89(QmmaFp8Fmt::E4m3E4m3),
         emit_fp8_qmma_16832_sm89(QmmaFp8Fmt::E5m2E5m2),
+        emit_fp8_qmma_16832_sm89(QmmaFp8Fmt::E4m3E5m2),
+        emit_fp8_qmma_16832_sm89(QmmaFp8Fmt::E5m2E4m3),
+        emit_hmma_16816_f32_sm89(),
         emit_bf16_hmma_16816_sm89(),
         emit_imma_16832_s8_sm89(),
         emit_exl3_gemv_idp4a_sm89(),
@@ -2489,9 +2554,9 @@ mod tests {
     use crate::cubin_sm89::{emit_sm89_cubin, parse_sm89_cubin, CubinKernelSpecSm89, CubinParamSm89};
 
     #[test]
-    fn all_26_sm89_kernels_pass_static_audit() {
+    fn all_30_sm89_kernels_pass_static_audit() {
         let kernels = all_sm89_kernels();
-        assert_eq!(kernels.len(), 26);
+        assert_eq!(kernels.len(), 30);
         let mut total_qmma = 0usize;
         let mut total_hmma = 0usize;
         let mut total_imma = 0usize;
@@ -2505,16 +2570,24 @@ mod tests {
                 k.name,
                 rep.violations
             );
+            // Enforce top-2 reserved GPR rule (max_gpr <= regs - 3) across every sm_89 kernel.
+            assert!(
+                (rep.max_gpr_used as u32) <= rep.declared_regs.saturating_sub(3),
+                "sm_89 kernel {} violates top-2 reserved GPR rule: max R{} with regs={}",
+                k.name,
+                rep.max_gpr_used,
+                rep.declared_regs
+            );
             total_qmma += rep.qmma_count;
             total_hmma += rep.hmma_count;
             total_imma += rep.imma_count;
             total_ldgsts += rep.ldgsts_count;
             total_idp4a += rep.idp4a_count;
         }
-        assert!(total_qmma >= 2, "expected native FP8 QMMA kernels");
-        assert!(total_hmma >= 1, "expected native BF16 HMMA kernel");
+        assert!(total_qmma >= 4, "expected all 4 native FP8 QMMA kernels");
+        assert!(total_hmma >= 2, "expected native FP16 and BF16 HMMA kernels");
         assert!(total_imma >= 2, "expected native INT8 IMMA kernels");
-        assert!(total_ldgsts >= 8, "expected LDGSTS cp.async kernels");
+        assert!(total_ldgsts >= 12, "expected LDGSTS cp.async kernels");
         assert!(total_idp4a >= 1, "expected native IDP.4A EXL3 kernel");
     }
 

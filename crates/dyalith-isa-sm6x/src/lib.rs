@@ -18,5 +18,6 @@ pub mod audit_sass_sm6x;
 pub mod backend;
 pub mod cubin_sm6x;
 pub mod exl3_sm61;
+pub mod frost_l2_sm61;
 pub mod kernels_sm6x;
 pub mod sass_sm6x;

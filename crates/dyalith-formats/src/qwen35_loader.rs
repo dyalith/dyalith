@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 
 use dyalith_core::dtype::{bf16_to_f32, f16_to_f32, f32_to_bf16};
 use dyalith_core::json::parse_json;
+use dyalith_core::sharding::{can_shard_gqa_uneven, split_deltanet_uneven};
 
 use crate::gguf::{
     dequant_ggml_row, pack_f32_rows_to_q8g32_f32, pack_gguf_matrix_to_q8g32_f32,
@@ -503,15 +504,14 @@ impl Qwen35ArchConfig {
         self.ssm_inner_size + 2 * self.ssm_group_count * self.ssm_state_size
     }
 
-    /// Check whether `tp` evenly divides all Qwen3.5 sharded dimensions.
+    /// Check whether `tp` supports exact (even or uneven 32-aligned) Qwen3.5 Tensor Parallel sharding.
     pub fn supports_tp(&self, tp: usize) -> bool {
         tp >= 1
-            && self.ssm_group_count % tp == 0
-            && self.ssm_time_step_rank % tp == 0
-            && self.n_heads % tp == 0
-            && self.inter_dim % tp == 0
-            && (self.inter_dim / tp) % 32 == 0
-            && (self.n_kv_heads >= tp && self.n_kv_heads % tp == 0 || tp % self.n_kv_heads == 0)
+            && self.ssm_group_count >= tp
+            && self.ssm_time_step_rank % self.ssm_group_count == 0
+            && can_shard_gqa_uneven(self.n_heads, self.n_kv_heads, tp)
+            && self.inter_dim % 32 == 0
+            && self.inter_dim / 32 >= tp
     }
 }
 
@@ -753,9 +753,8 @@ impl Qwen35ModelSource {
         let h_k = self.cfg.ssm_group_count;
         let h_v = self.cfg.ssm_time_step_rank;
         let ratio = h_v / h_k;
-        let h_k_loc = h_k / tp;
-        let k_start = rank * h_k_loc;
-        let mut out = Vec::with_capacity(h_v / tp);
+        let (k_start, h_k_loc, _, h_v_loc) = split_deltanet_uneven(h_k, h_v, rank, tp);
+        let mut out = Vec::with_capacity(h_v_loc);
         for rep in 0..ratio {
             for lk in 0..h_k_loc {
                 let gk = k_start + lk;
@@ -776,8 +775,8 @@ impl Qwen35ModelSource {
     pub fn deltanet_qkv_row_indices(&self, rank: usize, tp: usize) -> Vec<usize> {
         let s = self.cfg.ssm_state_size;
         let h_k = self.cfg.ssm_group_count;
-        let h_k_loc = h_k / tp;
-        let k_start = rank * h_k_loc;
+        let (k_start, h_k_loc, _, _) =
+            split_deltanet_uneven(h_k, self.cfg.ssm_time_step_rank, rank, tp);
         let q_base = 0usize;
         let k_base = h_k * s;
         let v_base = 2 * h_k * s;

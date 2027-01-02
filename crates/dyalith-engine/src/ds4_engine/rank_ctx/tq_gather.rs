@@ -8,7 +8,9 @@ use dyalith_kv::kv_store::{
 };
 
 use super::RankCtx;
-use super::super::constants::{CTRL_IDX_QW_OFF, N_INDEX_HEADS};
+use super::super::constants::{
+    ds4_index_head_max, ds4_index_head_shard, CTRL_IDX_QW_OFF, N_INDEX_HEADS,
+};
 use super::super::planners::{choose_topk512_slices, merge_sliced_topk512_rows, plan_sharded_indexer_batch};
 use super::super::spec_tree::{SpecTreeMeta, merge_tree_compressed_topk};
 use super::super::weight_loader::{f32_bytes, pu32, pu64, u16_bytes, u32_bytes};
@@ -283,28 +285,29 @@ impl RankCtx {
 
         // PR #29 Pillar 2: Coalesced `idx_q_f16 + idx_w_f32` GPU copy + ONE AllGather + ZERO-SYNC `CTRL_IDX_QW_OFF`
         // upload (cuts 8 blocking syncs/layer -> 2 syncs/layer = 48 fewer syncs per decode step!).
-        let ih_loc = N_INDEX_HEADS / self.tp;
+        // Supports uneven index-head sharding (e.g. `TP=3` -> `[11, 11, 10]`) via padded slot stride `ih_max`.
+        let (_, ih_loc) = ds4_index_head_shard(self.rank, self.tp);
         let q_words_rank = m * ih_loc * (INDEX_HEAD_DIM / 2);
         let w_floats_rank = m * ih_loc;
-        let qw_words_rank = q_words_rank + w_floats_rank;
-        debug_assert_eq!(q_words_rank % 4, 0);
-        debug_assert_eq!(w_floats_rank % 4, 0);
-        self.push_copy_f32_vec4(idx_q_f16_va, self.ar_out_va, (q_words_rank / 4) as u32, true);
-        self.push_copy_f32_vec4(
-            idx_w_f32_va,
-            self.ar_out_va + (q_words_rank * 4) as u64,
-            (w_floats_rank / 4) as u32,
-            false,
-        );
-        self.cmd.exec(&mut self.dev)?;
-        let t_ar = Instant::now();
-        self.hub.all_gather_f32(self.rank, qw_words_rank);
-        self.allreduce_us += t_ar.elapsed().as_secs_f64() * 1e6;
-
-        let row_h_u32 = ih_loc * (INDEX_HEAD_DIM / 2);
         let mut q_all_u32 = vec![0u32; m * N_INDEX_HEADS * (INDEX_HEAD_DIM / 2)];
         let mut w_all = vec![0.0f32; m * N_INDEX_HEADS];
-        {
+        if N_INDEX_HEADS % self.tp == 0 {
+            let qw_words_rank = q_words_rank + w_floats_rank;
+            debug_assert_eq!(q_words_rank % 4, 0);
+            debug_assert_eq!(w_floats_rank % 4, 0);
+            self.push_copy_f32_vec4(idx_q_f16_va, self.ar_out_va, (q_words_rank / 4) as u32, true);
+            self.push_copy_f32_vec4(
+                idx_w_f32_va,
+                self.ar_out_va + (q_words_rank * 4) as u64,
+                (w_floats_rank / 4) as u32,
+                false,
+            );
+            self.cmd.exec(&mut self.dev)?;
+            let t_ar = Instant::now();
+            self.hub.all_gather_f32(self.rank, qw_words_rank);
+            self.allreduce_us += t_ar.elapsed().as_secs_f64() * 1e6;
+
+            let row_h_u32 = ih_loc * (INDEX_HEAD_DIM / 2);
             let flat_u32 = unsafe {
                 std::slice::from_raw_parts(self.dev.buf(self.ar_in_id).cpu_ptr as *const u32, self.tp * qw_words_rank)
             };
@@ -320,6 +323,41 @@ impl RankCtx {
                     let ws = r_base + q_words_rank + mi * ih_loc;
                     let wd = mi * N_INDEX_HEADS + r * ih_loc;
                     w_all[wd..wd + ih_loc].copy_from_slice(&flat_f32[ws..ws + ih_loc]);
+                }
+            }
+        } else {
+            let ih_max = ds4_index_head_max(self.tp);
+            let q_words_slot = m * ih_max * (INDEX_HEAD_DIM / 2);
+            let w_floats_slot = (m * ih_max + 3) & !3;
+            let qw_words_slot = q_words_slot + w_floats_slot;
+            self.cmd.exec(&mut self.dev)?;
+            self.dev.dma_copy(self.ar_out_va, idx_q_f16_va, q_words_rank * 4)?;
+            self.dev.dma_copy(
+                self.ar_out_va + (q_words_slot * 4) as u64,
+                idx_w_f32_va,
+                w_floats_rank * 4,
+            )?;
+            let t_ar = Instant::now();
+            self.hub.all_gather_f32(self.rank, qw_words_slot);
+            self.allreduce_us += t_ar.elapsed().as_secs_f64() * 1e6;
+
+            let flat_u32 = unsafe {
+                std::slice::from_raw_parts(self.dev.buf(self.ar_in_id).cpu_ptr as *const u32, self.tp * qw_words_slot)
+            };
+            let flat_f32 = unsafe {
+                std::slice::from_raw_parts(self.dev.buf(self.ar_in_id).cpu_ptr as *const f32, self.tp * qw_words_slot)
+            };
+            for r in 0..self.tp {
+                let (r_ih_start, r_ih_loc) = ds4_index_head_shard(r, self.tp);
+                let r_row_h_u32 = r_ih_loc * (INDEX_HEAD_DIM / 2);
+                let r_base = r * qw_words_slot;
+                for mi in 0..m {
+                    let qs = r_base + mi * r_row_h_u32;
+                    let qd = (mi * N_INDEX_HEADS + r_ih_start) * (INDEX_HEAD_DIM / 2);
+                    q_all_u32[qd..qd + r_row_h_u32].copy_from_slice(&flat_u32[qs..qs + r_row_h_u32]);
+                    let ws = r_base + q_words_slot + mi * r_ih_loc;
+                    let wd = mi * N_INDEX_HEADS + r_ih_start;
+                    w_all[wd..wd + r_ih_loc].copy_from_slice(&flat_f32[ws..ws + r_ih_loc]);
                 }
             }
         }
@@ -1238,12 +1276,8 @@ impl RankCtx {
         }
 
         // Full sharded 4-bit MXFP4 `HMMA.884` scan across all `tp` GPUs (chunked safely for `m <= 512`)!
-        let ih_loc = N_INDEX_HEADS / self.tp;
+        let (_, ih_loc) = ds4_index_head_shard(self.rank, self.tp);
         let q_words_rank = m * ih_loc * (INDEX_HEAD_DIM / 2);
-        self.dev.dma_copy(self.ar_out_va, self.sc.idx_q_f16, q_words_rank * 4)?;
-        let t_ar = Instant::now();
-        self.hub.all_gather_transpose_bf16_parallel(self.rank, m, ih_loc * INDEX_HEAD_DIM, &self.cpu_pool);
-        self.allreduce_us += t_ar.elapsed().as_secs_f64() * 1e6;
         let base_loc = base_cpos / self.tp;
         let (q_all_va, w_all_va, ik_w_va, ik_s_va, scores_va, scores_cap, blk_max_va, blk_max_cap) = {
             let tq = self.tq_gpu.as_ref().unwrap();
@@ -1258,20 +1292,65 @@ impl RankCtx {
                 tq.blk_max_cap,
             )
         };
-        self.dev.dma_copy(q_all_va, self.ar_in_va, m * N_INDEX_HEADS * INDEX_HEAD_DIM * 2)?;
-
         let w_floats_rank = m * ih_loc;
-        self.dev.dma_copy(self.ar_out_va, self.sc.idx_w_f32, w_floats_rank * 4)?;
-        let t_ar2 = Instant::now();
-        self.hub.all_gather_f32(self.rank, w_floats_rank);
-        self.allreduce_us += t_ar2.elapsed().as_secs_f64() * 1e6;
-        let w_flat = self.read_ar_in_f32(self.tp * w_floats_rank).to_vec();
         let mut w_all = vec![0.0f32; m * N_INDEX_HEADS];
-        for r in 0..self.tp {
-            for mi in 0..m {
-                let s_off = (r * m + mi) * ih_loc;
-                let d_off = mi * N_INDEX_HEADS + r * ih_loc;
-                w_all[d_off..d_off + ih_loc].copy_from_slice(&w_flat[s_off..s_off + ih_loc]);
+        if N_INDEX_HEADS % self.tp == 0 {
+            self.dev.dma_copy(self.ar_out_va, self.sc.idx_q_f16, q_words_rank * 4)?;
+            let t_ar = Instant::now();
+            self.hub.all_gather_transpose_bf16_parallel(self.rank, m, ih_loc * INDEX_HEAD_DIM, &self.cpu_pool);
+            self.allreduce_us += t_ar.elapsed().as_secs_f64() * 1e6;
+            self.dev.dma_copy(q_all_va, self.ar_in_va, m * N_INDEX_HEADS * INDEX_HEAD_DIM * 2)?;
+
+            self.dev.dma_copy(self.ar_out_va, self.sc.idx_w_f32, w_floats_rank * 4)?;
+            let t_ar2 = Instant::now();
+            self.hub.all_gather_f32(self.rank, w_floats_rank);
+            self.allreduce_us += t_ar2.elapsed().as_secs_f64() * 1e6;
+            let w_flat = self.read_ar_in_f32(self.tp * w_floats_rank).to_vec();
+            for r in 0..self.tp {
+                for mi in 0..m {
+                    let s_off = (r * m + mi) * ih_loc;
+                    let d_off = mi * N_INDEX_HEADS + r * ih_loc;
+                    w_all[d_off..d_off + ih_loc].copy_from_slice(&w_flat[s_off..s_off + ih_loc]);
+                }
+            }
+        } else {
+            let ih_max = ds4_index_head_max(self.tp);
+            let q_words_slot = m * ih_max * (INDEX_HEAD_DIM / 2);
+            self.dev.dma_copy(self.ar_out_va, self.sc.idx_q_f16, q_words_rank * 4)?;
+            let t_ar = Instant::now();
+            self.hub.all_gather_f32(self.rank, q_words_slot);
+            self.allreduce_us += t_ar.elapsed().as_secs_f64() * 1e6;
+            let mut q_all_u32 = vec![0u32; m * N_INDEX_HEADS * (INDEX_HEAD_DIM / 2)];
+            {
+                let flat_u32 = unsafe {
+                    std::slice::from_raw_parts(self.dev.buf(self.ar_in_id).cpu_ptr as *const u32, self.tp * q_words_slot)
+                };
+                for r in 0..self.tp {
+                    let (r_ih_start, r_ih_loc) = ds4_index_head_shard(r, self.tp);
+                    let r_row_h_u32 = r_ih_loc * (INDEX_HEAD_DIM / 2);
+                    let r_base = r * q_words_slot;
+                    for mi in 0..m {
+                        let qs = r_base + mi * r_row_h_u32;
+                        let qd = (mi * N_INDEX_HEADS + r_ih_start) * (INDEX_HEAD_DIM / 2);
+                        q_all_u32[qd..qd + r_row_h_u32].copy_from_slice(&flat_u32[qs..qs + r_row_h_u32]);
+                    }
+                }
+            }
+            upload_vram_chunked(&mut self.dev, self.stg_id, q_all_va, u32_bytes(&q_all_u32))?;
+
+            let w_floats_slot = m * ih_max;
+            self.dev.dma_copy(self.ar_out_va, self.sc.idx_w_f32, w_floats_rank * 4)?;
+            let t_ar2 = Instant::now();
+            self.hub.all_gather_f32(self.rank, w_floats_slot);
+            self.allreduce_us += t_ar2.elapsed().as_secs_f64() * 1e6;
+            let w_flat = self.read_ar_in_f32(self.tp * w_floats_slot).to_vec();
+            for r in 0..self.tp {
+                let (r_ih_start, r_ih_loc) = ds4_index_head_shard(r, self.tp);
+                for mi in 0..m {
+                    let s_off = r * w_floats_slot + mi * r_ih_loc;
+                    let d_off = mi * N_INDEX_HEADS + r_ih_start;
+                    w_all[d_off..d_off + r_ih_loc].copy_from_slice(&w_flat[s_off..s_off + r_ih_loc]);
+                }
             }
         }
         upload_vram_chunked(&mut self.dev, self.stg_id, w_all_va, f32_bytes(&w_all))?;
