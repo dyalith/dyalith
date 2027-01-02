@@ -25,9 +25,11 @@ use dyalith_formats::safetensors::SafeTensorsSet;
 use crate::engram_par::lookup_engram_embed_f16_parallel;
 use super::{ActiveStagingDma, ExpertPoolKind, PendingPromo, RankCtx, SocketCpuMoeGuard};
 use super::super::constants::{
+    ds4_dspark_expert_shard, ds4_engram_max, ds4_engram_shard, ds4_group_shard, ds4_head_shard,
+    ds4_index_head_shard, ds4_sh_inter_shard,
     CTRL_COMP_POS_OFF, CTRL_TOPK_OFF, DSPARK_EXPERTS, DSPARK_TOP_K, EXACT_MOE_MAX_M, GATE_SEM_SYSMEM_OFF,
-    HC_MULT, HIDDEN_DIM, MAX_BATCH_M, MOE_INTER, NORM_SYSMEM_OFF, N_HEADS, N_INDEX_HEADS,
-    N_ROUTED_EXPERTS, O_GROUPS, O_LORA_RANK, PRED_L1_SYSMEM_OFF, PRED_L2_SYSMEM_OFF, Q_LORA_RANK,
+    HC_MULT, HIDDEN_DIM, MAX_BATCH_M, MOE_INTER, NORM_SYSMEM_OFF, N_INDEX_HEADS,
+    N_ROUTED_EXPERTS, O_LORA_RANK, PRED_L1_SYSMEM_OFF, PRED_L2_SYSMEM_OFF, Q_LORA_RANK,
     ROUTER_RW_DELTA, ROUTER_SYSMEM_OFF, TOP_K,
 };
 use super::super::cont_batch::{CONT_CTRL_TOPK_SLOT_BYTES, CONT_TOPK_SLOT_BYTES, ContBatchAttnSpec};
@@ -296,7 +298,7 @@ impl RankCtx {
                         )?;
                     } else {
                         let ik_base_va = self.kv.index_k_va(src_idx) + (base_c * INDEX_HEAD_DIM * 2) as u64;
-                        let q_f32_cap_elems = MAX_BATCH_M * (N_HEADS / self.tp) * HEAD_DIM;
+                        let q_f32_cap_elems = MAX_BATCH_M * (h_loc as usize) * HEAD_DIM;
                         let safe_ar_elems = ROUTER_SYSMEM_OFF / 4; // 22 MiB strictly below 22..24 MiB control slots & 24 MiB ar_bytes!
                         let slice_max_m = plan_fp16_indexer_slice_m(
                             m_b,
@@ -488,10 +490,13 @@ impl RankCtx {
         tree: Option<&SpecTreeMeta>,
         cont_batch: Option<&ContBatchAttnSpec>,
     ) -> Result<(), String> {
-        let h_loc = (N_HEADS / self.tp) as u32;
-        let g_loc = O_GROUPS / self.tp;
-        let sh_loc = (MOE_INTER / self.tp) as u32;
-        let ih_loc = (N_INDEX_HEADS / self.tp) as u32;
+        let (_, h_loc_u) = ds4_head_shard(self.rank, self.tp);
+        let (_, g_loc) = ds4_group_shard(self.rank, self.tp);
+        let (_, sh_loc_u) = ds4_sh_inter_shard(self.rank, self.tp);
+        let (_, ih_loc_u) = ds4_index_head_shard(self.rank, self.tp);
+        let h_loc = h_loc_u as u32;
+        let sh_loc = sh_loc_u as u32;
+        let ih_loc = ih_loc_u as u32;
         let m_u32 = m as u32;
 
         if !is_mtp {
@@ -548,11 +553,11 @@ impl RankCtx {
             }
             self.hub.broadcast_from_rank0(self.rank, n_elems_pad * 2);
 
-            let n_loc = ((5 * HIDDEN_DIM) / self.tp) as u32;
-            let n_loc_u = n_loc as usize;
+            let (_, n_loc_u) = ds4_engram_shard(self.rank, self.tp);
+            let n_loc = n_loc_u as u32;
             let total_n = 5 * HIDDEN_DIM;
             let eng_k = (ENGRAM_HASH_COLS * ENGRAM_HEAD_DIM) as u32;
-            let use_vram_f32_ag = m <= 32 && n_loc_u % 4 == 0;
+            let use_vram_f32_ag = m <= 32 && n_loc_u % 4 == 0 && total_n % self.tp == 0;
 
             // Stage `eng_in_f16` ONCE into L2-cached VRAM (eliminates 200 CTAs hammering uncached PCIe sysmem!)
             self.push_copy_f32_vec4(self.ar_in_va, self.sc.eng_in_f16, (n_elems_pad * 2 / 16) as u32, true);
@@ -592,7 +597,7 @@ impl RankCtx {
                 pf32(&mut pe, 1e-20);
                 pf32(&mut pe, 1e-6);
                 self.cmd.push(&k_eng, (HC_MULT as u32, m as u16, 1), pe, true);
-            } else {
+            } else if total_n % self.tp == 0 {
                 self.push_fp8(m, self.sc.eng_in_f16, ewkv_w, ewkv_s, self.sc.q_f32, n_loc, eng_k, 1.0, 0.0, true);
                 self.cmd.exec(&mut self.dev)?;
                 self.dev.dma_copy(self.ar_out_va, self.sc.q_f32, m * n_loc_u * 4)?;
@@ -614,6 +619,46 @@ impl RankCtx {
                     }
                     self.write_ar_in_f32(&reord);
                 }
+                let k_eng = self.kb.engram_gate_add.clone();
+                let mut pe = Vec::with_capacity(52);
+                pu64(&mut pe, self.sc.hc_x);
+                pu64(&mut pe, self.ar_in_va);
+                pu64(&mut pe, eqw);
+                pu64(&mut pe, ekw);
+                pu32(&mut pe, HIDDEN_DIM as u32);
+                pf32(&mut pe, 1.0 / (HIDDEN_DIM as f32));
+                pf32(&mut pe, (HIDDEN_DIM as f32).powf(-0.5));
+                pf32(&mut pe, 1e-20);
+                pf32(&mut pe, 1e-6);
+                self.cmd.push(&k_eng, (HC_MULT as u32, m as u16, 1), pe, true);
+            } else {
+                // Uneven 64-aligned Engram `wkv` shard (e.g. `TP=3` -> `[8576, 8512, 8512]`).
+                let eng_max = ds4_engram_max(self.tp);
+                self.push_fp8(m, self.sc.eng_in_f16, ewkv_w, ewkv_s, self.sc.q_f32, n_loc, eng_k, 1.0, 0.0, true);
+                self.push_copy_2d_u32(
+                    self.sc.q_f32,
+                    self.ar_out_va,
+                    n_loc,
+                    eng_max as u32,
+                    n_loc,
+                    m as u32,
+                    true,
+                );
+                self.cmd.exec(&mut self.dev)?;
+                let t0 = Instant::now();
+                self.hub.all_gather_f32(self.rank, m * eng_max);
+                self.allreduce_us += t0.elapsed().as_secs_f64() * 1e6;
+                let flat = self.read_ar_in_f32(self.tp * m * eng_max).to_vec();
+                let mut reord = vec![0.0f32; m * total_n];
+                for r in 0..self.tp {
+                    let (r_start, r_len) = ds4_engram_shard(r, self.tp);
+                    for mi in 0..m {
+                        let s_off = (r * m + mi) * eng_max;
+                        let d_off = mi * total_n + r_start;
+                        reord[d_off..d_off + r_len].copy_from_slice(&flat[s_off..s_off + r_len]);
+                    }
+                }
+                self.write_ar_in_f32(&reord);
                 let k_eng = self.kb.engram_gate_add.clone();
                 let mut pe = Vec::with_capacity(52);
                 pu64(&mut pe, self.sc.hc_x);
@@ -1073,7 +1118,7 @@ impl RankCtx {
                     self.push_f32_to_f16(self.sc.idx_q_f32, self.sc.idx_q_f16, m_u32 * ih_loc * INDEX_HEAD_DIM as u32, true);
                     self.push_rope(m, self.sc.idx_q_f16, cs_va, pos_ids_va, ih_loc, INDEX_HEAD_DIM as u32, 0, true);
 
-                    let q_f32_cap_elems = MAX_BATCH_M * (N_HEADS / self.tp) * HEAD_DIM;
+                    let q_f32_cap_elems = MAX_BATCH_M * (h_loc as usize) * HEAD_DIM;
                     let safe_ar_elems = ROUTER_SYSMEM_OFF / 4; // 22 MiB strictly below 22..24 MiB control slots & 24 MiB ar_bytes!
                     let slice_max_m = plan_fp16_indexer_slice_m(
                         m,
@@ -2339,8 +2384,8 @@ impl RankCtx {
 
         // Filter local experts owned by this rank (`e_start .. e_end`; heterogeneous on mixed Volta fleets!)
         let (e_start, e_loc) = if is_mtp {
-            let loc = n_exp / self.tp;
-            ((self.rank * loc) as u32, loc)
+            let (es, el) = ds4_dspark_expert_shard(self.rank, self.tp);
+            (es as u32, el)
         } else {
             (self.e_start as u32, self.e_loc)
         };

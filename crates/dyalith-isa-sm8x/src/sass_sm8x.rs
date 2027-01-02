@@ -466,14 +466,14 @@ impl Sm8xAsm {
     /// 64-bit integer add `(rd, rd+1) = (ra, ra+1) + (rb, rb+1)` (clobbers `P0`).
     pub fn iadd64(&mut self, rd: u8, ra: u8, rb: u8, ctrl: Ctrl) {
         assert!(rd & 1 == 0 && ra & 1 == 0 && rb & 1 == 0);
-        self.iadd3_carry(rd, 0, ra, rb, Ctrl::stall(2));
+        self.iadd3_carry(rd, 0, ra, rb, Ctrl::stall(4));
         self.iadd3_x_p0(rd + 1, ra + 1, rb + 1, ctrl);
     }
 
     /// 64-bit integer add with signed 32-bit immediate (clobbers `P0`).
     pub fn iadd64_imm(&mut self, rd: u8, ra: u8, imm: i32, ctrl: Ctrl) {
         assert!(rd & 1 == 0 && ra & 1 == 0);
-        self.iadd3_carry_imm(rd, 0, ra, imm, Ctrl::stall(2));
+        self.iadd3_carry_imm(rd, 0, ra, imm, Ctrl::stall(4));
         let hi_imm = if imm < 0 { 0xFFFF_FFFFu32 } else { 0u32 };
         if hi_imm == 0 {
             self.iadd3_x_p0(rd + 1, ra + 1, RZ, ctrl);
@@ -530,17 +530,18 @@ impl Sm8xAsm {
     /// Compute 64-bit byte address `(rd, rd+1) = (base, base+1) + (idx as u64) * stride` (clobbers `P0` and `tmp` pair).
     pub fn lea64_u32_mul_imm(&mut self, rd: u8, base: u8, idx: u8, stride: u32, tmp: u8) {
         assert!(rd & 1 == 0 && base & 1 == 0 && tmp & 1 == 0);
-        self.imad_imm(tmp, idx, stride, RZ, Ctrl::stall(2));
-        self.imad_hi_imm(tmp + 1, idx, stride, RZ, Ctrl::stall(4));
-        self.iadd64(rd, tmp, base, Ctrl::stall(4));
+        self.imad_imm(tmp, idx, stride, RZ, Ctrl::stall(6));
+        self.imad_hi_imm(tmp + 1, idx, stride, RZ, Ctrl::stall(6));
+        // Live Ampere sm_86 requires >4 cycles after IADD3.X before LDG.E reads the upper 32 bits.
+        self.iadd64(rd, tmp, base, Ctrl::addr_stall());
     }
 
     /// Compute 64-bit byte address `(rd, rd+1) = (base, base+1) + (idx as u64) * stride_reg` (clobbers `P0` and `tmp` pair).
     pub fn lea64_u32_mul_reg(&mut self, rd: u8, base: u8, idx: u8, stride_reg: u8, tmp: u8) {
         assert!(rd & 1 == 0 && base & 1 == 0 && tmp & 1 == 0);
-        self.imad(tmp, idx, stride_reg, RZ, Ctrl::stall(2));
-        self.imad_hi(tmp + 1, idx, stride_reg, RZ, Ctrl::stall(4));
-        self.iadd64(rd, tmp, base, Ctrl::stall(4));
+        self.imad(tmp, idx, stride_reg, RZ, Ctrl::stall(6));
+        self.imad_hi(tmp + 1, idx, stride_reg, RZ, Ctrl::stall(6));
+        self.iadd64(rd, tmp, base, Ctrl::addr_stall());
     }
 
     /// `SHF.L.U32 Rd, Ra, Rb, Rc`.
@@ -801,8 +802,10 @@ impl Sm8xAsm {
     pub fn ldgsts_128(&mut self, r_smem: u8, r_gmem: u8, bypass_l1: bool, ctrl: Ctrl) {
         assert!(r_gmem & 1 == 0, "LDGSTS requires even 64-bit source address R{r_gmem}");
         let lo = Self::pred_op(Pred::Pt, 0xfae) | ((r_smem as u64) << 16) | ((r_gmem as u64) << 24);
-        let mode = if bypass_l1 { 0x0b90_1c44u64 } else { 0x0b92_1c44u64 };
-        self.emit_raw(lo, ctrl.encode_hi() | mode);
+        // Use URZ (0x3F) as the cache descriptor register rather than ptxas's implicit UR4 (0x04),
+        // because bare-metal SASS kernels do not initialize UR4 via ULDC.64 c[0x0][0x118].
+        let mode = if bypass_l1 { 0x0b90_1c40u64 } else { 0x0b92_1c40u64 };
+        self.emit_raw(lo, ctrl.encode_hi() | mode | (URZ as u64));
     }
 
     /// `LDGDEPBAR` (`cp.async.commit_group` — commits queued `LDGSTS` ops to scoreboard group).
@@ -834,6 +837,11 @@ impl Sm8xAsm {
     /// `BAR.SYNC.DEFER_BLOCKING 0x0`.
     pub fn bar_sync(&mut self, ctrl: Ctrl) {
         self.emit_raw(Self::pred_op(Pred::Pt, 0xb1d), ctrl.encode_hi() | 0x0001_0000);
+    }
+
+    /// Plain blocking `BAR.SYNC 0x0` (`hi[16] = 0`, matching `sm_70`/`sm_75`/Mesa NAK).
+    pub fn bar_sync_blocking(&mut self, ctrl: Ctrl) {
+        self.emit_raw(Self::pred_op(Pred::Pt, 0xb1d), ctrl.encode_hi());
     }
 
     /// `FADD Rd, Ra, Rb` (`neg_a = true` computes `Rb - Ra`).
@@ -1190,8 +1198,8 @@ mod tests {
         assert_eq!(insn_at(&code, 0), (0x0000_0a00_0001_7a02, 0x000f_e400_0000_0f00));
         assert_eq!(insn_at(&code, 1), (0x0000_0000_0010_7919, 0x000f_e800_0000_2100));
         assert_eq!(insn_at(&code, 2), (0x0000_203f_0210_7981, 0x000f_e200_0c1e_1d00));
-        assert_eq!(insn_at(&code, 3), (0x0000_0000_101a_7fae, 0x0003_e800_0b92_1c44));
-        assert_eq!(insn_at(&code, 4), (0x0000_0000_1019_7fae, 0x0003_e800_0b90_1c44));
+        assert_eq!(insn_at(&code, 3), (0x0000_0000_101a_7fae, 0x0003_e800_0b92_1c7f));
+        assert_eq!(insn_at(&code, 4), (0x0000_0000_1019_7fae, 0x0003_e800_0b90_1c7f));
         assert_eq!(insn_at(&code, 5), (0x0000_0000_0000_79af, 0x000e_2200_0000_0000));
         assert_eq!(insn_at(&code, 6), (0x0000_8000_0000_791a, 0x000f_c800_0000_0000));
         assert_eq!(insn_at(&code, 7), (0x0000_0002_0c14_723c, 0x000f_e200_0000_1814));
@@ -1210,5 +1218,46 @@ mod tests {
     fn test_dmma_rejected_on_sm86() {
         let mut a = Sm8xAsm::new(AmpereTarget::Sm86);
         a.dmma_884_f64(8, 2, 4, 8, Ctrl::stall(1));
+    }
+
+    #[test]
+    fn test_sm80_live_a100_cuobjdump_reference() {
+        // Exact instruction words captured from live A100 ptxas -arch=sm_80 + cuobjdump -sass.
+        let mut a = Sm8xAsm::new(AmpereTarget::Sm80);
+        // 0: MOV R1, c[0x0][0x28]
+        a.mov_cbuf(1, 0x28, Ctrl::stall(2));
+        // 1: MOV R2, c[0x0][0x160]
+        a.mov_cbuf(2, 0x160, Ctrl::stall(1));
+        // 2: HMMA.16816.F32 R4, R12.reuse, R12.reuse, RZ
+        a.hmma_16816_f32(4, 12, 12, RZ, Ctrl::stall(11).reuse(0x3));
+        // 3: HMMA.16816.F32.BF16 R8, R12, R12, R4
+        a.hmma_16816_f32_bf16(8, 12, 12, 4, Ctrl::stall(7));
+        // 4: DMMA.884 R4, R4, R4, RZ (ptxas tracks FP64 Tensor Core completion on SB0!)
+        a.dmma_884_f64(4, 4, 4, RZ, Ctrl::stall(9).wr(0));
+        // 5: IMMA.16832.S8.S8 R8, R12.ROW, R12.COL, R8
+        a.imma_16832_s8(8, 12, 12, 8, Ctrl::stall(11));
+        // 6: STG.E.128 [R2.64+0x10], R4 (uses URZ=0x3F instead of ptxas DESC[UR4]=0x04; waits SB0)
+        a.stg(MemWidth::B128, 2, 4, 0x10, Ctrl::stall(8).wait_bar(0));
+        // 7: STG.E.128 [R2.64], R8 (uses URZ=0x3F instead of ptxas DESC[UR4]=0x04)
+        a.stg(MemWidth::B128, 2, 8, 0, Ctrl::stall(1));
+        // 8: EXIT
+        a.exit(Ctrl::stall(5));
+        // 9: BRA .
+        a.bra_self();
+        // 10: NOP
+        a.nop(Ctrl::stall(0).with_yield());
+
+        let code = a.finish();
+        assert_eq!(insn_at(&code, 0), (0x0000_0a00_0001_7a02, 0x000f_e400_0000_0f00));
+        assert_eq!(insn_at(&code, 1), (0x0000_5800_0002_7a02, 0x000f_e200_0000_0f00));
+        assert_eq!(insn_at(&code, 2), (0x0000_000c_0c04_723c, 0x0c0f_f600_0000_18ff));
+        assert_eq!(insn_at(&code, 3), (0x0000_000c_0c08_723c, 0x000f_ee00_0004_1804));
+        assert_eq!(insn_at(&code, 4), (0x0000_0004_0404_723f, 0x000e_3200_0000_00ff));
+        assert_eq!(insn_at(&code, 5), (0x0000_000c_0c08_7237, 0x000f_f600_0040_5c08));
+        assert_eq!(insn_at(&code, 6), (0x0000_1004_0200_7986, 0x001f_f000_0c10_1d3f));
+        assert_eq!(insn_at(&code, 7), (0x0000_0008_0200_7986, 0x000f_e200_0c10_1d3f));
+        assert_eq!(insn_at(&code, 8), (0x0000_0000_0000_794d, 0x000f_ea00_0380_0000));
+        assert_eq!(insn_at(&code, 9), (0xffff_fff0_0000_7947, 0x000f_c000_0383_ffff));
+        assert_eq!(insn_at(&code, 10), (0x0000_0000_0000_7918, 0x000f_c000_0000_0000));
     }
 }

@@ -7,7 +7,7 @@
 Before cutting ANY release, pushing to public `dyalith/dyalith`, publishing release notes, deploying `dyalith.ai`, or posting on social media:
 
 1. **Credit Every Contributor & Engineering Inspiration Explicitly:**
-   - **Code Contributors & Collaborators**: List every human PR author and collaborator (for example, Sergey Vetrogonov for Blackwell `sm_120a` / Qwen3.5 collaboration) with accurate GitHub/social attribution.
+   - **Code Contributors & Collaborators**: List every human PR author and collaborator (for example, `@Svette` for Blackwell `sm_120a` / Qwen3.5 collaboration) with accurate GitHub/social attribution.
    - **Scientific Founders (`FOUNDATIONS.md`)**: Preserve and update the ranked list of scientific foundations (including Soviet and international foundational works, with Country, Author, Year, and Title — verifying original priority and never omitting credited pioneers).
    - **Open-Source Engines, Papers & Engineers Whose Techniques Inspired Dyalith Modules** (`ACKNOWLEDGMENTS.md`): Explicitly credit every author, handle, repository, and paper for every implemented algorithm or kernel idea, including:
      - **Alexey Fateev (`@superalesha`)** — *Strata / `qwen4-opt` / Tundra / `llm.asm`* (fused MoE `route_and_plan`, `Q8_INPLACE`, host-RAM PLE/n-gram offload, 3-tier `VRAM -> RAM -> NVMe` prefix/KV cache, pruned MTP draft vocab).

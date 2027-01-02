@@ -6,94 +6,175 @@
 //! 2. **Bare-metal zero-`libcuda.so` C-ABI runtime (`volta_dev_*`)**:
 //!    Directly talks to `/dev/nvidiactl`, `/dev/nvidia<N>`, `/dev/nvidia-uvm` via ioctl/mmap + MMIO doorbell.
 
+#[cfg(feature = "nvidia-sm70")]
 pub use dyalith_isa_sm70::audit_sass;
 pub use dyalith_brain::brain_store;
 pub use dyalith_cpu::cpu_moe_avx512;
+#[cfg(feature = "nvidia-sm70")]
 pub use dyalith_isa_sm70::cubin_elf;
+#[cfg(feature = "nvidia-sm70")]
 pub use dyalith_isa_sm70::cubin_emit;
+#[cfg(all(feature = "verify", feature = "nvidia-sm8x"))]
 pub use dyalith_verify::ampere_verify;
+#[cfg(all(feature = "verify", feature = "nvidia-sm89"))]
 pub use dyalith_verify::ada_verify;
+#[cfg(all(feature = "verify", any(feature = "amd-cdna", feature = "amd-vega-rdna2", feature = "amd-rdna")))]
+pub use dyalith_verify::amd_live;
+#[cfg(all(feature = "verify", feature = "nvidia-sm70"))]
 pub use dyalith_verify::ds4_bench;
+#[cfg(feature = "nvidia-sm70")]
 pub use dyalith_engine::ds4_engine;
+#[cfg(all(feature = "verify", feature = "nvidia-sm70"))]
 pub use dyalith_verify::ds4_layer0;
+#[cfg(all(feature = "verify", feature = "nvidia-sm70"))]
 pub use dyalith_verify::ds4_turbo_verify;
 pub use dyalith_tokenizer::ds4_tokenizer;
 pub use dyalith_tokenizer::engram_norm_table;
 pub use dyalith_exact_moe::compact_i64_ar;
 pub use dyalith_exact_moe::exact_moe;
+#[cfg(feature = "nvidia-sm70")]
 pub use dyalith_isa_sm70::exact_moe_sm70;
+#[cfg(feature = "nvidia-sm70")]
 pub use dyalith_isa_sm70::fp8_sm70;
+#[cfg(feature = "nvidia-sm70")]
 pub use dyalith_isa_sm70::gemm_ns_sm70;
+#[cfg(feature = "nvidia-sm70")]
 pub use dyalith_isa_sm70::gemm_sm70;
+#[cfg(feature = "nvidia-sm70")]
 pub use dyalith_isa_sm70::gemm_v3_sm70;
+#[cfg(feature = "nvidia-sm70")]
 pub use dyalith_isa_sm70::gemv_ternary_sm70;
 pub use dyalith_formats::gguf;
+#[cfg(feature = "nvidia-sm70")]
 pub use dyalith_isa_sm70::iq2xxs_sm70;
+#[cfg(any(feature = "nvidia-sm70", feature = "nvidia-sm120"))]
 pub use dyalith_kv::kv_store;
 pub use dyalith_config::maya_config;
+#[cfg(feature = "nvidia-sm70")]
 pub use dyalith_isa_sm70::mla_sm70;
+#[cfg(feature = "nvidia-sm70")]
 pub use dyalith_runtime::multi_volta;
+#[cfg(any(feature = "nvidia-sm70", feature = "nvidia-sm120"))]
 pub use dyalith_runtime::seqmoe_cache;
+#[cfg(any(feature = "nvidia-sm70", feature = "nvidia-sm120"))]
 pub use dyalith_runtime::sess_ewma_cache;
+#[cfg(all(feature = "verify", feature = "nvidia-sm5x-sm6x"))]
 pub use dyalith_verify::pascal_verify;
+#[cfg(all(feature = "verify", feature = "nvidia-sm70"))]
 pub use dyalith_verify::pr40_verify;
+#[cfg(all(feature = "verify", feature = "nvidia-sm70"))]
 pub use dyalith_verify::pr41_verify;
+#[cfg(all(feature = "verify", feature = "nvidia-sm70"))]
 pub use dyalith_verify::pr42_verify;
+#[cfg(all(feature = "verify", feature = "nvidia-sm70"))]
 pub use dyalith_verify::pr43_verify;
+#[cfg(all(feature = "verify", feature = "nvidia-sm70"))]
 pub use dyalith_verify::pr44_verify;
+#[cfg(all(feature = "verify", feature = "nvidia-sm70"))]
 pub use dyalith_verify::pr45_verify;
+#[cfg(all(feature = "verify", feature = "nvidia-sm70"))]
 pub use dyalith_verify::pr46_verify;
+#[cfg(all(feature = "verify", feature = "nvidia-sm70"))]
 pub use dyalith_verify::pr52_verify;
+#[cfg(all(feature = "verify", feature = "nvidia-sm70"))]
 pub use dyalith_verify::qwen35_verify;
+#[cfg(all(feature = "verify", feature = "nvidia-sm70"))]
 pub use dyalith_verify::qwen35moe_verify;
+#[cfg(all(feature = "verify", feature = "nvidia-sm120"))]
 pub use dyalith_verify::sm120_bench;
+#[cfg(all(feature = "verify", feature = "nvidia-sm75"))]
 pub use dyalith_verify::turing_verify;
 pub use dyalith_formats::dense_gqa_loader;
 pub use dyalith_formats::qwen35_loader;
 pub use dyalith_formats::qwen35moe_loader;
+#[cfg(feature = "nvidia-sm70")]
 pub use dyalith_engine::dense_gqa_engine;
+#[cfg(feature = "nvidia-sm70")]
 pub use dyalith_engine::qwen35_engine;
+#[cfg(feature = "nvidia-sm70")]
 pub use dyalith_engine::qwen35moe_engine;
+#[cfg(feature = "nvidia-sm120")]
 pub use dyalith_isa_sm120::{audit_sass_sm120, backend as sm120_backend, gemm_sm120, ops_sm120, sass_sm120};
+#[cfg(feature = "nvidia-sm75")]
 pub use dyalith_isa_sm75::{audit_sass_sm75, backend as sm75_backend, cubin_sm75, kernels_sm75, sass_sm75};
+#[cfg(feature = "nvidia-sm8x")]
 pub use dyalith_isa_sm8x::{audit_sass_sm8x, backend as sm8x_backend, cubin_sm8x, kernels_sm8x, sass_sm8x};
+#[cfg(feature = "nvidia-sm89")]
 pub use dyalith_isa_sm89::{audit_sass_sm89, backend as sm89_backend, cubin_sm89, kernels_sm89, sass_sm89};
+#[cfg(feature = "nvidia-sm5x-sm6x")]
 pub use dyalith_isa_sm6x::{audit_sass_sm6x, backend as sm6x_backend, cubin_sm6x, kernels_sm6x, sass_sm6x};
+#[cfg(feature = "amd-vega-rdna2")]
+pub use dyalith_isa_vega_rdna2;
+#[cfg(any(feature = "nvidia-sm5x-sm6x", feature = "nvidia-sm70", feature = "nvidia-sm75", feature = "nvidia-sm8x", feature = "nvidia-sm89", feature = "nvidia-sm120"))]
 pub use dyalith_hal_nvrm::qmd_ampere;
+#[cfg(any(feature = "nvidia-sm5x-sm6x", feature = "nvidia-sm70", feature = "nvidia-sm75", feature = "nvidia-sm8x", feature = "nvidia-sm89", feature = "nvidia-sm120"))]
 pub use dyalith_hal_nvrm::qmd_ada;
+#[cfg(any(feature = "nvidia-sm5x-sm6x", feature = "nvidia-sm70", feature = "nvidia-sm75", feature = "nvidia-sm8x", feature = "nvidia-sm89", feature = "nvidia-sm120"))]
 pub use dyalith_hal_nvrm::qmd_blackwell;
+#[cfg(any(feature = "nvidia-sm5x-sm6x", feature = "nvidia-sm70", feature = "nvidia-sm75", feature = "nvidia-sm8x", feature = "nvidia-sm89", feature = "nvidia-sm120"))]
 pub use dyalith_hal_nvrm::qmd_maxwell;
+#[cfg(any(feature = "nvidia-sm5x-sm6x", feature = "nvidia-sm70", feature = "nvidia-sm75", feature = "nvidia-sm8x", feature = "nvidia-sm89", feature = "nvidia-sm120"))]
 pub use dyalith_hal_nvrm::qmd_pascal;
+#[cfg(any(feature = "nvidia-sm5x-sm6x", feature = "nvidia-sm70", feature = "nvidia-sm75", feature = "nvidia-sm8x", feature = "nvidia-sm89", feature = "nvidia-sm120"))]
 pub use dyalith_hal_nvrm::qmd_turing;
+#[cfg(feature = "nvidia-sm70")]
 pub use dyalith_isa_sm70::mxfp4_sm70;
+#[cfg(any(feature = "nvidia-sm5x-sm6x", feature = "nvidia-sm70", feature = "nvidia-sm75", feature = "nvidia-sm8x", feature = "nvidia-sm89", feature = "nvidia-sm120"))]
 pub use dyalith_hal_nvrm::nv_abi;
+#[cfg(feature = "nvidia-sm70")]
 pub use dyalith_isa_sm70::ops_sm70;
+#[cfg(feature = "nvidia-sm70")]
 pub use dyalith_isa_sm70::pack_sm70;
+#[cfg(any(feature = "nvidia-sm5x-sm6x", feature = "nvidia-sm70", feature = "nvidia-sm75", feature = "nvidia-sm8x", feature = "nvidia-sm89", feature = "nvidia-sm120"))]
 pub use dyalith_hal_nvrm::qmd_volta;
+#[cfg(any(feature = "amd-cdna", feature = "amd-vega-rdna2", feature = "amd-rdna"))]
+pub use dyalith_hal_amdkfd;
+#[cfg(any(feature = "amd-cdna", feature = "amd-vega-rdna2", feature = "amd-rdna"))]
+pub use dyalith_hal_amdkfd::audit_hal_amdkfd;
 pub use dyalith_formats::safetensors;
 pub use dyalith_sampling::sampling;
 pub use dyalith_sampling::univer_caltree;
+#[cfg(feature = "nvidia-sm70")]
 pub use dyalith_isa_sm70::sass_hmma;
+#[cfg(feature = "nvidia-sm70")]
 pub use dyalith_isa_sm70::sass_sm70;
+#[cfg(feature = "nvidia-sm70")]
 pub use dyalith_server::server;
+#[cfg(all(feature = "nvidia-sm70", feature = "nvidia-sm120"))]
 pub use dyalith_server::sm120_server;
+#[cfg(feature = "nvidia-sm70")]
 pub use dyalith_isa_sm70::ternary_sm70;
+#[cfg(any(feature = "nvidia-sm5x-sm6x", feature = "nvidia-sm70", feature = "nvidia-sm75", feature = "nvidia-sm8x", feature = "nvidia-sm89", feature = "nvidia-sm120"))]
 pub use dyalith_hal_nvrm::volta_dev;
+#[cfg(feature = "nvidia-sm70")]
 pub use dyalith_server::webui;
 pub use dyalith_core::{abi_consts, dtype, iq2_lut, json};
 pub use dyalith_spec::{expert_layout, kv_layout, tokens};
+#[cfg(any(feature = "nvidia-sm70", feature = "nvidia-sm120"))]
 pub use dyalith_engine::engram_par;
+#[cfg(feature = "nvidia-sm8x")]
 pub use dyalith_engine::qwen35_ampere;
+#[cfg(feature = "nvidia-sm89")]
 pub use dyalith_engine::qwen35_ada;
+#[cfg(feature = "nvidia-sm5x-sm6x")]
 pub use dyalith_engine::qwen35_pascal;
+#[cfg(feature = "nvidia-sm75")]
 pub use dyalith_engine::qwen35_turing;
+#[cfg(feature = "nvidia-sm120")]
 pub use dyalith_engine::qwen35_sm120_engine;
+#[cfg(feature = "nvidia-sm120")]
 pub use dyalith_engine::sm120_engine;
+#[cfg(any(feature = "nvidia-sm70", feature = "nvidia-sm120"))]
 pub use dyalith_runtime::arch_dispatch;
+#[cfg(any(feature = "nvidia-sm70", feature = "nvidia-sm120"))]
 pub use dyalith_runtime::pascal_allreduce;
+#[cfg(feature = "nvidia-sm120")]
 pub use dyalith_isa_sm120::qwen35_sm120;
 
-use std::ptr;
+#[cfg(feature = "nvidia-sm70")]
+mod sm70_cabi {
+    use super::*;
+    use std::ptr;
 
 use cubin_emit::{
     emit_sm70_cubin, CubinKernelSpec, CubinParam, PARAMS_ABSMEAN, PARAMS_FP16_GEMM, PARAMS_PACK_DUAL,
@@ -637,3 +718,6 @@ pub unsafe extern "C" fn volta_dev_launch_raw(
         Err(_) => -3,
     }
 }
+}
+#[cfg(feature = "nvidia-sm70")]
+pub use sm70_cabi::*;

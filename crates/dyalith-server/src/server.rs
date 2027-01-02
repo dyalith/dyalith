@@ -2591,7 +2591,15 @@ pub fn run_http_server(cfg: MayaConfig) -> Result<(), String> {
                             && !cards.iter().any(|c| c.is_volta() || c.is_blackwell())
                     });
                 if target_is_maxwell_or_pascal {
-                    return crate::qwen35_pascal_server::run_qwen35_pascal_http_server(cfg);
+                    #[cfg(feature = "nvidia-sm5x-sm6x")]
+                    {
+                        println!("Auto-detected GPU: Maxwell/Pascal -> backend: qwen35_pascal_server");
+                        return crate::qwen35_pascal_server::run_qwen35_pascal_http_server(cfg);
+                    }
+                    #[cfg(not(feature = "nvidia-sm5x-sm6x"))]
+                    {
+                        return Err("Maxwell/Pascal serving requires building with --features nvidia-sm5x-sm6x".to_string());
+                    }
                 }
                 let target_is_blackwell = cfg
                     .gpus
@@ -2610,22 +2618,33 @@ pub fn run_http_server(cfg: MayaConfig) -> Result<(), String> {
                         .map(|e| e.eq_ignore_ascii_case("gguf"))
                         .unwrap_or(false);
                 if target_is_blackwell && is_gguf_file {
-                    let gguf_p = md.to_path_buf();
-                    let req_gpu = cfg.gpus.first().copied();
-                    let max_seq = if cfg.max_context > 0 && cfg.max_context <= 32768 {
-                        cfg.max_context
-                    } else {
-                        4096
-                    };
-                    return crate::sm120_server::run_sm120_http_server(cfg, &gguf_p, req_gpu, max_seq);
+                    #[cfg(feature = "nvidia-sm120")]
+                    {
+                        let gguf_p = md.to_path_buf();
+                        let req_gpu = cfg.gpus.first().copied();
+                        let max_seq = if cfg.max_context > 0 && cfg.max_context <= 32768 {
+                            cfg.max_context
+                        } else {
+                            4096
+                        };
+                        println!("Auto-detected GPU: Blackwell (sm_120a) -> backend: sm120_server");
+                        return crate::sm120_server::run_sm120_http_server(cfg, &gguf_p, req_gpu, max_seq);
+                    }
+                    #[cfg(not(feature = "nvidia-sm120"))]
+                    {
+                        return Err("Blackwell sm_120a serving requires building with --features nvidia-sm120".to_string());
+                    }
                 }
             }
+            println!("Auto-detected GPU: Volta (sm_70) -> backend: qwen35_server");
             return crate::qwen35_server::run_qwen35_http_server(cfg);
         }
         if dyalith_formats::qwen35moe_loader::is_qwen35moe_arch(&arch) {
+            println!("Auto-detected GPU: Volta (sm_70) -> backend: qwen35moe_server");
             return crate::qwen35moe_server::run_qwen35moe_http_server(cfg);
         }
         if dyalith_formats::dense_gqa_loader::is_dense_gqa_arch(&arch) {
+            println!("Auto-detected GPU: Volta (sm_70) -> backend: dense_gqa_server");
             return crate::qwen35moe_server::run_dense_gqa_http_server(cfg);
         }
     }

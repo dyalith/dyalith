@@ -15,7 +15,14 @@ dyalith-config.workspace = true
 dyalith-shield.workspace = true
 dyalith-brain.workspace = true
 dyalith-kv.workspace = true
-dyalith-engine.workspace = true
+dyalith-engine = { path = "../dyalith-engine", default-features = false }
+
+[features]
+default = ["nvidia-all"]
+nvidia-all = ["nvidia-sm5x-sm6x", "nvidia-sm70", "nvidia-sm120"]
+nvidia-sm5x-sm6x = ["dyalith-engine/nvidia-sm5x-sm6x"]
+nvidia-sm70 = ["dyalith-engine/nvidia-sm70"]
+nvidia-sm120 = ["dyalith-engine/nvidia-sm120"]
 
 [dev-dependencies]
 dyalith-tokenizer.workspace = true

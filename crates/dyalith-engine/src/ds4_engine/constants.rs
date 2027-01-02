@@ -57,3 +57,93 @@ pub(super) const CTRL_IDX_QW_OFF: usize = ROUTER_SYSMEM_OFF + 1216 * 1024;   // 
 
 /// PR #29 Pillar 1: minimum KV slot token count protected against eviction by short (`< 16K`) requests.
 pub const GIANT_SLOT_PROTECTION_TOKENS: usize = 16_384;
+
+/// Check whether `tp` supports exact (even or uneven block-aligned) DS4 Tensor Parallel sharding.
+///
+/// For `TP = 3`, this shards `O_GROUPS = 8 -> [3, 3, 2]` (hence `N_HEADS = 64 -> [24, 24, 16]`,
+/// keeping every 8-head `wo_a` slice intact with zero extra cross-GPU communication!),
+/// `N_INDEX_HEADS = 32 -> [11, 11, 10]`, `MOE_INTER = 2304 -> [768, 768, 768]`,
+/// `5 * HIDDEN_DIM = 25600 -> [8576, 8512, 8512]`, `VOCAB_SIZE = 129280 -> [43136, 43072, 43072]`,
+/// and `DSPARK_EXPERTS = 128 -> [43, 43, 42]`.
+#[allow(dead_code)]
+#[inline]
+pub(super) fn ds4_supports_tp(tp: usize) -> bool {
+    tp >= 1
+        && tp <= O_GROUPS
+        && tp <= N_INDEX_HEADS
+        && MOE_INTER % 64 == 0
+        && MOE_INTER / 64 >= tp
+        && (5 * HIDDEN_DIM) % 64 == 0
+        && (5 * HIDDEN_DIM) / 64 >= tp
+        && VOCAB_SIZE % 64 == 0
+        && VOCAB_SIZE / 64 >= tp
+        && DSPARK_EXPERTS >= tp
+}
+
+/// Whole-group `wo_a` shard `(g_start, g_loc)` partitioning `O_GROUPS = 8`.
+#[inline]
+pub(super) fn ds4_group_shard(rank: usize, tp: usize) -> (usize, usize) {
+    dyalith_core::sharding::split_blocks_uneven(O_GROUPS, 1, rank, tp)
+}
+
+/// Whole-`wo_a`-group attention head shard `(h_start, h_loc)` partitioning `N_HEADS = 64`
+/// (`8` heads per `wo_a` group -> `TP=3` yields `[24, 24, 16]`, `TP=4` yields `[16, 16, 16, 16]`).
+#[inline]
+pub(super) fn ds4_head_shard(rank: usize, tp: usize) -> (usize, usize) {
+    let heads_per_group = N_HEADS / O_GROUPS;
+    let (g_start, g_loc) = ds4_group_shard(rank, tp);
+    (g_start * heads_per_group, g_loc * heads_per_group)
+}
+
+/// Indexer head shard `(ih_start, ih_loc)` partitioning `N_INDEX_HEADS = 32`
+/// (`TP=3` yields `[11, 11, 10]`, `TP=4` yields `[8, 8, 8, 8]`).
+#[inline]
+pub(super) fn ds4_index_head_shard(rank: usize, tp: usize) -> (usize, usize) {
+    dyalith_core::sharding::split_blocks_uneven(N_INDEX_HEADS, 1, rank, tp)
+}
+
+/// Maximum indexer head count across ranks (`11` for `TP=3`, `8` for `TP=4`).
+#[inline]
+pub(super) fn ds4_index_head_max(tp: usize) -> usize {
+    dyalith_core::sharding::split_blocks_max(N_INDEX_HEADS, 1, tp)
+}
+
+/// Shared-expert FFN shard `(sh_start, sh_loc)` partitioning `MOE_INTER = 2304` (64-aligned;
+/// exact `[768, 768, 768]` for `TP=3`, `[576, 576, 576, 576]` for `TP=4`).
+#[inline]
+pub(super) fn ds4_sh_inter_shard(rank: usize, tp: usize) -> (usize, usize) {
+    dyalith_core::sharding::split_blocks_uneven(MOE_INTER, 64, rank, tp)
+}
+
+/// Engram `wkv` row shard `(eng_start, eng_loc)` partitioning `5 * HIDDEN_DIM = 25600` (64-aligned;
+/// `[8576, 8512, 8512]` for `TP=3`, `[6400, 6400, 6400, 6400]` for `TP=4`).
+#[inline]
+pub(super) fn ds4_engram_shard(rank: usize, tp: usize) -> (usize, usize) {
+    dyalith_core::sharding::split_blocks_uneven(5 * HIDDEN_DIM, 64, rank, tp)
+}
+
+/// Maximum Engram `wkv` row count across ranks (`8576` for `TP=3`, `6400` for `TP=4`).
+#[inline]
+pub(super) fn ds4_engram_max(tp: usize) -> usize {
+    dyalith_core::sharding::split_blocks_max(5 * HIDDEN_DIM, 64, tp)
+}
+
+/// LM-head / Markov-head vocab shard `(v_start, v_loc)` partitioning `VOCAB_SIZE = 129280`
+/// (64-aligned; `[43136, 43072, 43072]` for `TP=3`, `[32320, 32320, 32320, 32320]` for `TP=4`).
+#[inline]
+pub(super) fn ds4_vocab_shard(rank: usize, tp: usize) -> (usize, usize) {
+    dyalith_core::sharding::split_blocks_uneven(VOCAB_SIZE, 64, rank, tp)
+}
+
+/// Maximum vocab shard length across ranks (`43136` for `TP=3`, `32320` for `TP=4`).
+#[inline]
+pub(super) fn ds4_vocab_max(tp: usize) -> usize {
+    dyalith_core::sharding::split_blocks_max(VOCAB_SIZE, 64, tp)
+}
+
+/// DSpark MTP routed expert shard `(e_start, e_loc)` partitioning `DSPARK_EXPERTS = 128`
+/// (`[43, 43, 42]` for `TP=3`, `[32, 32, 32, 32]` for `TP=4`).
+#[inline]
+pub(super) fn ds4_dspark_expert_shard(rank: usize, tp: usize) -> (usize, usize) {
+    dyalith_core::sharding::split_blocks_uneven(DSPARK_EXPERTS, 1, rank, tp)
+}

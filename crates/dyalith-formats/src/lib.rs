@@ -9,6 +9,7 @@
 
 pub mod dense_gqa_loader;
 pub mod exl3_trellis;
+pub mod frost;
 pub mod gguf;
 pub mod mmap_embd;
 pub mod qwen35_loader;

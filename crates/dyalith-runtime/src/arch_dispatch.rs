@@ -12,68 +12,131 @@ use dyalith_core::ir_contract::{
 };
 use dyalith_hal_nvrm::hal::{GpuHal, LinuxSysfsTopology, SystemTopology, TopologyDiscovery};
 use dyalith_hal_nvrm::volta_dev::{CardSummary, GpuArchFamily, GpuArchKind, VoltaDevice};
+#[cfg(feature = "nvidia-sm120")]
 use dyalith_isa_sm120::backend::Sm120Backend;
+#[cfg(feature = "nvidia-sm5x-sm6x")]
 use dyalith_isa_sm6x::backend::{Sm50Backend, Sm52Backend, Sm60Backend, Sm61Backend};
+#[cfg(feature = "nvidia-sm70")]
 use dyalith_isa_sm70::backend::Sm70Backend;
+#[cfg(feature = "nvidia-sm75")]
 use dyalith_isa_sm75::backend::Sm75Backend;
+#[cfg(feature = "nvidia-sm8x")]
 use dyalith_isa_sm8x::backend::{Sm80Backend, Sm86Backend};
+#[cfg(feature = "nvidia-sm89")]
 use dyalith_isa_sm89::backend::Sm89Backend;
 
 /// Selected compile-time ISA backend matching the live GPU architecture.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActiveIsaBackend {
+    #[cfg(feature = "nvidia-sm5x-sm6x")]
     Sm50(Sm50Backend),
+    #[cfg(feature = "nvidia-sm5x-sm6x")]
     Sm52(Sm52Backend),
+    #[cfg(feature = "nvidia-sm5x-sm6x")]
     Sm60(Sm60Backend),
+    #[cfg(feature = "nvidia-sm5x-sm6x")]
     Sm61(Sm61Backend),
+    #[cfg(feature = "nvidia-sm70")]
     Sm70(Sm70Backend),
+    #[cfg(feature = "nvidia-sm75")]
     Sm75(Sm75Backend),
+    #[cfg(feature = "nvidia-sm8x")]
     Sm80(Sm80Backend),
+    #[cfg(feature = "nvidia-sm8x")]
     Sm86(Sm86Backend),
+    #[cfg(feature = "nvidia-sm89")]
     Sm89(Sm89Backend),
+    #[cfg(feature = "nvidia-sm120")]
     Sm120(Sm120Backend),
+    Disabled(GpuArchFamily),
 }
 
 impl ActiveIsaBackend {
     #[inline]
     pub const fn from_arch_family(family: GpuArchFamily) -> Self {
         match family {
+            #[cfg(feature = "nvidia-sm5x-sm6x")]
             GpuArchFamily::MaxwellSm50 => Self::Sm50(Sm50Backend),
+            #[cfg(feature = "nvidia-sm5x-sm6x")]
             GpuArchFamily::MaxwellSm52 => Self::Sm52(Sm52Backend),
+            #[cfg(feature = "nvidia-sm5x-sm6x")]
             GpuArchFamily::PascalSm60 => Self::Sm60(Sm60Backend),
+            #[cfg(feature = "nvidia-sm5x-sm6x")]
             GpuArchFamily::PascalSm61 => Self::Sm61(Sm61Backend),
+            #[cfg(feature = "nvidia-sm70")]
             GpuArchFamily::VoltaSm70 => Self::Sm70(Sm70Backend),
+            #[cfg(feature = "nvidia-sm75")]
             GpuArchFamily::TuringSm75 => Self::Sm75(Sm75Backend),
+            #[cfg(feature = "nvidia-sm8x")]
             GpuArchFamily::AmpereSm80 => Self::Sm80(Sm80Backend),
+            #[cfg(feature = "nvidia-sm8x")]
             GpuArchFamily::AmpereSm86 => Self::Sm86(Sm86Backend),
+            #[cfg(feature = "nvidia-sm89")]
             GpuArchFamily::AdaSm89 => Self::Sm89(Sm89Backend),
+            #[cfg(feature = "nvidia-sm120")]
             GpuArchFamily::BlackwellSm120 => Self::Sm120(Sm120Backend),
+            #[allow(unreachable_patterns)]
+            other => Self::Disabled(other),
         }
     }
 
     #[inline]
     pub const fn from_arch_kind(arch: GpuArchKind) -> Self {
         match arch {
+            #[cfg(feature = "nvidia-sm5x-sm6x")]
             GpuArchKind::PascalSm60 => Self::Sm60(Sm60Backend),
+            #[cfg(feature = "nvidia-sm5x-sm6x")]
             GpuArchKind::PascalSm61 => Self::Sm61(Sm61Backend),
+            #[cfg(feature = "nvidia-sm70")]
             GpuArchKind::VoltaSm70 => Self::Sm70(Sm70Backend),
+            #[cfg(feature = "nvidia-sm120")]
             GpuArchKind::BlackwellSm120 => Self::Sm120(Sm120Backend),
+            #[allow(unreachable_patterns)]
+            GpuArchKind::PascalSm60 => Self::Disabled(GpuArchFamily::PascalSm60),
+            #[allow(unreachable_patterns)]
+            GpuArchKind::PascalSm61 => Self::Disabled(GpuArchFamily::PascalSm61),
+            #[allow(unreachable_patterns)]
+            GpuArchKind::VoltaSm70 => Self::Disabled(GpuArchFamily::VoltaSm70),
+            #[allow(unreachable_patterns)]
+            GpuArchKind::BlackwellSm120 => Self::Disabled(GpuArchFamily::BlackwellSm120),
         }
     }
 
     #[inline]
     pub fn arch_tag(&self) -> &'static str {
         match self {
+            #[cfg(feature = "nvidia-sm5x-sm6x")]
             Self::Sm50(b) => b.arch_tag(),
+            #[cfg(feature = "nvidia-sm5x-sm6x")]
             Self::Sm52(b) => b.arch_tag(),
+            #[cfg(feature = "nvidia-sm5x-sm6x")]
             Self::Sm60(b) => b.arch_tag(),
+            #[cfg(feature = "nvidia-sm5x-sm6x")]
             Self::Sm61(b) => b.arch_tag(),
+            #[cfg(feature = "nvidia-sm70")]
             Self::Sm70(b) => b.arch_tag(),
+            #[cfg(feature = "nvidia-sm75")]
             Self::Sm75(b) => b.arch_tag(),
+            #[cfg(feature = "nvidia-sm8x")]
             Self::Sm80(b) => b.arch_tag(),
+            #[cfg(feature = "nvidia-sm8x")]
             Self::Sm86(b) => b.arch_tag(),
+            #[cfg(feature = "nvidia-sm89")]
             Self::Sm89(b) => b.arch_tag(),
+            #[cfg(feature = "nvidia-sm120")]
             Self::Sm120(b) => b.arch_tag(),
+            Self::Disabled(f) => match f {
+                GpuArchFamily::MaxwellSm50 => "sm_50",
+                GpuArchFamily::MaxwellSm52 => "sm_52",
+                GpuArchFamily::PascalSm60 => "sm_60",
+                GpuArchFamily::PascalSm61 => "sm_61",
+                GpuArchFamily::VoltaSm70 => "sm_70",
+                GpuArchFamily::TuringSm75 => "sm_75",
+                GpuArchFamily::AmpereSm80 => "sm_80",
+                GpuArchFamily::AmpereSm86 => "sm_86",
+                GpuArchFamily::AdaSm89 => "sm_89",
+                GpuArchFamily::BlackwellSm120 => "sm_120a",
+            },
         }
     }
 
@@ -81,16 +144,38 @@ impl ActiveIsaBackend {
     #[inline]
     pub const fn caps_with_sm_count(&self, sm_count: u32) -> ArchCaps {
         let mut caps = match self {
+            #[cfg(feature = "nvidia-sm5x-sm6x")]
             Self::Sm50(_) => ARCH_SM50_MAXWELL,
+            #[cfg(feature = "nvidia-sm5x-sm6x")]
             Self::Sm52(_) => ARCH_SM52_MAXWELL,
+            #[cfg(feature = "nvidia-sm5x-sm6x")]
             Self::Sm60(_) => ARCH_SM60_PASCAL_GP100,
+            #[cfg(feature = "nvidia-sm5x-sm6x")]
             Self::Sm61(_) => ARCH_SM61_PASCAL,
+            #[cfg(feature = "nvidia-sm70")]
             Self::Sm70(_) => ARCH_SM70_VOLTA,
+            #[cfg(feature = "nvidia-sm75")]
             Self::Sm75(_) => ARCH_SM75_TURING,
+            #[cfg(feature = "nvidia-sm8x")]
             Self::Sm80(_) => ARCH_SM80_AMPERE,
+            #[cfg(feature = "nvidia-sm8x")]
             Self::Sm86(_) => ARCH_SM86_AMPERE,
+            #[cfg(feature = "nvidia-sm89")]
             Self::Sm89(_) => ARCH_SM89_ADA,
+            #[cfg(feature = "nvidia-sm120")]
             Self::Sm120(_) => ARCH_SM120A_BLACKWELL_WORKSTATION,
+            Self::Disabled(f) => match f {
+                GpuArchFamily::MaxwellSm50 => ARCH_SM50_MAXWELL,
+                GpuArchFamily::MaxwellSm52 => ARCH_SM52_MAXWELL,
+                GpuArchFamily::PascalSm60 => ARCH_SM60_PASCAL_GP100,
+                GpuArchFamily::PascalSm61 => ARCH_SM61_PASCAL,
+                GpuArchFamily::VoltaSm70 => ARCH_SM70_VOLTA,
+                GpuArchFamily::TuringSm75 => ARCH_SM75_TURING,
+                GpuArchFamily::AmpereSm80 => ARCH_SM80_AMPERE,
+                GpuArchFamily::AmpereSm86 => ARCH_SM86_AMPERE,
+                GpuArchFamily::AdaSm89 => ARCH_SM89_ADA,
+                GpuArchFamily::BlackwellSm120 => ARCH_SM120A_BLACKWELL_WORKSTATION,
+            },
         };
         caps.sm_count = Some(sm_count);
         caps
@@ -99,16 +184,27 @@ impl ActiveIsaBackend {
     #[inline]
     pub fn streamk_default_ctas(&self, sm_count: u32) -> u32 {
         match self {
+            #[cfg(feature = "nvidia-sm5x-sm6x")]
             Self::Sm50(b) => b.streamk_default_ctas(sm_count),
+            #[cfg(feature = "nvidia-sm5x-sm6x")]
             Self::Sm52(b) => b.streamk_default_ctas(sm_count),
+            #[cfg(feature = "nvidia-sm5x-sm6x")]
             Self::Sm60(b) => b.streamk_default_ctas(sm_count),
+            #[cfg(feature = "nvidia-sm5x-sm6x")]
             Self::Sm61(b) => b.streamk_default_ctas(sm_count),
+            #[cfg(feature = "nvidia-sm70")]
             Self::Sm70(b) => b.streamk_default_ctas(sm_count),
+            #[cfg(feature = "nvidia-sm75")]
             Self::Sm75(b) => b.streamk_default_ctas(sm_count),
+            #[cfg(feature = "nvidia-sm8x")]
             Self::Sm80(b) => b.streamk_default_ctas(sm_count),
+            #[cfg(feature = "nvidia-sm8x")]
             Self::Sm86(b) => b.streamk_default_ctas(sm_count),
+            #[cfg(feature = "nvidia-sm89")]
             Self::Sm89(b) => b.streamk_default_ctas(sm_count),
+            #[cfg(feature = "nvidia-sm120")]
             Self::Sm120(b) => b.streamk_default_ctas(sm_count),
+            Self::Disabled(_) => sm_count.max(1),
         }
     }
 }
@@ -300,7 +396,15 @@ pub fn audit_kernel_for_backend<B: IsaBackend>(
     Ok((stats, backend.streamk_default_ctas(sm_count)))
 }
 
-#[cfg(test)]
+#[cfg(all(
+    test,
+    feature = "nvidia-sm5x-sm6x",
+    feature = "nvidia-sm70",
+    feature = "nvidia-sm75",
+    feature = "nvidia-sm8x",
+    feature = "nvidia-sm89",
+    feature = "nvidia-sm120"
+))]
 mod tests {
     use super::*;
     use dyalith_core::ir_contract::{AsyncCopyMode, MmaFamily};

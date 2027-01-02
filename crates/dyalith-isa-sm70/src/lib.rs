@@ -10,6 +10,7 @@ pub mod ds4_turbo_sm70;
 pub mod exact_moe_sm70;
 pub mod exl3_sm70;
 pub mod fp8_sm70;
+pub mod frost_l2_sm70;
 pub mod fused_qwen_sm70;
 pub mod gemm_ns_sm70;
 pub mod gemm_sm70;

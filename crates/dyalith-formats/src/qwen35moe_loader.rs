@@ -27,6 +27,9 @@ use std::path::{Path, PathBuf};
 
 use dyalith_core::dtype::{bf16_to_f32, f16_to_f32, f32_to_bf16};
 use dyalith_core::json::{parse_json, JsonVal};
+use dyalith_core::sharding::{
+    can_shard_gqa_uneven, split_deltanet_uneven, split_ffn_uneven,
+};
 
 use crate::gguf::{
     dequant_ggml_row, pack_f32_rows_to_q8g32_f32, GgufBpeTokenizer, GgufSet,
@@ -793,27 +796,24 @@ impl Qwen35MoeArchConfig {
         self.ssm_inner_size + 2 * self.ssm_group_count * self.ssm_state_size
     }
 
-    /// Check whether Tensor Parallel degree `tp` evenly divides all sharded MoE, DeltaNet, and GQA dims.
+    /// Check whether Tensor Parallel degree `tp` supports exact (even or uneven 32-aligned) sharding.
     pub fn supports_tp(&self, tp: usize) -> bool {
         if tp == 0 {
             return false;
         }
-        if self.n_heads % tp != 0 {
+        if !can_shard_gqa_uneven(self.n_heads, self.n_kv_heads, tp) {
             return false;
         }
-        if !(self.n_kv_heads >= tp && self.n_kv_heads % tp == 0 || tp % self.n_kv_heads == 0) {
-            return false;
-        }
-        if self.expert_ffn_dim % tp != 0 || (self.expert_ffn_dim / tp) % 32 != 0 {
+        if self.expert_ffn_dim % 32 != 0 || self.expert_ffn_dim / 32 < tp {
             return false;
         }
         if self.has_shared_expert
-            && (self.shared_expert_ffn_dim % tp != 0 || (self.shared_expert_ffn_dim / tp) % 32 != 0)
+            && (self.shared_expert_ffn_dim % 32 != 0 || self.shared_expert_ffn_dim / 32 < tp)
         {
             return false;
         }
         if self.has_deltanet()
-            && (self.ssm_group_count % tp != 0 || self.ssm_time_step_rank % tp != 0)
+            && (self.ssm_group_count < tp || self.ssm_time_step_rank % self.ssm_group_count != 0)
         {
             return false;
         }
@@ -1205,9 +1205,8 @@ impl Qwen35MoeModelSource {
         let h_k = self.cfg.ssm_group_count;
         let h_v = self.cfg.ssm_time_step_rank;
         let ratio = h_v / h_k;
-        let h_k_loc = h_k / tp;
-        let k_start = rank * h_k_loc;
-        let mut out = Vec::with_capacity(h_v / tp);
+        let (k_start, h_k_loc, _, h_v_loc) = split_deltanet_uneven(h_k, h_v, rank, tp);
+        let mut out = Vec::with_capacity(h_v_loc);
         for rep in 0..ratio {
             for lk in 0..h_k_loc {
                 let gk = k_start + lk;
@@ -1226,8 +1225,8 @@ impl Qwen35MoeModelSource {
     pub fn deltanet_qkv_row_indices(&self, rank: usize, tp: usize) -> Vec<usize> {
         let s = self.cfg.ssm_state_size;
         let h_k = self.cfg.ssm_group_count;
-        let h_k_loc = h_k / tp;
-        let k_start = rank * h_k_loc;
+        let (k_start, h_k_loc, _, _) =
+            split_deltanet_uneven(h_k, self.cfg.ssm_time_step_rank, rank, tp);
         let q_base = 0usize;
         let k_base = h_k * s;
         let v_base = 2 * h_k * s;
@@ -1404,8 +1403,7 @@ impl Qwen35MoeModelSource {
         let n_exp = self.cfg.num_experts;
         let h = self.cfg.hidden_dim;
         let ff = self.cfg.expert_ffn_dim;
-        let ff_local = ff / tp;
-        let start = rank * ff_local;
+        let (start, ff_local) = split_ffn_uneven(ff, rank, tp);
         let end = start + ff_local;
 
         match &self.source {
@@ -2467,6 +2465,7 @@ mod tests {
         assert_eq!(src.cfg.layer_is_full, vec![false, false, false, true]);
         assert!(src.cfg.supports_tp(1));
         assert!(src.cfg.supports_tp(2));
+        assert!(src.cfg.supports_tp(3));
         assert!(src.cfg.supports_tp(4));
 
         // Verify TP=4 sharding of 3D gate_exps and down_exps reproduces TP=1 dot products exactly!
@@ -2519,6 +2518,33 @@ mod tests {
                 .map(|(a, b)| (a - b).abs())
                 .fold(0.0f32, f32::max);
             assert!(max_diff < 1e-5, "TP=4 MoE mismatch on expert {e}: {max_diff}");
+        }
+
+        // Verify uneven 32-aligned TP=3 sharding of 3D gate_exps and down_exps reproduces TP=1 exactly!
+        for e in [0usize, 3, 7] {
+            let g_ref = eval_q8_bank(&bank_g_tp1, e, &x);
+            let y_ref = eval_q8_bank(&bank_d_tp1, e, &g_ref);
+            let mut y_tp3 = vec![0.0f32; h];
+            let mut ff_sum = 0usize;
+            for rank in 0..3usize {
+                let bg = src.pack_expert_bank(0, "gate", rank, 3, true).unwrap();
+                let bd = src.pack_expert_bank(0, "down", rank, 3, true).unwrap();
+                assert_eq!(bg.n_rows, bd.k_dim);
+                assert_eq!(bg.n_rows % 32, 0);
+                ff_sum += bg.n_rows as usize;
+                let g_loc = eval_q8_bank(&bg, e, &x);
+                let y_loc = eval_q8_bank(&bd, e, &g_loc);
+                for j in 0..h {
+                    y_tp3[j] += y_loc[j];
+                }
+            }
+            assert_eq!(ff_sum, src.cfg.expert_ffn_dim);
+            let max_diff = y_ref
+                .iter()
+                .zip(&y_tp3)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(max_diff < 1e-5, "TP=3 uneven MoE mismatch on expert {e}: {max_diff}");
         }
 
         // Verify PLE n-gram hash + shard-2 lookup

@@ -21,6 +21,7 @@ use std::thread::JoinHandle;
 use std::time::Instant;
 
 use dyalith_config::maya_config::SamplingParams;
+use dyalith_core::sharding::{split_ffn_uneven, split_gqa_uneven};
 use dyalith_kv::kv_policy::{
     resolve_embd_mmap_policy, resolve_kv_cache_mode, CompressedKvLayerStore, EmbdMmapMode,
     KvCacheMode, ResolvedKvPlan,
@@ -53,7 +54,7 @@ use dyalith_isa_sm70::sealkv_sm70::{
 use dyalith_runtime::multi_volta::{AllReduceHub, SpinBarrier};
 use dyalith_sampling::sampling::{build_target_distribution, sample_from_sparse_dist, Rng64};
 
-use crate::qwen35_engine::{gqa_kv_shard_spec, vocab_shard_range};
+use crate::qwen35_engine::vocab_shard_range;
 
 const AR_RING_SLOTS: usize = 8;
 const MAX_OPS_PER_CHUNK: usize = 900;
@@ -614,9 +615,11 @@ impl RankWorker {
             None
         };
 
-        let n_heads_local = cfg.n_heads / tp;
-        let (kv_head_start, n_kv_local, gqa_ratio_local) =
-            gqa_kv_shard_spec(cfg.n_heads, cfg.n_kv_heads, rank, tp);
+        let gqa_shard = split_gqa_uneven(cfg.n_heads, cfg.n_kv_heads, rank, tp);
+        let n_heads_local = gqa_shard.q_count;
+        let kv_head_start = gqa_shard.kv_start;
+        let n_kv_local = gqa_shard.kv_count;
+        let gqa_ratio_local = gqa_shard.gqa_ratio;
         let fallback_vram = dev.card.fb_mib.saturating_mul(1024 * 1024);
         let (total_vram, free_vram) = dev
             .query_vram_bytes()
@@ -693,7 +696,7 @@ impl RankWorker {
 
         let q_local = n_heads_local * cfg.head_dim;
         let kv_local = n_kv_local * cfg.head_dim;
-        let inter_local = cfg.inter_dim / tp;
+        let (ffn_start, inter_local) = split_ffn_uneven(cfg.inter_dim, rank, tp);
         let (v_start, v_end) = vocab_shard_range(cfg.vocab_size, rank, tp);
         let vocab_local = v_end - v_start;
 
@@ -787,11 +790,10 @@ impl RankWorker {
             w_ffn_down: MatOff,
         }
 
-        let q_row_start = rank * q_local;
+        let q_row_start = gqa_shard.q_start * cfg.head_dim;
         let q_row_end = q_row_start + q_local;
         let kv_row_start = kv_head_start * cfg.head_dim;
         let kv_row_end = kv_row_start + kv_local;
-        let ffn_start = rank * inter_local;
         let ffn_end = ffn_start + inter_local;
 
         let total_cpus = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(8);

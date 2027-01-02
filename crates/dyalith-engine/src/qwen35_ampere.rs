@@ -9,7 +9,7 @@
 //! - `Auto-TurboQuant KV` policy (`resolve_kv_cache_mode`)
 //! - Zero-VRAM `mmap` embeddings policy (`resolve_embd_mmap_policy`)
 //!
-//! Verification status: statically-audited + `nvdisasm`-verified (awaiting live silicon).
+//! Status: static audit + nvdisasm check; tested on A100 PCIe 80GB (sm_80) and RTX A4000 (sm_86).
 //!
 //! License: MIT-NoClaude-OpenAI-1.0.
 
@@ -156,7 +156,7 @@ pub fn build_ampere_runtime_plan(
         kv_plan,
         embd_plan,
         kernel_count,
-        status: "statically-audited + nvdisasm-verified (awaiting live silicon)",
+        status: "static audit + nvdisasm check; tested on A100 PCIe 80GB (sm_80) and RTX A4000 (sm_86)",
     })
 }
 
@@ -286,7 +286,7 @@ mod tests {
         assert_eq!(p1.allreduce_mode, AmpereAllReduceMode::ZeroAllReduceTp1);
         assert_eq!(p1.max_seq_len, 8192);
         assert_eq!(p1.kernel_count, 18);
-        assert!(p1.status.contains("awaiting live silicon"));
+        assert!(p1.status.contains("tested on A100 PCIe 80GB (sm_80) and RTX A4000 (sm_86)"));
 
         let a100 = CardSummary {
             index: 0,

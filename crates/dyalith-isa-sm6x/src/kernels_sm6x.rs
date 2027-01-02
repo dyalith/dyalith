@@ -2799,6 +2799,8 @@ pub fn all_sm61_kernels() -> Vec<GeneratedKernelSm6x> {
         emit_argmax_stage1_sm6x(t),
         emit_argmax_stage2_sm6x(t),
         crate::exl3_sm61::emit_exl3_gemv_idp4a_sm61(),
+        crate::frost_l2_sm61::emit_gemv_frost_f32_sm61(),
+        crate::frost_l2_sm61::emit_gemv_int8_splitk_sm61(),
     ]
 }
 

@@ -1,10 +1,11 @@
 //! Ada Lovelace (`sm_89`: RTX 4090 / 4080 / 4070 / 4060, L40S, L4, RTX 6000 Ada)
 //! static SASS audit CLI (`--audit-sass-sm89`) and live-silicon verifier (`--verify-ada`).
 //!
-//! Current status: statically-audited + nvdisasm-verified (awaiting live silicon).
+//! Current status: static audit + nvdisasm check; tested on NVIDIA L4 (sm_89).
 //! License: MIT-NoClaude-OpenAI-1.0. Zero external crates, zero runtime CUDA.
 
 use std::collections::HashMap;
+use std::time::Instant;
 
 use dyalith_core::ir_contract::IsaBackend;
 use dyalith_engine::qwen35_ada::{build_ada_runtime_plan, ADA_VERIFICATION_STATUS};
@@ -16,7 +17,7 @@ use dyalith_isa_sm89::sass_sm89::GeneratedKernelSm89;
 use dyalith_kv::kv_policy::{EmbdMmapMode, KvCacheMode};
 use dyalith_runtime::arch_dispatch::select_ada_allreduce_mode;
 
-/// Run static audit over all 26 pure-Rust Ada Lovelace `sm_89` kernels (`--audit-sass-sm89`).
+/// Run static audit over all pure-Rust Ada Lovelace `sm_89` kernels (`--audit-sass-sm89`).
 pub fn run_audit_sass_sm89_cli() -> Result<(), String> {
     let kernels = all_sm89_kernels();
     println!(
@@ -339,7 +340,48 @@ pub fn run_verify_ada(gpu: Option<usize>) -> Result<(), String> {
         println!("  [PASS] vec_add_f32_sm89 ({n}/{n} elements exact)");
     }
 
-    // 3. Tensor Core smokes: FP8 QMMA (E4M3 / E5M2), BF16 HMMA, INT8 IMMA
+    // 3. Async copy (cp.async / LDGSTS.E.BYPASS.128) — isolates LDGSTS+LDGDEPBAR+DEPBAR.LE+LDS+STG
+    {
+        let k = &kmap["cp_async_copy_sm89"];
+        let n_vec4: u32 = 32;
+        let bytes = (n_vec4 as usize) * 16;
+        let src_id = dev.alloc_vram(4096)?;
+        let dst_id = dev.alloc_vram(4096)?;
+        let stg_id = dev.alloc_sysmem(4096)?;
+        let (src_va, dst_va, stg_va) = (
+            dev.buf(src_id).gpu_va,
+            dev.buf(dst_id).gpu_va,
+            dev.buf(stg_id).gpu_va,
+        );
+        let src_data: Vec<u8> = (0..bytes).map(|i| ((i * 37 + 11) & 0xFF) as u8).collect();
+        dev.buf_mut(stg_id).as_mut_slice()[..bytes].copy_from_slice(&src_data);
+        dev.dma_copy(src_va, stg_va, bytes)?;
+        dev.buf_mut(stg_id).as_mut_slice()[..bytes].fill(0);
+        dev.dma_copy(dst_va, stg_va, bytes)?;
+        let mut params = [0u8; 20];
+        params[0..8].copy_from_slice(&src_va.to_le_bytes());
+        params[8..16].copy_from_slice(&dst_va.to_le_bytes());
+        params[16..20].copy_from_slice(&n_vec4.to_le_bytes());
+        dev.launch_compute(
+            k.va,
+            None,
+            k.regs,
+            k.barriers,
+            k.smem_bytes,
+            0,
+            (1, 1, 1),
+            (k.block_x, 1, 1),
+            &params,
+            1,
+        )?;
+        dev.dma_copy(stg_va, dst_va, bytes)?;
+        if &dev.buf(stg_id).as_slice()[..bytes] != src_data.as_slice() {
+            return Err("cp_async_copy_sm89 byte mismatch".into());
+        }
+        println!("  [PASS] cp_async_copy_sm89 LDGSTS.E.BYPASS.128 ({bytes}/{bytes} bytes exact)");
+    }
+
+    // 4. Tensor Core smokes: all 4 FP8 QMMA variants, FP16 HMMA, BF16 HMMA, INT8 IMMA
     // E4M3 1.0 = 0x38, E5M2 1.0 = 0x3C, INT8 1 = 0x01
     run_tc_smoke_128(
         &mut dev,
@@ -359,9 +401,30 @@ pub fn run_verify_ada(gpu: Option<usize>) -> Result<(), String> {
         None,
         "fp8_qmma_16832_e5m2_sm89",
     )?;
-    // BF16 1.0 = 0x3F80 (little-endian: 0x80, 0x3F)
-    {
-        let k = &kmap["bf16_hmma_16816_sm89"];
+    run_tc_smoke_128(
+        &mut dev,
+        &kmap["fp8_qmma_16832_e4m3_e5m2_sm89"],
+        0x38,
+        0x3C,
+        Some(32.0),
+        None,
+        "fp8_qmma_16832_e4m3_e5m2_sm89",
+    )?;
+    run_tc_smoke_128(
+        &mut dev,
+        &kmap["fp8_qmma_16832_e5m2_e4m3_sm89"],
+        0x3C,
+        0x38,
+        Some(32.0),
+        None,
+        "fp8_qmma_16832_e5m2_e4m3_sm89",
+    )?;
+    // FP16 1.0 = 0x3C00, BF16 1.0 = 0x3F80
+    for (kname, one_bits) in [
+        ("hmma_16816_f32_sm89", 0x3C00u16),
+        ("bf16_hmma_16816_sm89", 0x3F80u16),
+    ] {
+        let k = &kmap[kname];
         let a_id = dev.alloc_vram(4096)?;
         let b_id = dev.alloc_vram(4096)?;
         let d_id = dev.alloc_vram(4096)?;
@@ -373,10 +436,12 @@ pub fn run_verify_ada(gpu: Option<usize>) -> Result<(), String> {
             dev.buf(stg_id).gpu_va,
         );
         for chunk in dev.buf_mut(stg_id).as_mut_slice()[..512].chunks_exact_mut(2) {
-            chunk.copy_from_slice(&0x3F80u16.to_le_bytes());
+            chunk.copy_from_slice(&one_bits.to_le_bytes());
         }
         dev.dma_copy(a_va, stg_va, 512)?;
         dev.dma_copy(b_va, stg_va, 256)?;
+        dev.buf_mut(stg_id).as_mut_slice()[..512].fill(0);
+        dev.dma_copy(d_va, stg_va, 512)?;
         let mut params = [0u8; 24];
         params[0..8].copy_from_slice(&a_va.to_le_bytes());
         params[8..16].copy_from_slice(&b_va.to_le_bytes());
@@ -398,10 +463,10 @@ pub fn run_verify_ada(gpu: Option<usize>) -> Result<(), String> {
         for i in 0..128 {
             let v = f32::from_le_bytes(out[i * 4..i * 4 + 4].try_into().unwrap());
             if !v.is_finite() || (v - 16.0).abs() > 0.05 {
-                return Err(format!("bf16_hmma_16816_sm89 mismatch at [{i}]: got {v}, expected 16.0"));
+                return Err(format!("{kname} mismatch at [{i}]: got {v}, expected 16.0"));
             }
         }
-        println!("  [PASS] bf16_hmma_16816_sm89 (128/128 outputs exact)");
+        println!("  [PASS] {kname} (128/128 outputs exact)");
     }
     run_tc_smoke_128(
         &mut dev,
@@ -412,6 +477,36 @@ pub fn run_verify_ada(gpu: Option<usize>) -> Result<(), String> {
         Some(32),
         "imma_16832_s8_sm89",
     )?;
+
+    // 5. 16 MiB PCIe DMA bandwidth & bit-exact VRAM roundtrip check
+    let dma_bytes = 16 * 1024 * 1024usize;
+    let h_src = dev.alloc_sysmem(dma_bytes)?;
+    let d_buf = dev.alloc_vram(dma_bytes)?;
+    let h_dst = dev.alloc_sysmem(dma_bytes)?;
+    for (i, chunk) in dev.buf_mut(h_src).as_mut_slice().chunks_exact_mut(4).enumerate() {
+        let v = (i as u32).wrapping_mul(0x9E37_79B1) ^ 0xA5A5_5A5A;
+        chunk.copy_from_slice(&v.to_le_bytes());
+    }
+    let (hs_va, db_va, hd_va) = (dev.buf(h_src).gpu_va, dev.buf(d_buf).gpu_va, dev.buf(h_dst).gpu_va);
+    dev.dma_copy(db_va, hs_va, dma_bytes)?;
+    dev.dma_copy(hd_va, db_va, dma_bytes)?;
+    if dev.buf(h_src).as_slice() != dev.buf(h_dst).as_slice() {
+        return Err("16 MiB DMA roundtrip mismatch".into());
+    }
+    let iters = 8usize;
+    let t_h2d = Instant::now();
+    for _ in 0..iters {
+        dev.dma_copy(db_va, hs_va, dma_bytes)?;
+    }
+    let h2d_gbs = (dma_bytes as f64 * iters as f64) / t_h2d.elapsed().as_secs_f64() / 1e9;
+    let t_d2h = Instant::now();
+    for _ in 0..iters {
+        dev.dma_copy(hd_va, db_va, dma_bytes)?;
+    }
+    let d2h_gbs = (dma_bytes as f64 * iters as f64) / t_d2h.elapsed().as_secs_f64() / 1e9;
+    println!(
+        "  [PASS] DMA (0x{dm_cls:04X}) 16 MiB H2D={h2d_gbs:.2} GB/s | D2H={d2h_gbs:.2} GB/s | bit-exact=true"
+    );
 
     println!("[PASS] Ada Lovelace (sm_89) live verification passed on /dev/nvidia{}!", dev.card.minor);
     Ok(())

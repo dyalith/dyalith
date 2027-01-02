@@ -34,8 +34,8 @@ use dyalith_spec::mtp_draft::PrunedDraftVocab;
 use dyalith_spec::zero_entropy_spec::MarginProtection;
 
 use super::constants::{
-    DSPARK_BLOCK, DSPARK_EXPERTS, EXACT_MOE_MAX_M, GATE_SEM_SYSMEM_OFF, HIDDEN_DIM, MOE_INTER,
-    N_ROUTED_EXPERTS, PF_MAX_C, VOCAB_SIZE,
+    ds4_vocab_shard, DSPARK_BLOCK, DSPARK_EXPERTS, EXACT_MOE_MAX_M, GATE_SEM_SYSMEM_OFF,
+    HIDDEN_DIM, MOE_INTER, N_ROUTED_EXPERTS, PF_MAX_C, VOCAB_SIZE,
 };
 use super::planners::resolve_effective_pf_max_c;
 use super::scratch::{PrefillBufGpu, ScratchGpu, TqShardedIndexGpu};
@@ -844,7 +844,7 @@ impl RankCtx {
             dspark_q2,
         );
         let mut arena = VramArena::new(&mut dev, arena_bytes)?;
-        let sc = ScratchGpu::allocate(&mut arena, &mut dev, stg_id, tp, max_seq, yarn_factor, exact_moe)?;
+        let sc = ScratchGpu::allocate(&mut arena, &mut dev, stg_id, rank, tp, max_seq, yarn_factor, exact_moe)?;
 
         let t_dense = Instant::now();
         let mut layers = Vec::with_capacity(num_layers);
@@ -877,8 +877,8 @@ impl RankCtx {
         weights.prefetch("head.weight");
         let final_norm_b = load_bf16_rows(weights, "norm.weight", 0, 1, HIDDEN_DIM, &cpu_pool, rank)?;
         let final_norm = alloc_up(&mut arena, &mut dev, stg_id, &final_norm_b)?;
-        let v_loc = VOCAB_SIZE / tp;
-        let head_b = load_bf16_rows(weights, "head.weight", rank * v_loc, v_loc, HIDDEN_DIM, &cpu_pool, rank)?;
+        let (v_start, v_loc) = ds4_vocab_shard(rank, tp);
+        let head_b = load_bf16_rows(weights, "head.weight", v_start, v_loc, HIDDEN_DIM, &cpu_pool, rank)?;
         let head_w = alloc_up(&mut arena, &mut dev, stg_id, &head_b)?;
 
         let dspark = if load_dspark && num_layers == NUM_BACKBONE_LAYERS {
@@ -888,9 +888,9 @@ impl RankCtx {
             }
             let ds = load_dspark_mtp(&mut arena, &mut dev, stg_id, weights, rank, tp, &hub, &cpu_pool)?;
             if rank == 0 {
-                let s0 = ds.hot_loc[0] * tp;
-                let s1 = ds.hot_loc[1] * tp;
-                let s2 = ds.hot_loc[2] * tp;
+                let s0 = if is_iq2 { DSPARK_EXPERTS } else { (ds.hot_loc[0] * tp).min(DSPARK_EXPERTS) };
+                let s1 = if is_iq2 { DSPARK_EXPERTS } else { (ds.hot_loc[1] * tp).min(DSPARK_EXPERTS) };
+                let s2 = if is_iq2 { DSPARK_EXPERTS } else { (ds.hot_loc[2] * tp).min(DSPARK_EXPERTS) };
                 let hot_tot = s0 + s1 + s2;
                 let cold_tot = DSPARK_EXPERTS * NUM_MTP_LAYERS - hot_tot;
                 let fmt_lbl = if is_iq2 { "IQ2_XXS" } else if ds.use_q2 { "Q2 2.5bpw" } else { "MXFP4 4.25bpw" };

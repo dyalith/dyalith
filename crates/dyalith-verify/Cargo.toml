@@ -10,22 +10,39 @@ description = "Dyalith silicon verification suites and benchmark runners"
 [dependencies]
 dyalith-core.workspace = true
 dyalith-spec.workspace = true
-dyalith-hal-nvrm.workspace = true
+dyalith-hal-nvrm = { workspace = true, optional = true }
+dyalith-hal-amdkfd = { workspace = true, optional = true }
 dyalith-formats.workspace = true
-dyalith-isa-sm6x.workspace = true
-dyalith-isa-sm70.workspace = true
-dyalith-isa-sm75.workspace = true
-dyalith-isa-sm8x.workspace = true
-dyalith-isa-sm89.workspace = true
-dyalith-isa-sm120.workspace = true
+dyalith-isa-sm6x = { workspace = true, optional = true }
+dyalith-isa-sm70 = { workspace = true, optional = true }
+dyalith-isa-sm75 = { workspace = true, optional = true }
+dyalith-isa-sm8x = { workspace = true, optional = true }
+dyalith-isa-sm89 = { workspace = true, optional = true }
+dyalith-isa-sm120 = { workspace = true, optional = true }
+dyalith-isa-vega-rdna2 = { workspace = true, optional = true }
+dyalith-isa-cdna = { workspace = true, optional = true }
+dyalith-isa-rdna = { workspace = true, optional = true }
 dyalith-config.workspace = true
 dyalith-exact-moe.workspace = true
 dyalith-cpu.workspace = true
-dyalith-kv.workspace = true
+dyalith-kv = { workspace = true, optional = true }
 dyalith-brain.workspace = true
 dyalith-tokenizer.workspace = true
 dyalith-sampling.workspace = true
 dyalith-shield.workspace = true
-dyalith-runtime.workspace = true
-dyalith-engine.workspace = true
-dyalith-server.workspace = true
+dyalith-runtime = { path = "../dyalith-runtime", default-features = false, optional = true }
+dyalith-engine = { path = "../dyalith-engine", default-features = false, optional = true }
+dyalith-server = { path = "../dyalith-server", default-features = false, optional = true }
+
+[features]
+default = ["all"]
+all = ["nvidia-sm5x-sm6x", "nvidia-sm70", "nvidia-sm75", "nvidia-sm8x", "nvidia-sm89", "nvidia-sm120", "amd-cdna", "amd-vega-rdna2", "amd-rdna"]
+nvidia-sm5x-sm6x = ["dep:dyalith-hal-nvrm", "dep:dyalith-isa-sm6x", "dep:dyalith-kv", "dep:dyalith-runtime", "dep:dyalith-engine", "dyalith-runtime?/nvidia-sm5x-sm6x", "dyalith-engine?/nvidia-sm5x-sm6x"]
+nvidia-sm70 = ["dep:dyalith-hal-nvrm", "dep:dyalith-isa-sm70", "dep:dyalith-kv", "dep:dyalith-runtime", "dep:dyalith-engine", "dep:dyalith-server", "dyalith-runtime?/nvidia-sm70", "dyalith-engine?/nvidia-sm70", "dyalith-server?/nvidia-sm70"]
+nvidia-sm75 = ["dep:dyalith-hal-nvrm", "dep:dyalith-isa-sm75", "dep:dyalith-kv", "dep:dyalith-runtime", "dep:dyalith-engine", "dyalith-runtime?/nvidia-sm75", "dyalith-engine?/nvidia-sm75"]
+nvidia-sm8x = ["dep:dyalith-hal-nvrm", "dep:dyalith-isa-sm8x", "dep:dyalith-kv", "dep:dyalith-runtime", "dep:dyalith-engine", "dyalith-runtime?/nvidia-sm8x", "dyalith-engine?/nvidia-sm8x"]
+nvidia-sm89 = ["dep:dyalith-hal-nvrm", "dep:dyalith-isa-sm89", "dep:dyalith-kv", "dep:dyalith-runtime", "dep:dyalith-engine", "dyalith-runtime?/nvidia-sm89", "dyalith-engine?/nvidia-sm89"]
+nvidia-sm120 = ["dep:dyalith-hal-nvrm", "dep:dyalith-isa-sm120", "dep:dyalith-kv", "dep:dyalith-runtime", "dep:dyalith-engine", "dyalith-runtime?/nvidia-sm120", "dyalith-engine?/nvidia-sm120"]
+amd-cdna = ["dep:dyalith-hal-amdkfd", "dep:dyalith-isa-cdna"]
+amd-vega-rdna2 = ["dep:dyalith-hal-amdkfd", "dep:dyalith-isa-vega-rdna2"]
+amd-rdna = ["dep:dyalith-hal-amdkfd", "dep:dyalith-isa-rdna"]

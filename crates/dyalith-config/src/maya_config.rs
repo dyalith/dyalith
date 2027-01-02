@@ -13,6 +13,7 @@ use dyalith_spec::kv_layout::{
 };
 use dyalith_spec::expert_layout::{EXP_S1_BYTES, EXP_S2_BYTES, EXP_W1_BYTES, EXP_W2_BYTES};
 use dyalith_core::json::{parse_json, JsonVal};
+use dyalith_core::sharding::split_blocks_max;
 
 /// Native trained context window of `DeepSeek-V4.1-Flash-1214` (`config.json: max_position_embeddings`).
 /// Higher values (`>1M`, e.g., `2M`, `4M`) are explicitly allowed with dynamic YaRN RoPE scaling!
@@ -36,6 +37,10 @@ pub fn is_maya_iq2_dir(model_dir: &str) -> bool {
 
 pub use dyalith_core::json::json_quote;
 pub use dyalith_spec::kv_layout::{EmbdMmapMode, KvCacheMode, KvFormat, KvMode};
+pub use crate::residency_planner::{
+    ResidencyStrategy, DEFAULT_PIPE_PREFILL_BUF_MIB, DEFAULT_PIPE_PREFILL_CHUNKS,
+    DEFAULT_PIPE_PREFILL_MIN_TOKENS,
+};
 
 /// Default local directory for `.brain` containers (`$HOME/.local/share/volta-tc-nocuda/brains`).
 pub fn default_brain_dir() -> String {
@@ -705,6 +710,16 @@ pub struct MayaConfig {
     pub prompt_lookup: bool,
     pub prefill_chunk: usize,
     pub fast_prefill: bool,
+    /// Optional residency strategy override (`None` = auto iron rule: TP / layer-split / hybrid-cpu-moe).
+    pub residency_strategy: Option<ResidencyStrategy>,
+    /// Fixed per-GPU pipe buffer in MiB for non-NVLink PCIe pipelined prefill (default `32` MiB; `0` disables).
+    pub pipe_prefill_buf_mib: usize,
+    /// Relay ring chunk count for non-NVLink PCIe pipelined prefill (default `8`).
+    pub pipe_prefill_chunks: usize,
+    /// Minimum prompt token count auto-activating non-NVLink PCIe pipelined prefill (default `4096`).
+    pub pipe_prefill_min_tokens: usize,
+    /// Optional CPU MoE thread override (`None` = auto DDR memory-channel cap without SMT).
+    pub cpu_moe_threads: Option<usize>,
     pub candidate_mult: usize,
     /// Opt-in monotonic recency tie-breaker for `1M–10M` DSA indexing (`0.0` default = strict 0-LSB bypass!).
     pub dsa_recency_eps: f32,
@@ -781,6 +796,11 @@ impl Default for MayaConfig {
             prompt_lookup: true,
             prefill_chunk: 64,
             fast_prefill: true,
+            residency_strategy: None,
+            pipe_prefill_buf_mib: DEFAULT_PIPE_PREFILL_BUF_MIB,
+            pipe_prefill_chunks: DEFAULT_PIPE_PREFILL_CHUNKS,
+            pipe_prefill_min_tokens: DEFAULT_PIPE_PREFILL_MIN_TOKENS,
+            cpu_moe_threads: None,
             candidate_mult: 1,
             dsa_recency_eps: 0.0,
             dsa_head_filter: 0,
@@ -834,8 +854,8 @@ impl MayaConfig {
     }
 
     pub fn validate(&self) -> Result<(), String> {
-        if !matches!(self.gpus.len(), 1 | 2 | 4) {
-            return Err(format!("TP must be 1, 2, or 4 GPUs (got {:?})", self.gpus));
+        if !matches!(self.gpus.len(), 1 | 2 | 3 | 4) {
+            return Err(format!("TP must be 1, 2, 3, or 4 GPUs (got {:?})", self.gpus));
         }
         if self.num_layers == 0 || self.num_layers > 40 {
             return Err(format!("num_layers must be 1..=40 (got {})", self.num_layers));
@@ -866,6 +886,24 @@ impl MayaConfig {
         }
         if self.prefill_chunk == 0 {
             return Err("prefill_chunk must be >= 1".to_string());
+        }
+        if self.pipe_prefill_buf_mib > 512 {
+            return Err(format!(
+                "pipe_prefill_buf_mib must be 0..=512 (got {})",
+                self.pipe_prefill_buf_mib
+            ));
+        }
+        if self.pipe_prefill_chunks == 0 || self.pipe_prefill_chunks > 64 {
+            return Err(format!(
+                "pipe_prefill_chunks must be 1..=64 (got {})",
+                self.pipe_prefill_chunks
+            ));
+        }
+        if self.pipe_prefill_min_tokens == 0 {
+            return Err("pipe_prefill_min_tokens must be >= 1".to_string());
+        }
+        if self.cpu_moe_threads == Some(0) {
+            return Err("cpu_moe_threads must be >= 1".to_string());
         }
         if !(0.0..=1.0).contains(&self.dspark_conf) {
             return Err(format!("dspark_conf must be in 0.0..=1.0 (got {})", self.dspark_conf));
@@ -1114,6 +1152,24 @@ impl MayaConfig {
         if let Some(b) = val.get("fast_prefill").and_then(|x| x.as_bool()) {
             self.fast_prefill = b;
         }
+        if let Some(v) = val.get("residency_strategy") {
+            match v.as_str() {
+                Some(s) => self.residency_strategy = ResidencyStrategy::parse_optional(s)?,
+                None => self.residency_strategy = None,
+            }
+        }
+        if let Some(v) = val.get("pipe_prefill_buf_mib").and_then(|x| x.as_u64()) {
+            self.pipe_prefill_buf_mib = v as usize;
+        }
+        if let Some(v) = val.get("pipe_prefill_chunks").and_then(|x| x.as_u64()) {
+            self.pipe_prefill_chunks = v as usize;
+        }
+        if let Some(v) = val.get("pipe_prefill_min_tokens").and_then(|x| x.as_u64()) {
+            self.pipe_prefill_min_tokens = v as usize;
+        }
+        if let Some(v) = val.get("cpu_moe_threads") {
+            self.cpu_moe_threads = v.as_u64().map(|n| n as usize);
+        }
         if let Some(v) = val.get("candidate_mult").and_then(|x| x.as_u64()) {
             self.candidate_mult = (v as usize).clamp(1, 8);
         }
@@ -1250,6 +1306,11 @@ impl MayaConfig {
                 "  \"prompt_lookup\": {},\n",
                 "  \"prefill_chunk\": {},\n",
                 "  \"fast_prefill\": {},\n",
+                "  \"residency_strategy\": {},\n",
+                "  \"pipe_prefill_buf_mib\": {},\n",
+                "  \"pipe_prefill_chunks\": {},\n",
+                "  \"pipe_prefill_min_tokens\": {},\n",
+                "  \"cpu_moe_threads\": {},\n",
                 "  \"candidate_mult\": {},\n",
                 "  \"dsa_recency_eps\": {:.6},\n",
                 "  \"dsa_head_filter\": {},\n",
@@ -1333,6 +1394,15 @@ impl MayaConfig {
             self.prompt_lookup,
             self.prefill_chunk,
             self.fast_prefill,
+            self.residency_strategy
+                .map(|s| json_quote(s.as_str()))
+                .unwrap_or_else(|| "null".to_string()),
+            self.pipe_prefill_buf_mib,
+            self.pipe_prefill_chunks,
+            self.pipe_prefill_min_tokens,
+            self.cpu_moe_threads
+                .map(|n| n.to_string())
+                .unwrap_or_else(|| "null".to_string()),
             self.candidate_mult,
             self.dsa_recency_eps,
             self.dsa_head_filter,
@@ -1548,6 +1618,39 @@ pub fn parse_maya_cli_two_pass(
             }
             "--fast-prefill" => maya.fast_prefill = true,
             "--no-fast-prefill" => maya.fast_prefill = false,
+            "--residency-strategy" => {
+                let v = take_val(args, &mut i, inline_val, "--residency-strategy")?;
+                maya.residency_strategy = ResidencyStrategy::parse_optional(&v)?;
+            }
+            "--pipe-prefill-buf-mib" => {
+                let v = take_val(args, &mut i, inline_val, "--pipe-prefill-buf-mib")?;
+                maya.pipe_prefill_buf_mib = v
+                    .parse()
+                    .map_err(|_| format!("invalid --pipe-prefill-buf-mib '{v}'"))?;
+            }
+            "--pipe-prefill-chunks" => {
+                let v = take_val(args, &mut i, inline_val, "--pipe-prefill-chunks")?;
+                maya.pipe_prefill_chunks = v
+                    .parse()
+                    .map_err(|_| format!("invalid --pipe-prefill-chunks '{v}'"))?;
+            }
+            "--pipe-prefill-min-tokens" => {
+                let v = take_val(args, &mut i, inline_val, "--pipe-prefill-min-tokens")?;
+                maya.pipe_prefill_min_tokens = v
+                    .parse()
+                    .map_err(|_| format!("invalid --pipe-prefill-min-tokens '{v}'"))?;
+            }
+            "--cpu-moe-threads" => {
+                let v = take_val(args, &mut i, inline_val, "--cpu-moe-threads")?;
+                maya.cpu_moe_threads = if v.trim().eq_ignore_ascii_case("auto") {
+                    None
+                } else {
+                    Some(
+                        v.parse()
+                            .map_err(|_| format!("invalid --cpu-moe-threads '{v}'"))?,
+                    )
+                };
+            }
             "--candidate-mult" => {
                 let v = take_val(args, &mut i, inline_val, "--candidate-mult")?;
                 maya.candidate_mult = v.parse::<usize>().map_err(|_| format!("invalid --candidate-mult '{v}'"))?.clamp(1, 8);
@@ -1823,18 +1926,40 @@ pub fn static_arena_exact_bytes(
     let tp_safe = tp.max(1);
     let mib = 1024usize * 1024;
 
+    let g_max = if 8 % tp_safe == 0 { 8 / tp_safe } else { split_blocks_max(8, 1, tp_safe) };
+    let ih_max = if 32 % tp_safe == 0 { 32 / tp_safe } else { split_blocks_max(32, 1, tp_safe) };
+    let sh_max = if 2304 % tp_safe == 0 { 2304 / tp_safe } else { split_blocks_max(2304, 64, tp_safe) };
+    let v_max = if 129_280 % tp_safe == 0 {
+        129_280 / tp_safe
+    } else {
+        split_blocks_max(129_280, 64, tp_safe)
+    };
+    let eng_max = if 25_600 % tp_safe == 0 {
+        25_600 / tp_safe
+    } else {
+        split_blocks_max(25_600, 64, tp_safe)
+    };
+
     // 1. Backbone dense layers (all 6 trunk matrices `wq_b/wo_a/wo_b/sh_w1/sh_w3/sh_w2` + `wq_a/wkv/engram/indexer`
     //    are native blockwise `FP8 E4M3FN + ue8m0 32x32`; `gate_w`, `compressor`, `hc_*_fn` are BF16/F32).
     //    Verified against live `z8` PR #32 telemetry (`40L + ScratchGpu(rope=262K) = 2,550 MiB` actual!).
     let rep_layer_b = 15_500_000usize; // wq_a + wkv + gate_w + hc_attn/ffn_fn + norms (~14.78 MiB)
-    let sh_layer_b = 156_000_000usize / tp_safe; // wq_b + wo_a + wo_b + sh13 + sh2 + scales (~37.19 MiB @ TP=4)
+    let sh_layer_b = if 8 % tp_safe == 0 && 2304 % tp_safe == 0 {
+        156_000_000usize / tp_safe // wq_b + wo_a + wo_b + sh13 + sh2 + scales (~37.19 MiB @ TP=4)
+    } else {
+        (112_000_000usize * g_max) / 8 + (44_000_000usize * sh_max) / 2304
+    };
     let special_b = if num_layers >= 20 { 38 * mib } else { 10 * mib } // compressor (35 MiB)
-        + (56 * mib) / tp_safe // indexer (~14 MiB @ TP=4)
-        + if num_layers >= 15 { (320 * mib) / tp_safe } else { 0 }; // engram (~80 MiB @ TP=4)
+        + if 32 % tp_safe == 0 { (56 * mib) / tp_safe } else { (56 * mib * ih_max) / 32 } // indexer (~14 MiB @ TP=4)
+        + if num_layers >= 15 {
+            if 25_600 % tp_safe == 0 { (320 * mib) / tp_safe } else { (320 * mib * eng_max) / 25_600 }
+        } else {
+            0
+        }; // engram (~80 MiB @ TP=4)
     let backbone_b = num_layers * (rep_layer_b + sh_layer_b) + special_b;
 
     // 2. Final norm + exact BF16 LM head (`129,280 / tp * 5120 * 2 B` = `315.6 MiB` @ TP=4).
-    let head_b = ((129_280 / tp_safe) * 5120 * 2) + 64 * 1024;
+    let head_b = (v_max * 5120 * 2) + 64 * 1024;
 
     // 3. `ScratchGpu` exact footprint (`RoPE` capped at `ROPE_COS_SIN_GPU_CAP = 65,536` = `32 MiB`,
     //    fixed buffers `~96 MiB`, TP-scaled buffers `~252 MiB / tp`, exact MoE scratch `32 MiB`).
@@ -1842,14 +1967,19 @@ pub fn static_arena_exact_bytes(
     let rope_b = rope_cap * 64 * 4 * 2;
     let scratch_b = rope_b
         + 96 * mib
-        + (252 * mib) / tp_safe
+        + if 8 % tp_safe == 0 { (252 * mib) / tp_safe } else { (252 * mib * g_max) / 8 }
         + if exact_moe { 32 * mib } else { 0 };
 
     // 4. `DSpark` (`mtp.0..2`) dense weights (`main_proj + markov_head + 3x mtp dense` = `~232 MiB` @ TP=4)
     //    + asymmetric `[L40, L41, L42]` hot VRAM experts (`Q2` 10.55 MiB, `IQ2` ~3.7 MiB, or `MXFP4` 17.93 MiB).
     let dspark_b = if use_dspark && num_layers == 40 {
-        let dense_b = 114 * mib + (496 * mib) / tp_safe; // ~238 MiB @ TP=4 (actual ~232 MiB)
-        let local_experts: usize = dspark_sched.iter().map(|&n| n / tp_safe).sum();
+        let dense_b = 114 * mib
+            + if 8 % tp_safe == 0 { (496 * mib) / tp_safe } else { (496 * mib * g_max) / 8 }; // ~238 MiB @ TP=4 (actual ~232 MiB)
+        let local_experts: usize = if is_iq2 && 128 % tp_safe != 0 {
+            3 * split_blocks_max(128, 1, tp_safe)
+        } else {
+            dspark_sched.iter().map(|&n| n / tp_safe).sum()
+        };
         let exp_bytes_each = if is_iq2 {
             dyalith_spec::expert_layout::EXP_IQ2_TOTAL_BYTES
         } else if dspark_q2 {
@@ -2560,5 +2690,77 @@ mod tests {
         assert!(parse_maya_cli_two_pass(&bad_args).is_err());
         let bad_embd = vec!["dyalith".to_string(), "--embd-mmap".to_string(), "bogus".to_string()];
         assert!(parse_maya_cli_two_pass(&bad_embd).is_err());
+    }
+
+    #[test]
+    fn test_residency_and_pipe_prefill_backwards_compat_and_roundtrip() {
+        // Legacy JSON omitting all new fields must keep backwards-compatible defaults.
+        let legacy = MayaConfig::from_json_str("{\"port\": 8092}").unwrap();
+        assert_eq!(legacy.port, 8092);
+        assert_eq!(legacy.residency_strategy, None);
+        assert_eq!(legacy.pipe_prefill_buf_mib, 32);
+        assert_eq!(legacy.pipe_prefill_chunks, 8);
+        assert_eq!(legacy.pipe_prefill_min_tokens, 4_096);
+        assert_eq!(legacy.cpu_moe_threads, None);
+
+        let args = vec![
+            "dyalith".to_string(),
+            "--residency-strategy".to_string(),
+            "layer-split".to_string(),
+            "--pipe-prefill-buf-mib=64".to_string(),
+            "--pipe-prefill-chunks".to_string(),
+            "16".to_string(),
+            "--pipe-prefill-min-tokens=8192".to_string(),
+            "--cpu-moe-threads".to_string(),
+            "24".to_string(),
+        ];
+        let (parsed, _, _, _, _) = parse_maya_cli_two_pass(&args).unwrap();
+        assert_eq!(parsed.residency_strategy, Some(ResidencyStrategy::LayerPipelineSplit));
+        assert_eq!(parsed.pipe_prefill_buf_mib, 64);
+        assert_eq!(parsed.pipe_prefill_chunks, 16);
+        assert_eq!(parsed.pipe_prefill_min_tokens, 8_192);
+        assert_eq!(parsed.cpu_moe_threads, Some(24));
+
+        let js = parsed.to_json();
+        let rt = MayaConfig::from_json_str(&js).unwrap();
+        assert_eq!(rt.residency_strategy, Some(ResidencyStrategy::LayerPipelineSplit));
+        assert_eq!(rt.pipe_prefill_buf_mib, 64);
+        assert_eq!(rt.pipe_prefill_chunks, 16);
+        assert_eq!(rt.pipe_prefill_min_tokens, 8_192);
+        assert_eq!(rt.cpu_moe_threads, Some(24));
+
+        // Invalid values rejected cleanly.
+        assert!(parse_maya_cli_two_pass(&[
+            "dyalith".to_string(),
+            "--pipe-prefill-chunks".to_string(),
+            "0".to_string(),
+        ])
+        .is_err());
+        assert!(parse_maya_cli_two_pass(&[
+            "dyalith".to_string(),
+            "--cpu-moe-threads".to_string(),
+            "0".to_string(),
+        ])
+        .is_err());
+        assert!(parse_maya_cli_two_pass(&[
+            "dyalith".to_string(),
+            "--pipe-prefill-buf-mib".to_string(),
+            "1024".to_string(),
+        ])
+        .is_err());
+    }
+
+    #[test]
+    fn test_validate_allows_tp_1_2_3_4_and_rejects_0_5() {
+        for gpus in [vec![1], vec![1, 2], vec![0, 1, 2], vec![0, 1, 2, 3]] {
+            let mut cfg = MayaConfig::default();
+            cfg.gpus = gpus;
+            assert!(cfg.validate().is_ok(), "TP={} should validate", cfg.gpus.len());
+        }
+        for bad in [vec![], vec![0, 1, 2, 3, 4]] {
+            let mut cfg = MayaConfig::default();
+            cfg.gpus = bad;
+            assert!(cfg.validate().is_err(), "TP={} must be rejected", cfg.gpus.len());
+        }
     }
 }

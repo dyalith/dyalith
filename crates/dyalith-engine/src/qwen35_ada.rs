@@ -9,7 +9,7 @@
 //!   RTX 4060 desktop/laptop cards run with 0 spill.
 //! - `TP=1..=8` multi-GPU AllReduce mode planning (`AdaAllReduceMode`).
 //!
-//! Verification status: statically-audited + nvdisasm-verified (awaiting live silicon).
+//! Status: static audit + nvdisasm check; tested on NVIDIA L4 (sm_89).
 //! License: MIT-NoClaude-OpenAI-1.0. Zero external crates, zero runtime CUDA.
 
 use std::path::Path;
@@ -28,9 +28,9 @@ use dyalith_runtime::arch_dispatch::{select_ada_allreduce_mode, AdaAllReduceMode
 
 use crate::qwen35_sm120_engine::Qwen35Config;
 
-/// Honest verification label for the Ada Lovelace `sm_89` backend prior to live hardware runs.
+/// Status label for the Ada Lovelace `sm_89` backend.
 pub const ADA_VERIFICATION_STATUS: &str =
-    "statically-audited + nvdisasm-verified (awaiting live silicon)";
+    "static audit + nvdisasm check; tested on NVIDIA L4 (sm_89)";
 
 /// Default max context length heuristic per GPU VRAM capacity on Ada `sm_89`.
 #[inline]
@@ -199,7 +199,7 @@ impl Sm89Qwen35Adapter {
             }
         }
 
-        // Statically audit and pack all 26 sm_89 kernels into one 256-byte-aligned code slab.
+        // Statically audit and pack all sm_89 kernels into one 256-byte-aligned code slab.
         let raw_kernels = all_sm89_kernels();
         let mut slab = Vec::new();
         let mut meta = Vec::with_capacity(raw_kernels.len());

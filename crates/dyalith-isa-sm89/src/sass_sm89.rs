@@ -474,7 +474,7 @@ impl Sm89Asm {
     pub fn iadd64(&mut self, rd: u8, ra: u8, rb: u8, ctrl: Ctrl) {
         assert!(rd & 1 == 0 && ra & 1 == 0 && rb & 1 == 0);
         // Handle aliasing cleanly when rd == ra or rd == rb.
-        self.iadd3_carry(rd, 6, ra, rb, Ctrl::stall(2));
+        self.iadd3_carry(rd, 6, ra, rb, Ctrl::stall(4));
         self.iadd3_x(rd + 1, ra + 1, rb + 1, 6, ctrl);
     }
 
@@ -483,7 +483,7 @@ impl Sm89Asm {
     pub fn iadd64_imm(&mut self, rd: u8, ra: u8, imm: i32, ctrl: Ctrl) {
         assert!(rd & 1 == 0 && ra & 1 == 0);
         let sign_ext: i32 = if imm < 0 { -1 } else { 0 };
-        self.iadd3_imm_carry(rd, 6, ra, imm, Ctrl::stall(2));
+        self.iadd3_imm_carry(rd, 6, ra, imm, Ctrl::stall(4));
         let lo = Self::pred_op(Pred::Pt, 0x810)
             | (((rd + 1) as u64) << 16)
             | (((ra + 1) as u64) << 24)
@@ -1214,5 +1214,44 @@ mod tests {
         let code = a.finish();
         assert_eq!(insn_at(&code, 0), (0x0000_0070_0000_1947, 0x000f_ea00_0380_0000));
         assert_eq!(insn_at(&code, 7), (0xffff_fff0_0000_9947, 0x000f_ea00_0383_ffff));
+    }
+
+    #[test]
+    fn test_cuobjdump_sm89_reference_words() {
+        // Exact words captured from physical L4 (sm_89) ptxas -arch=sm_89 + cuobjdump -sass
+        let mut a = Sm89Asm::new();
+        let mma_ctrl = Ctrl::stall(11).reuse(0x3);
+        let mma_ctrl_nr = Ctrl::stall(11);
+        // 0: QMMA.16832.F32.E4M3.E4M3 R4, R8.reuse.ROW, R8.reuse.COL, RZ
+        a.qmma_16832_fp8(QmmaFp8Fmt::E4m3E4m3, 4, 8, 8, RZ, mma_ctrl);
+        // 1: QMMA.16832.F32.E5M2.E5M2 R4, R8.reuse.ROW, R8.reuse.COL, R4
+        a.qmma_16832_fp8(QmmaFp8Fmt::E5m2E5m2, 4, 8, 8, 4, mma_ctrl);
+        // 2: QMMA.16832.F32.E4M3.E5M2 R4, R8.reuse.ROW, R8.reuse.COL, R4
+        a.qmma_16832_fp8(QmmaFp8Fmt::E4m3E5m2, 4, 8, 8, 4, mma_ctrl);
+        // 3: QMMA.16832.F32.E5M2.E4M3 R4, R8.reuse.ROW, R8.reuse.COL, R4
+        a.qmma_16832_fp8(QmmaFp8Fmt::E5m2E4m3, 4, 8, 8, 4, mma_ctrl);
+        // 4: HMMA.16816.F32 R4, R8.reuse, R8.reuse, R4
+        a.hmma_16816_f32(4, 8, 8, 4, mma_ctrl);
+        // 5: HMMA.16816.F32.BF16 R4, R8, R8, R4
+        a.hmma_16816_f32_bf16(4, 8, 8, 4, mma_ctrl_nr);
+        // 6: IMMA.16832.S8.S8 R4, R8.ROW, R8.COL, R4
+        a.imma_16832_s8(4, 8, 8, 4, mma_ctrl_nr);
+        // 7: STG.E.128 [R2.64], R4 (uses URZ=0x3F instead of ptxas DESC[UR4]=0x04)
+        a.stg(MemWidth::B128, 2, 4, 0, Ctrl::stall(1));
+        // 8: LDGDEPBAR with wr(0) + 9: DEPBAR.LE SB0, 0x0 with yield (matches live-verified sm_86)
+        a.ldgdepbar(Ctrl::stall(2).wr(0));
+        a.depbar_le(0, Ctrl::stall(4).with_yield());
+
+        let code = a.finish();
+        assert_eq!(insn_at(&code, 0), (0x0000_0008_0804_727a, 0x0c0f_f600_0000_2cff));
+        assert_eq!(insn_at(&code, 1), (0x0000_0008_0804_727a, 0x0c0f_f600_0000_ec04));
+        assert_eq!(insn_at(&code, 2), (0x0000_0008_0804_727a, 0x0c0f_f600_0000_ac04));
+        assert_eq!(insn_at(&code, 3), (0x0000_0008_0804_727a, 0x0c0f_f600_0000_6c04));
+        assert_eq!(insn_at(&code, 4), (0x0000_0008_0804_723c, 0x0c0f_f600_0000_1804));
+        assert_eq!(insn_at(&code, 5), (0x0000_0008_0804_723c, 0x000f_f600_0004_1804));
+        assert_eq!(insn_at(&code, 6), (0x0000_0008_0804_7237, 0x000f_f600_0040_5c04));
+        assert_eq!(insn_at(&code, 7), (0x0000_0004_0200_7986, 0x000f_e200_0c10_1d3f));
+        assert_eq!(insn_at(&code, 8), (0x0000_0000_0000_79af, 0x000e_2400_0000_0000));
+        assert_eq!(insn_at(&code, 9), (0x0000_8000_0000_791a, 0x000f_c800_0000_0000));
     }
 }

@@ -23,8 +23,10 @@ use dyalith_formats::gguf::{
 use dyalith_formats::safetensors::{SafeTensorsSet, StDtype, bf16_to_f32, f32_to_bf16};
 
 use super::constants::{
-    DSPARK_EXPERTS, DSPARK_MARKOV_RANK, DSPARK_TOP_K, HC_MULT, HIDDEN_DIM, MOE_INTER, N_HEADS,
-    N_INDEX_HEADS, N_ROUTED_EXPERTS, O_GROUPS, O_LORA_RANK, Q_LORA_RANK, VOCAB_SIZE,
+    ds4_dspark_expert_shard, ds4_engram_shard, ds4_group_shard, ds4_head_shard,
+    ds4_index_head_shard, ds4_sh_inter_shard, ds4_vocab_shard,
+    DSPARK_EXPERTS, DSPARK_MARKOV_RANK, DSPARK_TOP_K, HC_MULT, HIDDEN_DIM, MOE_INTER,
+    N_ROUTED_EXPERTS, O_GROUPS, O_LORA_RANK, Q_LORA_RANK,
 };
 
 #[inline]
@@ -937,26 +939,27 @@ pub(super) fn load_block_weights(
     }
     let get = |s: &str| -> Result<&[u8], String> { Ok(set.bytes(&format!("{prefix}.{s}"))?.1) };
 
-    // Sharded slices (exact TP=1 or TP=4, supports BOTH Native SafeTensors FP8/BF16 AND Maya-S Q8_0/F32!)
+    // Sharded slices (supports even TP=1/2/4 AND uneven block-aligned TP=3; Native FP8/BF16 & Maya-S Q8_0/F32!)
     let sink_all = get("attn.attn_sink")?;
-    let h_loc = N_HEADS / tp;
-    let sink_slice = &sink_all[rank * h_loc * 4..(rank + 1) * h_loc * 4];
+    let (h_start, h_loc) = ds4_head_shard(rank, tp);
+    let sink_slice = &sink_all[h_start * 4..(h_start + h_loc) * 4];
 
     let (wqa_w_v, wqa_s_v) = load_fp8_rows(set, &format!("{prefix}.attn.wq_a.weight"), 0, Q_LORA_RANK, HIDDEN_DIM, pool, rank)?;
-    let wqb_rows = (N_HEADS * HEAD_DIM) / tp;
-    let (wqb_w_v, wqb_s_v) = load_fp8_rows(set, &format!("{prefix}.attn.wq_b.weight"), rank * wqb_rows, wqb_rows, Q_LORA_RANK, pool, rank)?;
+    let wqb_start = h_start * HEAD_DIM;
+    let wqb_rows = h_loc * HEAD_DIM;
+    let (wqb_w_v, wqb_s_v) = load_fp8_rows(set, &format!("{prefix}.attn.wq_b.weight"), wqb_start, wqb_rows, Q_LORA_RANK, pool, rank)?;
     let (wkv_w_v, wkv_s_v) = load_fp8_rows(set, &format!("{prefix}.attn.wkv.weight"), 0, HEAD_DIM, HIDDEN_DIM, pool, rank)?;
 
-    let g_loc = O_GROUPS / tp;
+    let (g_start, g_loc) = ds4_group_shard(rank, tp);
     let (woa_w_v, woa_s_v) = if set.info(&format!("{prefix}.attn.wo_a.weight")).is_some() {
         let woa_rows = g_loc * O_LORA_RANK;
-        load_fp8_rows(set, &format!("{prefix}.attn.wo_a.weight"), rank * woa_rows, woa_rows, 4096, pool, rank)?
+        load_fp8_rows(set, &format!("{prefix}.attn.wo_a.weight"), g_start * O_LORA_RANK, woa_rows, 4096, pool, rank)?
     } else {
         // Maya-S stores `wo_a` as 8 separate `Q8_0 [1024, 4096]` slices: `wo_a.slice.{0..7}.weight`!
         let mut w_cat = Vec::with_capacity(g_loc * O_LORA_RANK * 4096);
         let mut s_cat = Vec::with_capacity(g_loc * (O_LORA_RANK / 32) * (4096 / 32));
         for g in 0..g_loc {
-            let sl_name = format!("{prefix}.attn.wo_a.slice.{}.weight", rank * g_loc + g);
+            let sl_name = format!("{prefix}.attn.wo_a.slice.{}.weight", g_start + g);
             let (gw, gs) = load_fp8_rows(set, &sl_name, 0, O_LORA_RANK, 4096, pool, rank)?;
             w_cat.extend_from_slice(&gw);
             s_cat.extend_from_slice(&gs);
@@ -964,23 +967,24 @@ pub(super) fn load_block_weights(
         (w_cat, s_cat)
     };
 
-    let wob_k_loc = (O_GROUPS * O_LORA_RANK) / tp;
+    let wob_k_start = g_start * O_LORA_RANK;
+    let wob_k_loc = g_loc * O_LORA_RANK;
     let (wob_w_vec, wob_s_vec) = load_fp8_cols(
         set,
         &format!("{prefix}.attn.wo_b.weight"),
         HIDDEN_DIM,
         O_GROUPS * O_LORA_RANK,
-        rank * wob_k_loc,
+        wob_k_start,
         wob_k_loc,
         pool,
         rank,
     )?;
 
-    let sh_inter_loc = MOE_INTER / tp;
+    let (sh_start, sh_inter_loc) = ds4_sh_inter_shard(rank, tp);
     let (sh_w1_w_v, sh_w1_s_v) = load_fp8_rows(
         set,
         &format!("{prefix}.ffn.shared_experts.w1.weight"),
-        rank * sh_inter_loc,
+        sh_start,
         sh_inter_loc,
         HIDDEN_DIM,
         pool,
@@ -989,7 +993,7 @@ pub(super) fn load_block_weights(
     let (sh_w3_w_v, sh_w3_s_v) = load_fp8_rows(
         set,
         &format!("{prefix}.ffn.shared_experts.w3.weight"),
-        rank * sh_inter_loc,
+        sh_start,
         sh_inter_loc,
         HIDDEN_DIM,
         pool,
@@ -1000,7 +1004,7 @@ pub(super) fn load_block_weights(
         &format!("{prefix}.ffn.shared_experts.w2.weight"),
         HIDDEN_DIM,
         MOE_INTER,
-        rank * sh_inter_loc,
+        sh_start,
         sh_inter_loc,
         pool,
         rank,
@@ -1024,12 +1028,12 @@ pub(super) fn load_block_weights(
     };
 
     let indexer = if !is_mtp && is_index_source_layer(layer_id) {
-        let ih_loc = N_INDEX_HEADS / tp;
+        let (ih_start, ih_loc) = ds4_index_head_shard(rank, tp);
         let rows = ih_loc * INDEX_HEAD_DIM;
         let (iwqb_wv, iwqb_sv) = load_fp8_rows(
             set,
             &format!("{prefix}.attn.indexer.wq_b.weight"),
-            rank * rows,
+            ih_start * INDEX_HEAD_DIM,
             rows,
             Q_LORA_RANK,
             pool,
@@ -1040,7 +1044,7 @@ pub(super) fn load_block_weights(
         let wp_b = load_bf16_rows(
             set,
             &format!("{prefix}.attn.indexer.weights_proj.weight"),
-            rank * ih_loc,
+            ih_start,
             ih_loc,
             HIDDEN_DIM,
             pool,
@@ -1064,12 +1068,12 @@ pub(super) fn load_block_weights(
 
     let engram = if !is_mtp && (layer_id == 1 || layer_id == 14) {
         let engram_idx = if layer_id == 1 { 0 } else { 1 };
-        let rows = (5 * HIDDEN_DIM) / tp; // 25600 / 4 = 6400
+        let (eng_start, rows) = ds4_engram_shard(rank, tp); // 64-aligned: 6400@TP=4, [8576,8512,8512]@TP=3
         let k_eng = ENGRAM_HASH_COLS * ENGRAM_HEAD_DIM; // 6144
         let (ewkv_wv, ewkv_sv) = load_fp8_rows(
             set,
             &format!("{prefix}.engram.wkv.weight"),
-            rank * rows,
+            eng_start,
             rows,
             k_eng,
             pool,
@@ -1169,11 +1173,11 @@ pub(super) fn load_dspark_mtp(
     let main_norm = alloc_up(arena, dev, stg_id, &mn_b)?;
     let final_norm = alloc_up(arena, dev, stg_id, &fn_b)?;
 
-    let v_loc = VOCAB_SIZE / tp;
+    let (v_start, v_loc) = ds4_vocab_shard(rank, tp);
     let mh_b = load_bf16_rows(
         set,
         "mtp.2.markov_head.head.weight",
-        rank * v_loc,
+        v_start,
         v_loc,
         DSPARK_MARKOV_RANK,
         pool,
@@ -1193,8 +1197,7 @@ pub(super) fn load_dspark_mtp(
     let mut cold_ram: [Vec<DSparkColdExpertRam>; NUM_MTP_LAYERS] = [Vec::new(), Vec::new(), Vec::new()];
 
     let is_iq2 = set.is_maya_iq2();
-    let e_loc = DSPARK_EXPERTS / tp;
-    let e_start = rank * e_loc;
+    let (e_start, e_loc) = ds4_dspark_expert_shard(rank, tp);
     let dspark_sched = resolve_dspark_vram_experts_schedule(tp, is_iq2);
     let use_q2 = resolve_dspark_q2_enabled(is_iq2);
     let vram_only = resolve_dspark_vram_only_enabled(is_iq2);
@@ -1217,11 +1220,16 @@ pub(super) fn load_dspark_mtp(
         let lw = load_block_weights(arena, dev, stg_id, set, &pfx, NUM_BACKBONE_LAYERS + s, rank, tp, true, pool)?;
         if !is_iq2 {
             let mut is_hot_global = vec![true; DSPARK_EXPERTS];
-            if hot_loc < e_loc {
+            if hot_loc < e_loc || (0..tp).any(|r| {
+                let (_, rl) = ds4_dspark_expert_shard(r, tp);
+                (dspark_sched[s] / tp).clamp(min_hot_loc, rl) < rl
+            }) {
                 let gate_w_b = load_bf16_rows(set, &format!("{pfx}.ffn.gate.weight"), 0, DSPARK_EXPERTS, HIDDEN_DIM, pool, rank)?;
                 for r in 0..tp {
-                    let r_hot = select_hot_dspark_local_experts(&gate_w_b, r * e_loc, e_loc, hot_loc);
-                    is_hot_global[r * e_loc..(r + 1) * e_loc].copy_from_slice(&r_hot);
+                    let (rs, rl) = ds4_dspark_expert_shard(r, tp);
+                    let r_hot_loc = (dspark_sched[s] / tp).clamp(min_hot_loc, rl);
+                    let r_hot = select_hot_dspark_local_experts(&gate_w_b, rs, rl, r_hot_loc);
+                    is_hot_global[rs..rs + rl].copy_from_slice(&r_hot);
                 }
             }
             if vram_only && hot_loc < e_loc {

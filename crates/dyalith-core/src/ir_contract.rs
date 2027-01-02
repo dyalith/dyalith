@@ -58,6 +58,9 @@ pub enum ControlPlaneKind {
     ProprietaryRmVolta,
     /// GSP-backed open kernel modules / mainline `nova` control plane (`sm_75+`).
     OpenRmGsp,
+    /// Upstream Linux kernel `amdkfd` (`/dev/kfd`) + `amdgpu` DRM render node control plane
+    /// driving user-mode HSA AQL packet queues via doorbell MMIO (zero ROCm/HIP/HSA runtime).
+    AmdKfdAql,
     /// Host CPU mock control plane for offline verification and tests.
     MockCpu,
 }
@@ -84,6 +87,12 @@ pub enum MmaFamily {
     MmaSyncM16n8k64Mxf4BlockScale,
     /// `sm_100a` datacenter Blackwell `tcgen05.mma` (`kind::i8`, `kind::mxf4`, `mxf4nvf4`, `mxf8f6f4` + TMEM).
     Tcgen05Mma,
+    /// AMD Vega 20 (`gfx906`) / RDNA2 (`gfx1030`) dot-product family (`v_dot4_i32_i8`, `v_dot2_f32_f16`).
+    AmdDotI8F16,
+    /// AMD CDNA2 (`gfx90a`) / CDNA3 (`gfx942`) / CDNA4 (`gfx950`) 16×16 Matrix Fused Multiply-Add (`v_mfma_*_16x16*`).
+    AmdMfma16x16,
+    /// AMD RDNA3 (`gfx1100`) / RDNA4 (`gfx1200`) 16×16 Wave Matrix Multiply-Accumulate (`v_wmma_*_16x16*`).
+    AmdWmma16x16,
 }
 
 /// Hardware capabilities and auditor limits for an SM architecture family.
@@ -359,6 +368,283 @@ pub const ARCH_SM120A_BLACKWELL_WORKSTATION: ArchCaps = ArchCaps {
     supports_fp4_tc: true,
     supports_imma_s8: true,
 };
+
+// ---------------------------------------------------------------------------
+// AMD AMDGCN / CDNA / RDNA architecture capability descriptors
+//
+// Primary sources:
+// - AMD Vega 7nm (gfx906), CDNA2 (gfx90a), CDNA3 (gfx942), CDNA4 (gfx950),
+//   RDNA2 (gfx1030), RDNA3 (gfx1100), and RDNA4 (gfx1200) Open ISA Reference Guides.
+// - Verified register ceilings and MMA instructions cross-checked against
+//   LLVM AMDGPU backend (`llvm-mc -triple=amdgcn-amd-amdhsa`).
+//
+// Verification status: statically audited + LLVM/UAPI cross-verified
+// (NOT yet tested on physical AMD silicon).
+// ---------------------------------------------------------------------------
+
+/// AMD-specific architectural parameters extending vendor-neutral [`ArchCaps`]
+/// without altering existing NVIDIA descriptor layouts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AmdArchLimits {
+    pub arch_tag: &'static str,
+    pub wavefront_size: u32,
+    pub max_vgprs: u32,
+    pub max_sgprs: u32,
+    pub max_agprs: u32,
+    pub lds_bytes_per_cu: u32,
+    pub architected_flat_scratch: bool,
+    pub supports_bf16_matrix: bool,
+    pub supports_fp8_matrix: bool,
+    pub supports_int8_matrix: bool,
+}
+
+/// AMD Vega 20 (`gfx906`, Radeon VII / Instinct MI50 / MI60) architecture capabilities.
+///
+/// Wavefront64, 64 KiB LDS/CU, 256 VGPRs, 102 SGPRs (`s0..s101`), 0 AGPRs,
+/// `v_dot4_i32_i8` / `v_dot2_f32_f16` dot products (no MFMA/BF16/FP8).
+pub const ARCH_GFX906_VEGA20: ArchCaps = ArchCaps {
+    arch_tag: "gfx906",
+    sm_count: None,
+    reserved_top_gprs: 0,
+    max_smem_bytes: 65_536,
+    max_regs_per_thread: 256,
+    max_barriers: 1,
+    async_copy: AsyncCopyMode::Sync,
+    control_plane: ControlPlaneKind::AmdKfdAql,
+    primary_mma: MmaFamily::AmdDotI8F16,
+    has_tcgen05: false,
+    has_tmem: false,
+    supports_bf16_tc: false,
+    supports_fp8_tc: false,
+    supports_fp4_tc: false,
+    supports_imma_s8: true,
+};
+
+/// AMD CDNA2 (`gfx90a`, Instinct MI210 / MI250 / MI250X) architecture capabilities.
+///
+/// Wavefront64, 64 KiB LDS/CU, 256 VGPRs + 256 AGPRs (512 unified), 102 SGPRs (`s0..s101`),
+/// 16×16 MFMA for FP16/BF16/INT8 (no FP8).
+pub const ARCH_GFX90A_CDNA2: ArchCaps = ArchCaps {
+    arch_tag: "gfx90a",
+    sm_count: None,
+    reserved_top_gprs: 0,
+    max_smem_bytes: 65_536,
+    max_regs_per_thread: 256,
+    max_barriers: 1,
+    async_copy: AsyncCopyMode::Sync,
+    control_plane: ControlPlaneKind::AmdKfdAql,
+    primary_mma: MmaFamily::AmdMfma16x16,
+    has_tcgen05: false,
+    has_tmem: false,
+    supports_bf16_tc: true,
+    supports_fp8_tc: false,
+    supports_fp4_tc: false,
+    supports_imma_s8: true,
+};
+
+/// AMD CDNA3 (`gfx942`, Instinct MI300X / MI300A / MI325X) architecture capabilities.
+///
+/// Wavefront64, 64 KiB LDS/CU, 256 VGPRs + 256 AGPRs (512 unified), 102 SGPRs (`s0..s101`),
+/// architected flat scratch, 16×16 MFMA for FP16/BF16/FP8/INT8.
+pub const ARCH_GFX942_CDNA3: ArchCaps = ArchCaps {
+    arch_tag: "gfx942",
+    sm_count: None,
+    reserved_top_gprs: 0,
+    max_smem_bytes: 65_536,
+    max_regs_per_thread: 256,
+    max_barriers: 1,
+    async_copy: AsyncCopyMode::Sync,
+    control_plane: ControlPlaneKind::AmdKfdAql,
+    primary_mma: MmaFamily::AmdMfma16x16,
+    has_tcgen05: false,
+    has_tmem: false,
+    supports_bf16_tc: true,
+    supports_fp8_tc: true,
+    supports_fp4_tc: false,
+    supports_imma_s8: true,
+};
+
+/// AMD CDNA4 (`gfx950`, Instinct MI350X / MI355X) architecture capabilities.
+///
+/// Wavefront64, 160 KiB LDS/CU (`163_840` B), 256 VGPRs + 256 AGPRs (512 unified),
+/// 102 SGPRs (`s0..s101`), architected flat scratch, 16×16 MFMA for FP16/BF16/FP8/INT8
+/// (including double-K `16x16x32` FP16/BF16, `16x16x64` INT8, and scaled MXFP4/FP8 `16x16x128`).
+pub const ARCH_GFX950_CDNA4: ArchCaps = ArchCaps {
+    arch_tag: "gfx950",
+    sm_count: None,
+    reserved_top_gprs: 0,
+    max_smem_bytes: 163_840,
+    max_regs_per_thread: 256,
+    max_barriers: 1,
+    async_copy: AsyncCopyMode::Sync,
+    control_plane: ControlPlaneKind::AmdKfdAql,
+    primary_mma: MmaFamily::AmdMfma16x16,
+    has_tcgen05: false,
+    has_tmem: false,
+    supports_bf16_tc: true,
+    supports_fp8_tc: true,
+    supports_fp4_tc: true,
+    supports_imma_s8: true,
+};
+
+/// AMD RDNA2 (`gfx1030`, RX 6800/6900 XT / W6800) architecture capabilities.
+///
+/// Wavefront32 default (64 optional), 64 KiB LDS/CU (128 KiB/WGP), 256 VGPRs,
+/// 106 SGPRs (`s0..s105`), 0 AGPRs, `v_dot4_i32_i8` / `v_dot2_f32_f16` (no WMMA/BF16/FP8).
+pub const ARCH_GFX1030_RDNA2: ArchCaps = ArchCaps {
+    arch_tag: "gfx1030",
+    sm_count: None,
+    reserved_top_gprs: 0,
+    max_smem_bytes: 65_536,
+    max_regs_per_thread: 256,
+    max_barriers: 1,
+    async_copy: AsyncCopyMode::Sync,
+    control_plane: ControlPlaneKind::AmdKfdAql,
+    primary_mma: MmaFamily::AmdDotI8F16,
+    has_tcgen05: false,
+    has_tmem: false,
+    supports_bf16_tc: false,
+    supports_fp8_tc: false,
+    supports_fp4_tc: false,
+    supports_imma_s8: true,
+};
+
+/// AMD RDNA3 (`gfx1100`, RX 7900 XTX / W7900) architecture capabilities.
+///
+/// Wavefront32 default (64 optional), 64 KiB LDS/CU (128 KiB/WGP), 256 VGPRs,
+/// 106 SGPRs (`s0..s105`), 0 AGPRs, architected flat scratch, 16×16 WMMA for FP16/BF16/INT8.
+pub const ARCH_GFX1100_RDNA3: ArchCaps = ArchCaps {
+    arch_tag: "gfx1100",
+    sm_count: None,
+    reserved_top_gprs: 0,
+    max_smem_bytes: 65_536,
+    max_regs_per_thread: 256,
+    max_barriers: 1,
+    async_copy: AsyncCopyMode::Sync,
+    control_plane: ControlPlaneKind::AmdKfdAql,
+    primary_mma: MmaFamily::AmdWmma16x16,
+    has_tcgen05: false,
+    has_tmem: false,
+    supports_bf16_tc: true,
+    supports_fp8_tc: false,
+    supports_fp4_tc: false,
+    supports_imma_s8: true,
+};
+
+/// AMD RDNA4 (`gfx1200`, RX 9070 / 9070 XT) architecture capabilities.
+///
+/// Wavefront32 default (64 optional), 64 KiB LDS/CU (128 KiB/WGP), 256 VGPRs,
+/// 106 SGPRs (`s0..s105`), 0 AGPRs, architected flat scratch, 16×16 WMMA for FP16/BF16/FP8/INT8.
+pub const ARCH_GFX1200_RDNA4: ArchCaps = ArchCaps {
+    arch_tag: "gfx1200",
+    sm_count: None,
+    reserved_top_gprs: 0,
+    max_smem_bytes: 65_536,
+    max_regs_per_thread: 256,
+    max_barriers: 1,
+    async_copy: AsyncCopyMode::Sync,
+    control_plane: ControlPlaneKind::AmdKfdAql,
+    primary_mma: MmaFamily::AmdWmma16x16,
+    has_tcgen05: false,
+    has_tmem: false,
+    supports_bf16_tc: true,
+    supports_fp8_tc: true,
+    supports_fp4_tc: false,
+    supports_imma_s8: true,
+};
+
+/// Exact AMD register, LDS, wavefront, and matrix limits for all 7 target AMD architectures.
+pub const AMD_ARCH_LIMITS: [AmdArchLimits; 7] = [
+    AmdArchLimits {
+        arch_tag: "gfx906",
+        wavefront_size: 64,
+        max_vgprs: 256,
+        max_sgprs: 102,
+        max_agprs: 0,
+        lds_bytes_per_cu: 65_536,
+        architected_flat_scratch: false,
+        supports_bf16_matrix: false,
+        supports_fp8_matrix: false,
+        supports_int8_matrix: true,
+    },
+    AmdArchLimits {
+        arch_tag: "gfx90a",
+        wavefront_size: 64,
+        max_vgprs: 256,
+        max_sgprs: 102,
+        max_agprs: 256,
+        lds_bytes_per_cu: 65_536,
+        architected_flat_scratch: false,
+        supports_bf16_matrix: true,
+        supports_fp8_matrix: false,
+        supports_int8_matrix: true,
+    },
+    AmdArchLimits {
+        arch_tag: "gfx942",
+        wavefront_size: 64,
+        max_vgprs: 256,
+        max_sgprs: 102,
+        max_agprs: 256,
+        lds_bytes_per_cu: 65_536,
+        architected_flat_scratch: true,
+        supports_bf16_matrix: true,
+        supports_fp8_matrix: true,
+        supports_int8_matrix: true,
+    },
+    AmdArchLimits {
+        arch_tag: "gfx950",
+        wavefront_size: 64,
+        max_vgprs: 256,
+        max_sgprs: 102,
+        max_agprs: 256,
+        lds_bytes_per_cu: 163_840,
+        architected_flat_scratch: true,
+        supports_bf16_matrix: true,
+        supports_fp8_matrix: true,
+        supports_int8_matrix: true,
+    },
+    AmdArchLimits {
+        arch_tag: "gfx1030",
+        wavefront_size: 32,
+        max_vgprs: 256,
+        max_sgprs: 106,
+        max_agprs: 0,
+        lds_bytes_per_cu: 65_536,
+        architected_flat_scratch: false,
+        supports_bf16_matrix: false,
+        supports_fp8_matrix: false,
+        supports_int8_matrix: true,
+    },
+    AmdArchLimits {
+        arch_tag: "gfx1100",
+        wavefront_size: 32,
+        max_vgprs: 256,
+        max_sgprs: 106,
+        max_agprs: 0,
+        lds_bytes_per_cu: 65_536,
+        architected_flat_scratch: true,
+        supports_bf16_matrix: true,
+        supports_fp8_matrix: false,
+        supports_int8_matrix: true,
+    },
+    AmdArchLimits {
+        arch_tag: "gfx1200",
+        wavefront_size: 32,
+        max_vgprs: 256,
+        max_sgprs: 106,
+        max_agprs: 0,
+        lds_bytes_per_cu: 65_536,
+        architected_flat_scratch: true,
+        supports_bf16_matrix: true,
+        supports_fp8_matrix: true,
+        supports_int8_matrix: true,
+    },
+];
+
+/// Look up AMD register, wavefront, LDS, and matrix limits by `arch_tag`.
+pub fn amd_arch_limits(arch_tag: &str) -> Option<AmdArchLimits> {
+    AMD_ARCH_LIMITS.iter().copied().find(|l| l.arch_tag == arch_tag)
+}
 
 // ---------------------------------------------------------------------------
 // Layer 1: Exact-Integer Tensor IR metadata
@@ -859,5 +1145,87 @@ mod tests {
         assert!(backend.audit_kernel(&256).is_err());
         assert_eq!(backend.streamk_default_ctas(80), 160);
         assert_eq!(backend.streamk_default_ctas(u32::MAX), u32::MAX);
+    }
+
+    #[test]
+    fn amd_arch_capability_matrix_invariants() {
+        let amd_arches = [
+            ARCH_GFX906_VEGA20,
+            ARCH_GFX90A_CDNA2,
+            ARCH_GFX942_CDNA3,
+            ARCH_GFX950_CDNA4,
+            ARCH_GFX1030_RDNA2,
+            ARCH_GFX1100_RDNA3,
+            ARCH_GFX1200_RDNA4,
+        ];
+
+        for caps in amd_arches {
+            assert_eq!(caps.sm_count, None, "{} must not hardcode CU count", caps.arch_tag);
+            let expected_lds = if caps.arch_tag == "gfx950" {
+                163_840
+            } else {
+                65_536
+            };
+            assert_eq!(caps.max_smem_bytes, expected_lds);
+            assert_eq!(caps.max_regs_per_thread, 256);
+            assert_eq!(caps.reserved_top_gprs, 0);
+            assert_eq!(caps.async_copy, AsyncCopyMode::Sync);
+            assert_eq!(caps.control_plane, ControlPlaneKind::AmdKfdAql);
+            assert!(!caps.has_tcgen05);
+            assert!(!caps.has_tmem);
+            assert_eq!(caps.supports_fp4_tc, caps.arch_tag == "gfx950");
+            assert!(caps.supports_imma_s8);
+
+            let lim = amd_arch_limits(caps.arch_tag).expect("missing AMD limits");
+            assert_eq!(lim.lds_bytes_per_cu, expected_lds);
+            assert_eq!(lim.max_vgprs, 256);
+            assert_eq!(lim.supports_bf16_matrix, caps.supports_bf16_tc);
+            assert_eq!(lim.supports_fp8_matrix, caps.supports_fp8_tc);
+            assert_eq!(lim.supports_int8_matrix, caps.supports_imma_s8);
+        }
+
+        assert_eq!(ARCH_GFX906_VEGA20.primary_mma, MmaFamily::AmdDotI8F16);
+        assert!(!ARCH_GFX906_VEGA20.supports_bf16_tc);
+        assert!(!ARCH_GFX906_VEGA20.supports_fp8_tc);
+        assert_eq!(amd_arch_limits("gfx906").unwrap().wavefront_size, 64);
+        assert_eq!(amd_arch_limits("gfx906").unwrap().max_sgprs, 102);
+        assert_eq!(amd_arch_limits("gfx906").unwrap().max_agprs, 0);
+
+        assert_eq!(ARCH_GFX90A_CDNA2.primary_mma, MmaFamily::AmdMfma16x16);
+        assert!(ARCH_GFX90A_CDNA2.supports_bf16_tc);
+        assert!(!ARCH_GFX90A_CDNA2.supports_fp8_tc);
+        assert_eq!(amd_arch_limits("gfx90a").unwrap().max_agprs, 256);
+        assert!(!amd_arch_limits("gfx90a").unwrap().architected_flat_scratch);
+
+        assert_eq!(ARCH_GFX942_CDNA3.primary_mma, MmaFamily::AmdMfma16x16);
+        assert!(ARCH_GFX942_CDNA3.supports_bf16_tc);
+        assert!(ARCH_GFX942_CDNA3.supports_fp8_tc);
+        assert_eq!(amd_arch_limits("gfx942").unwrap().max_agprs, 256);
+        assert!(amd_arch_limits("gfx942").unwrap().architected_flat_scratch);
+
+        assert_eq!(ARCH_GFX950_CDNA4.primary_mma, MmaFamily::AmdMfma16x16);
+        assert_eq!(ARCH_GFX950_CDNA4.max_smem_bytes, 163_840);
+        assert!(ARCH_GFX950_CDNA4.supports_bf16_tc);
+        assert!(ARCH_GFX950_CDNA4.supports_fp8_tc);
+        assert!(ARCH_GFX950_CDNA4.supports_fp4_tc);
+        assert_eq!(amd_arch_limits("gfx950").unwrap().max_agprs, 256);
+        assert_eq!(amd_arch_limits("gfx950").unwrap().lds_bytes_per_cu, 163_840);
+        assert!(amd_arch_limits("gfx950").unwrap().architected_flat_scratch);
+
+        assert_eq!(ARCH_GFX1030_RDNA2.primary_mma, MmaFamily::AmdDotI8F16);
+        assert!(!ARCH_GFX1030_RDNA2.supports_bf16_tc);
+        assert!(!ARCH_GFX1030_RDNA2.supports_fp8_tc);
+        assert_eq!(amd_arch_limits("gfx1030").unwrap().wavefront_size, 32);
+        assert_eq!(amd_arch_limits("gfx1030").unwrap().max_sgprs, 106);
+
+        assert_eq!(ARCH_GFX1100_RDNA3.primary_mma, MmaFamily::AmdWmma16x16);
+        assert!(ARCH_GFX1100_RDNA3.supports_bf16_tc);
+        assert!(!ARCH_GFX1100_RDNA3.supports_fp8_tc);
+        assert!(amd_arch_limits("gfx1100").unwrap().architected_flat_scratch);
+
+        assert_eq!(ARCH_GFX1200_RDNA4.primary_mma, MmaFamily::AmdWmma16x16);
+        assert!(ARCH_GFX1200_RDNA4.supports_bf16_tc);
+        assert!(ARCH_GFX1200_RDNA4.supports_fp8_tc);
+        assert!(amd_arch_limits("gfx1200").unwrap().architected_flat_scratch);
     }
 }

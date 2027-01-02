@@ -1,0 +1,11 @@
+[package]
+name = "dyalith-hal-amdkfd"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Dyalith pure-Rust zero-ROCm Linux amdkfd (/dev/kfd) + amdgpu HAL, AQL queue runtime, and AMDHSA ELF64 emitter"
+
+[dependencies]
+dyalith-core.workspace = true

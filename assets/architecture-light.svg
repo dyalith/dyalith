@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 236" width="880" height="236" role="img" aria-label="Dyalith Direct-to-Silicon Architecture bypassing CUDA and Python">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 236" width="880" height="236" role="img" aria-label="Dyalith Direct-to-Silicon Architecture bypassing CUDA, ROCm, and Python">
   <defs>
     <clipPath id="cardClip-light"><rect x="0" y="0" width="186" height="106" rx="10"/></clipPath>
     <clipPath id="cardClip4-light"><rect x="0" y="0" width="182" height="106" rx="10"/></clipPath>
@@ -7,7 +7,7 @@
   <rect x="1" y="1" width="878" height="234" rx="14" fill="#ffffff" stroke="#d8dee9" stroke-width="1.5"/>
 
   <text x="28" y="32" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" font-weight="700" fill="#0f172a">Direct-to-Silicon Execution Path</text>
-  <text x="852" y="32" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" fill="#64748b">19 Acyclic Crates · 8 DAG Layers · 0 Cycles</text>
+  <text x="852" y="32" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" fill="#64748b">28 Acyclic Crates · 8 DAG Layers · 0 Cycles</text>
 
   <!-- Card 1 -->
   <g transform="translate(28, 52)">
@@ -18,9 +18,9 @@
     <rect x="0" y="0" width="186" height="106" rx="10" fill="none" stroke="#cbd5e1" stroke-width="1.2"/>
     <text x="14" y="27" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.2" font-weight="700" fill="#ea580c">01 · SINGLE BINARY</text>
     <text x="14" y="48" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13.5" font-weight="700" fill="#0f172a">Pure Rust (std)</text>
-    <text x="14" y="68" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#475569">13 MiB static LTO</text>
+    <text x="14" y="68" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#475569">914 KiB–13.7 MiB</text>
     <text x="14" y="84" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#475569">0 external crates</text>
-    <text x="14" y="98" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" fill="#64748b">libc · libm · libgcc_s</text>
+    <text x="14" y="98" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" fill="#64748b">Auto-detect GPUs</text>
   </g>
 
   <path d="M220 105 L236 105 M231 100 L237 105 L231 110" fill="none" stroke="#0891b2" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
@@ -33,9 +33,9 @@
     </g>
     <rect x="0" y="0" width="186" height="106" rx="10" fill="none" stroke="#cbd5e1" stroke-width="1.2"/>
     <text x="14" y="27" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.2" font-weight="700" fill="#0891b2">02 · MACHINE CODE</text>
-    <text x="14" y="48" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13.5" font-weight="700" fill="#0f172a">128-Bit SASS + Audit</text>
-    <text x="14" y="68" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#475569">229 sm_70 kernels</text>
-    <text x="14" y="84" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#475569">99,304 verified insns</text>
+    <text x="14" y="48" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13.5" font-weight="700" fill="#0f172a">SASS + AMDGPU ISA</text>
+    <text x="14" y="68" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#475569">818 audited kernels</text>
+    <text x="14" y="84" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#475569">17 archs · 2 vendors</text>
     <text x="14" y="98" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" fill="#64748b">0 violations · 0 ptxas</text>
   </g>
 
@@ -49,9 +49,9 @@
     </g>
     <rect x="0" y="0" width="186" height="106" rx="10" fill="none" stroke="#cbd5e1" stroke-width="1.2"/>
     <text x="14" y="27" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.2" font-weight="700" fill="#0891b2">03 · KERNEL I/O</text>
-    <text x="14" y="48" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13.5" font-weight="700" fill="#0f172a">Direct Linux RM/UVM</text>
-    <text x="14" y="68" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#475569">/dev/nvidiactl ioctl</text>
-    <text x="14" y="84" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#475569">MMIO BAR0 doorbells</text>
+    <text x="14" y="48" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13.5" font-weight="700" fill="#0f172a">Direct Linux HAL</text>
+    <text x="14" y="68" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#475569">/dev/nvidia* · /dev/kfd</text>
+    <text x="14" y="84" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#475569">Doorbells &amp; HSA AQL</text>
     <text x="14" y="98" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" fill="#64748b">Zero-Host GPU AllReduce</text>
   </g>
 
@@ -66,7 +66,7 @@
     <rect x="0" y="0" width="182" height="106" rx="10" fill="none" stroke="#cbd5e1" stroke-width="1.2"/>
     <text x="14" y="27" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.2" font-weight="700" fill="#ea580c">04 · EXACT MATH</text>
     <text x="14" y="48" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13.5" font-weight="700" fill="#0f172a">0 ULP Associative</text>
-    <text x="14" y="68" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#475569">HMMA.884 + AVX-512</text>
+    <text x="14" y="68" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#475569">Tensor + Matrix Cores</text>
     <text x="14" y="84" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#475569">BinnedAcc16 GPU==CPU</text>
     <text x="14" y="98" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" fill="#64748b">1M FP4 / 10.5M TQ KV</text>
   </g>
@@ -74,13 +74,17 @@
   <!-- Bottom Bypassed Stack Ribbon -->
   <g transform="translate(28, 178)">
     <rect x="0" y="0" width="824" height="38" rx="9" fill="#f1f5f9" stroke="#cbd5e1" stroke-width="1"/>
-    <text x="16" y="23" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.8" font-weight="700" fill="#64748b">BYPASSED AT COMPILE &amp; RUNTIME:</text>
-    <text x="252" y="23" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" fill="#64748b" text-decoration="line-through">Python</text>
-    <text x="312" y="23" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" fill="#64748b" text-decoration="line-through">libcuda.so</text>
-    <text x="398" y="23" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" fill="#64748b" text-decoration="line-through">libcublas.so</text>
-    <text x="498" y="23" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" fill="#64748b" text-decoration="line-through">libcudart.so</text>
-    <text x="598" y="23" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" fill="#64748b" text-decoration="line-through">libnccl.so</text>
-    <text x="684" y="23" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" fill="#64748b" text-decoration="line-through">libnvrtc.so</text>
-    <text x="774" y="23" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" fill="#64748b" text-decoration="line-through">ptxas</text>
+    <text x="16" y="23" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="700" fill="#64748b">BYPASSED:</text>
+    <text x="92" y="23" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#64748b" text-decoration="line-through">Python</text>
+    <text x="150" y="23" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#64748b" text-decoration="line-through">libcuda.so</text>
+    <text x="234" y="23" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#64748b" text-decoration="line-through">libcublas</text>
+    <text x="312" y="23" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#64748b" text-decoration="line-through">libcudart</text>
+    <text x="390" y="23" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#64748b" text-decoration="line-through">libnccl</text>
+    <text x="456" y="23" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#64748b" text-decoration="line-through">ptxas</text>
+    <text x="512" y="23" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#64748b" text-decoration="line-through">ROCm</text>
+    <text x="564" y="23" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#64748b" text-decoration="line-through">HIP</text>
+    <text x="608" y="23" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#64748b" text-decoration="line-through">HSA</text>
+    <text x="652" y="23" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#64748b" text-decoration="line-through">LLVM</text>
+    <text x="808" y="23" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" font-weight="600" fill="#0891b2">7 LIVE · 10 AUDITED</text>
   </g>
 </svg>

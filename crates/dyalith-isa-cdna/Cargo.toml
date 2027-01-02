@@ -1,0 +1,9 @@
+[package]
+name = "dyalith-isa-cdna"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Pure-Rust AMD CDNA 2 (gfx90a: MI210/MI250/MI250X) and CDNA 3 (gfx942: MI300A/MI300X) AMDGPU machine-code assembler, AMDHSA V3 ELF64 emitter/parser, static ISA/waitcnt/MFMA-hazard auditor, and core LLM inference kernel suite (0 external crates)"
+

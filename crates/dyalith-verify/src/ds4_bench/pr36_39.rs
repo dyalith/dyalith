@@ -2616,33 +2616,40 @@ pub fn run_pr39_verify(gpu: Option<usize>) -> Result<(), String> {
     );
 
     // [39C] Hard Collective Rank-Agreement & `topk_idxs` Bounds Guard Proof
-    let hub_bad = AllReduceHub::new(4);
-    let mut o_bad: Vec<Vec<f32>> = (0..4).map(|_| vec![0.0f32; 64]).collect();
-    let mut i_bad: Vec<Vec<f32>> = (0..4).map(|_| vec![0.0f32; 256]).collect();
-    let op_bad: Vec<usize> = o_bad.iter_mut().map(|v| v.as_mut_ptr() as usize).collect();
-    let ip_bad: Vec<usize> = i_bad.iter_mut().map(|v| v.as_mut_ptr() as usize).collect();
-    let caught = std::sync::atomic::AtomicUsize::new(0);
-    let prev_hook = std::panic::take_hook();
-    std::panic::set_hook(Box::new(|_| {}));
-    std::thread::scope(|s| {
-        for r in 0..4usize {
-            let h = Arc::clone(&hub_bad);
-            let o = op_bad[r];
-            let i = ip_bad[r];
-            let c = &caught;
-            s.spawn(move || {
-                h.register_rank(r, o as *mut f32, i as *mut f32);
-                let len = if r < 2 { 48 } else { 49 };
-                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| h.all_gather_f32(r, len))).is_err() {
-                    c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                }
-            });
+    #[cfg(panic = "unwind")]
+    {
+        let hub_bad = AllReduceHub::new(4);
+        let mut o_bad: Vec<Vec<f32>> = (0..4).map(|_| vec![0.0f32; 64]).collect();
+        let mut i_bad: Vec<Vec<f32>> = (0..4).map(|_| vec![0.0f32; 256]).collect();
+        let op_bad: Vec<usize> = o_bad.iter_mut().map(|v| v.as_mut_ptr() as usize).collect();
+        let ip_bad: Vec<usize> = i_bad.iter_mut().map(|v| v.as_mut_ptr() as usize).collect();
+        let caught = std::sync::atomic::AtomicUsize::new(0);
+        let prev_hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(|_| {}));
+        std::thread::scope(|s| {
+            for r in 0..4usize {
+                let h = Arc::clone(&hub_bad);
+                let o = op_bad[r];
+                let i = ip_bad[r];
+                let c = &caught;
+                s.spawn(move || {
+                    h.register_rank(r, o as *mut f32, i as *mut f32);
+                    let len = if r < 2 { 48 } else { 49 };
+                    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| h.all_gather_f32(r, len))).is_err() {
+                        c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                });
+            }
+        });
+        std::panic::set_hook(prev_hook);
+        if caught.load(std::sync::atomic::Ordering::Relaxed) != 4 {
+            return Err("39C AllReduceHub rank-agreement guard did not catch divergent chunk_len!".to_string());
         }
-    });
-    std::panic::set_hook(prev_hook);
-    if caught.load(std::sync::atomic::Ordering::Relaxed) != 4 {
-        return Err("39C AllReduceHub rank-agreement guard did not catch divergent chunk_len!".to_string());
     }
+    #[cfg(not(panic = "unwind"))]
+    println!(
+        "  [39C] Note: AllReduceHub catch_unwind rank-agreement check skipped in panic=abort build"
+    );
     let test_corrupt = [-1i32, 0, 1023, 1024 + 34_661, 1_069_308_123];
     if validate_topk_indices_bounds(&test_corrupt, 1, Some(1_048_576)) != Err((4, 1_069_308_123)) {
         return Err("39C validate_topk_indices_bounds failed to reject captured 0x3FBC_68DB!".to_string());
@@ -2650,8 +2657,13 @@ pub fn run_pr39_verify(gpu: Option<usize>) -> Result<(), String> {
     if validate_topk_indices_bounds(&test_corrupt[..4], 1, Some(1_048_576)).is_err() {
         return Err("39C validate_topk_indices_bounds rejected valid indices!".to_string());
     }
+    #[cfg(panic = "unwind")]
     println!(
         "  [39C] Structural Guards PASS | AllReduceHub::all_gather_f32 caught 4/4 divergent ranks; validate_topk_indices_bounds caught exact captured score 0x3FBC_68DB (1069308123)!"
+    );
+    #[cfg(not(panic = "unwind"))]
+    println!(
+        "  [39C] Structural Guards PASS | validate_topk_indices_bounds caught exact captured score 0x3FBC_68DB (1069308123) (AllReduceHub panic check skipped in panic=abort build)"
     );
 
     // [39D] 4-Thread Real `AllReduceHub` Sharded Top-512 Exact Parity at `new_clen ∈ {34_662, 60_652, 65_537}`

@@ -6,7 +6,7 @@
 //! Quadro RTX 4000/5000/6000/8000, TITAN RTX, GTX 16x0, and CMP 30HX/40HX/50HX.
 //! *(Note: CMP 90HX `0x220D` is Ampere GA102 `sm_86`, NOT Turing `sm_75`.)*
 //!
-//! Current status: **`statically-audited + nvdisasm-verified (awaiting live silicon)`**.
+//! Current status: static audit + nvdisasm check; not yet tested on physical GPU.
 //! License: MIT-NoClaude-OpenAI-1.0.
 
 use std::time::Instant;
@@ -23,7 +23,7 @@ use dyalith_isa_sm75::kernels_sm75::{
 use dyalith_isa_sm75::sass_sm75::GeneratedKernelSm75;
 use dyalith_runtime::arch_dispatch::select_turing_allreduce_mode;
 
-const VERIFICATION_STATUS: &str = "statically-audited + nvdisasm-verified (awaiting live silicon)";
+const VERIFICATION_STATUS: &str = "static audit + nvdisasm check; not yet tested on physical GPU";
 
 fn upload_kernel(dev: &mut VoltaDevice, stg: usize, k: &GeneratedKernelSm75) -> Result<u64, String> {
     Sm75Backend

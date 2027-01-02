@@ -22,13 +22,17 @@ dependencies = [
  "dyalith-engine",
  "dyalith-exact-moe",
  "dyalith-formats",
+ "dyalith-hal-amdkfd",
  "dyalith-hal-nvrm",
+ "dyalith-isa-cdna",
+ "dyalith-isa-rdna",
  "dyalith-isa-sm120",
  "dyalith-isa-sm6x",
  "dyalith-isa-sm70",
  "dyalith-isa-sm75",
  "dyalith-isa-sm89",
  "dyalith-isa-sm8x",
+ "dyalith-isa-vega-rdna2",
  "dyalith-kv",
  "dyalith-runtime",
  "dyalith-sampling",
@@ -100,11 +104,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "dyalith-hal-amdkfd"
+version = "0.2.0"
+dependencies = [
+ "dyalith-core",
+]
+
+[[package]]
 name = "dyalith-hal-nvrm"
 version = "0.2.0"
 dependencies = [
  "dyalith-core",
 ]
+
+[[package]]
+name = "dyalith-isa-cdna"
+version = "0.2.0"
+
+[[package]]
+name = "dyalith-isa-rdna"
+version = "0.2.0"
 
 [[package]]
 name = "dyalith-isa-sm120"
@@ -147,6 +166,10 @@ version = "0.2.0"
 dependencies = [
  "dyalith-core",
 ]
+
+[[package]]
+name = "dyalith-isa-vega-rdna2"
+version = "0.2.0"
 
 [[package]]
 name = "dyalith-kv"
@@ -238,13 +261,17 @@ dependencies = [
  "dyalith-engine",
  "dyalith-exact-moe",
  "dyalith-formats",
+ "dyalith-hal-amdkfd",
  "dyalith-hal-nvrm",
+ "dyalith-isa-cdna",
+ "dyalith-isa-rdna",
  "dyalith-isa-sm120",
  "dyalith-isa-sm6x",
  "dyalith-isa-sm70",
  "dyalith-isa-sm75",
  "dyalith-isa-sm89",
  "dyalith-isa-sm8x",
+ "dyalith-isa-vega-rdna2",
  "dyalith-kv",
  "dyalith-runtime",
  "dyalith-sampling",
