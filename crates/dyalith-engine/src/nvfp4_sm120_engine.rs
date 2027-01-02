@@ -23,11 +23,14 @@ use dyalith_formats::qwen35_loader::{Qwen35ArchConfig, Qwen35ModelSource, Qwen35
 use dyalith_formats::safetensors::{SafeTensorsSet, StDtype};
 use dyalith_hal_nvrm::volta_dev::{BatchOp, VoltaDevice};
 use dyalith_isa_sm120::backend::Sm120Backend;
-use dyalith_isa_sm120::gemm_sm120::{emit_gemm_128x128_sm120, Sm120GemmKind};
+use dyalith_isa_sm120::gemm_sm120::{
+    emit_gemm_128x128_sm120, emit_omma_gemm_128x128x128_nvfp4_sm120, Sm120GemmKind,
+};
 use dyalith_isa_sm120::native_models_sm120::{
     build_nvfp4_fp8_lut_bytes, emit_dequant_fp8_to_bf16_sm120, emit_dequant_nvfp4_to_bf16_sm120,
-    emit_embed_lookup_bf16_f32_sm120, emit_gemv_bf16_multi_f32_sm120,
-    emit_gemv_fp8_e4m3_f32_sm120, emit_gemv_nvfp4_e4m3_f32_sm120,
+    emit_embed_lookup_bf16_f32_sm120, emit_f32_to_fp8_e4m3_pad_sm120, emit_f32_to_nvfp4_pad_sm120,
+    emit_gemv_bf16_multi_f32_sm120, emit_gemv_fp8_e4m3_f32_sm120, emit_gemv_nvfp4_e4m3_f32_sm120,
+    emit_gemv_nvfp4_swiglu_f32_sm120,
 };
 use dyalith_isa_sm120::ops_sm120::{emit_rmsnorm_f32_sm120, emit_swiglu_f32_sm120};
 use dyalith_isa_sm120::qwen35_batched_sm120::{
@@ -88,11 +91,16 @@ struct Nvfp4Kernels {
     swiglu_packed: UploadedKernel,
     gemv_bf16_multi: UploadedKernel,
     gemv_nvfp4: UploadedKernel,
+    gemv_nvfp4_swiglu: UploadedKernel,
     gemv_fp8: UploadedKernel,
     dequant_nvfp4_bf16: UploadedKernel,
     dequant_fp8_bf16: UploadedKernel,
     f32_to_bf16_pad: UploadedKernel,
+    f32_to_nvfp4_pad: UploadedKernel,
+    f32_to_fp8_pad: UploadedKernel,
     gemm_128x128_bf16: UploadedKernel,
+    qmma_128x128_fp8: UploadedKernel,
+    omma_128x128_nvfp4: UploadedKernel,
     conv1d_silu_multi: UploadedKernel,
     deltanet_multi: UploadedKernel,
     deltanet_prep_multi: UploadedKernel,
@@ -116,6 +124,7 @@ struct DeltaNetLayerGpu {
     ssm_norm: u64,
     w_ssm_out: NativeMatrix,
     post_attn_norm: u64,
+    ffn_gate_up_fused: bool,
     w_ffn_gate: NativeMatrix,
     w_ffn_up: NativeMatrix,
     w_ffn_down: NativeMatrix,
@@ -132,6 +141,7 @@ struct FullGqaLayerGpu {
     attn_k_norm: u64,
     w_o: NativeMatrix,
     post_attn_norm: u64,
+    ffn_gate_up_fused: bool,
     w_ffn_gate: NativeMatrix,
     w_ffn_up: NativeMatrix,
     w_ffn_down: NativeMatrix,
@@ -426,7 +436,11 @@ pub struct Sm120Nvfp4Qwen35Engine {
     va_ffn_up: u64,
     va_ffn_act: u64,
     va_a_bf16: u64,
+    va_a_nvfp4: u64,
+    va_a_nvfp4_s: u64,
+    va_a_fp8: u64,
     va_w_bf16: u64,
+    use_bf16_hmma_prefill: bool,
     va_logits: u64,
     va_argmax_val: u64,
     va_argmax_idx: u64,
@@ -462,9 +476,9 @@ impl Sm120Nvfp4Qwen35Engine {
         let out_toks_sys_id = dev.alloc_sysmem(4096)?;
         let out_toks_sys_va = dev.buf(out_toks_sys_id).gpu_va;
 
-        // 1. Audit & upload all 22 pure-Rust sm_120a kernels
+        // 1. Audit & upload all 27 pure-Rust sm_120a kernels (including native FP4 OMMA + FP8 QMMA + fused NVFP4 SwiGLU!)
         let backend = Sm120Backend;
-        let raw_ks: [GeneratedKernelSm120; 22] = [
+        let raw_ks: [GeneratedKernelSm120; 27] = [
             emit_rmsnorm_f32_sm120(),
             emit_res_add_rmsnorm_f32_sm120(),
             emit_embed_lookup_bf16_f32_sm120(),
@@ -472,11 +486,16 @@ impl Sm120Nvfp4Qwen35Engine {
             emit_swiglu_packed_f32_sm120(),
             emit_gemv_bf16_multi_f32_sm120(),
             emit_gemv_nvfp4_e4m3_f32_sm120(),
+            emit_gemv_nvfp4_swiglu_f32_sm120(),
             emit_gemv_fp8_e4m3_f32_sm120(),
             emit_dequant_nvfp4_to_bf16_sm120(),
             emit_dequant_fp8_to_bf16_sm120(),
             emit_f32_to_bf16_pad_sm120(),
+            emit_f32_to_nvfp4_pad_sm120(),
+            emit_f32_to_fp8_e4m3_pad_sm120(),
             emit_gemm_128x128_sm120(Sm120GemmKind::HmmaBf16),
+            emit_gemm_128x128_sm120(Sm120GemmKind::QmmaFp8E4M3),
+            emit_omma_gemm_128x128x128_nvfp4_sm120(),
             emit_conv1d_silu_k4_multi_f32_sm120(),
             emit_deltanet_multi_d128_f32_sm120(),
             emit_deltanet_prep_multi_f32_sm120(),
@@ -489,7 +508,7 @@ impl Sm120Nvfp4Qwen35Engine {
             emit_argmax_f32_stage2_multi_sm120(),
         ];
         let mut code_slab = Vec::new();
-        let mut k_offs = [0usize; 22];
+        let mut k_offs = [0usize; 27];
         for (i, k) in raw_ks.iter().enumerate() {
             backend
                 .audit_kernel(k)
@@ -519,31 +538,44 @@ impl Sm120Nvfp4Qwen35Engine {
             swiglu_packed: mk_k(4),
             gemv_bf16_multi: mk_k(5),
             gemv_nvfp4: mk_k(6),
-            gemv_fp8: mk_k(7),
-            dequant_nvfp4_bf16: mk_k(8),
-            dequant_fp8_bf16: mk_k(9),
-            f32_to_bf16_pad: mk_k(10),
-            gemm_128x128_bf16: mk_k(11),
-            conv1d_silu_multi: mk_k(12),
-            deltanet_multi: mk_k(13),
-            deltanet_prep_multi: mk_k(14),
-            deltanet_slim_multi: mk_k(15),
-            rmsnorm_gated_multi: mk_k(16),
-            head_norm_rope_multi: mk_k(17),
-            attn_causal_multi: mk_k(18),
-            attn_causal_br8: mk_k(19),
-            argmax_s1_multi: mk_k(20),
-            argmax_s2_multi: mk_k(21),
+            gemv_nvfp4_swiglu: mk_k(7),
+            gemv_fp8: mk_k(8),
+            dequant_nvfp4_bf16: mk_k(9),
+            dequant_fp8_bf16: mk_k(10),
+            f32_to_bf16_pad: mk_k(11),
+            f32_to_nvfp4_pad: mk_k(12),
+            f32_to_fp8_pad: mk_k(13),
+            gemm_128x128_bf16: mk_k(14),
+            qmma_128x128_fp8: mk_k(15),
+            omma_128x128_nvfp4: mk_k(16),
+            conv1d_silu_multi: mk_k(17),
+            deltanet_multi: mk_k(18),
+            deltanet_prep_multi: mk_k(19),
+            deltanet_slim_multi: mk_k(20),
+            rmsnorm_gated_multi: mk_k(21),
+            head_norm_rope_multi: mk_k(22),
+            attn_causal_multi: mk_k(23),
+            attn_causal_br8: mk_k(24),
+            argmax_s1_multi: mk_k(25),
+            argmax_s2_multi: mk_k(26),
         };
 
-        // 2. Allocate scratch activation + 100 MiB reusable BF16 Tensor Core weight scratch + 3 KiB LUT + RoPE tables
+        // 2. Allocate scratch activation + compact FP4/FP8 TC activation buffers (+ optional BF16 fallback)
+        let use_bf16_hmma_prefill = std::env::var("DYALITH_SM120_NVFP4_BF16_PREFILL")
+            .ok()
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
         let mc = PREFILL_MAX_CHUNK;
         let conv_ch = cfg.conv_channels();
         let qk_dim = cfg.n_heads * cfg.head_dim * 2;
         let max_k = cfg.inter_dim.max(cfg.hidden_dim).max(cfg.ssm_inner_size).max(cfg.n_heads * cfg.head_dim);
-        let max_w_bf16 = (cfg.inter_dim * cfg.hidden_dim * 2)
-            .max(conv_ch * cfg.hidden_dim * 2)
-            .max(qk_dim * cfg.hidden_dim * 2); // >= 100.6 MiB for Qwen3.5-9B
+        let max_w_bf16 = if use_bf16_hmma_prefill {
+            (cfg.inter_dim * cfg.hidden_dim * 2)
+                .max(conv_ch * cfg.hidden_dim * 2)
+                .max(qk_dim * cfg.hidden_dim * 2)
+        } else {
+            4096 // Native FP4 OMMA + FP8 QMMA need ZERO dequantized BF16 weight scratch (saves ~100 MiB VRAM!)
+        };
         let mut sc = 0usize;
         let mut slot = |bytes: usize| -> usize {
             let off = (sc + 255) & !255;
@@ -563,7 +595,10 @@ impl Sm120Nvfp4Qwen35Engine {
         let o_fg = slot(mc * cfg.inter_dim * 4);
         let o_fu = slot(mc * cfg.inter_dim * 4);
         let o_fa = slot(mc * cfg.inter_dim * 4);
-        let o_abf16 = slot(mc * max_k * 2);
+        let o_abf16 = slot(if use_bf16_hmma_prefill { mc * max_k * 2 } else { 4096 });
+        let o_anvfp4 = slot(mc * (max_k / 2));
+        let o_anvfp4_s = slot(mc * (max_k / 16));
+        let o_afp8 = slot(mc * max_k);
         let o_wbf16 = slot(max_w_bf16);
         let o_logits = slot(cfg.vocab_size * 4);
         let o_av = slot(256 * 4);
@@ -641,8 +676,28 @@ impl Sm120Nvfp4Qwen35Engine {
             count_mat(&fg);
             count_mat(&fu);
             count_mat(&fd);
-            let fg_t = fg.push_into(&mut sb);
-            let fu_t = fu.push_into(&mut sb);
+            // Zero-extra-VRAM contiguous [gate || up] layout when both are NVFP4 so M=1 decode uses fused gemv_nvfp4_swiglu!
+            let (ffn_gate_up_fused, fg_t, fu_t) = match (&fg, &fu) {
+                (
+                    CpuNativeMat::Nvfp4 { w: wg, s: sg, global_scale: gsg, n_rows: ng, k_dim: kg },
+                    CpuNativeMat::Nvfp4 { w: wu, s: su, global_scale: gsu, n_rows: nu, k_dim: ku },
+                ) if ng == nu && kg == ku && wg.len() % 256 == 0 && sg.len() % 256 == 0 => {
+                    let mut w_cat = Vec::with_capacity(wg.len() + wu.len());
+                    w_cat.extend_from_slice(wg);
+                    w_cat.extend_from_slice(wu);
+                    let mut s_cat = Vec::with_capacity(sg.len() + su.len());
+                    s_cat.extend_from_slice(sg);
+                    s_cat.extend_from_slice(su);
+                    let w_off = sb.push(&w_cat);
+                    let s_off = sb.push(&s_cat);
+                    (
+                        true,
+                        (w_off, s_off, *gsg, 0, *ng, *kg),
+                        (w_off + wg.len(), s_off + sg.len(), *gsu, 0, *nu, *ku),
+                    )
+                }
+                _ => (false, fg.push_into(&mut sb), fu.push_into(&mut sb)),
+            };
             let fd_t = fd.push_into(&mut sb);
 
             if !cfg.is_full_attn(li) {
@@ -694,6 +749,7 @@ impl Sm120Nvfp4Qwen35Engine {
                     ssm_norm: base + sn_o as u64,
                     w_ssm_out: to_native_mat(base, wout_t),
                     post_attn_norm: base + post_norm_o as u64,
+                    ffn_gate_up_fused,
                     w_ffn_gate: to_native_mat(base, fg_t),
                     w_ffn_up: to_native_mat(base, fu_t),
                     w_ffn_down: to_native_mat(base, fd_t),
@@ -734,6 +790,7 @@ impl Sm120Nvfp4Qwen35Engine {
                     attn_k_norm: base + kn_o as u64,
                     w_o: to_native_mat(base, wo_t),
                     post_attn_norm: base + post_norm_o as u64,
+                    ffn_gate_up_fused,
                     w_ffn_gate: to_native_mat(base, fg_t),
                     w_ffn_up: to_native_mat(base, fu_t),
                     w_ffn_down: to_native_mat(base, fd_t),
@@ -806,7 +863,11 @@ impl Sm120Nvfp4Qwen35Engine {
             va_ffn_up: sb_va + o_fu as u64,
             va_ffn_act: sb_va + o_fa as u64,
             va_a_bf16: sb_va + o_abf16 as u64,
+            va_a_nvfp4: sb_va + o_anvfp4 as u64,
+            va_a_nvfp4_s: sb_va + o_anvfp4_s as u64,
+            va_a_fp8: sb_va + o_afp8 as u64,
             va_w_bf16: sb_va + o_wbf16 as u64,
+            use_bf16_hmma_prefill,
             va_logits: sb_va + o_logits as u64,
             va_argmax_val: sb_va + o_av as u64,
             va_argmax_idx: sb_va + o_ai as u64,
@@ -908,8 +969,32 @@ impl Sm120Nvfp4Qwen35Engine {
         plan.push((self.kernels.f32_to_bf16_pad, (((k_dim / 8) + 255) / 256, m_pad as u16, 1), p, 24, wait));
     }
 
-    /// Dequantize native NVFP4/FP8 weight into reusable BF16 scratch + execute `102.7 TFLOP/s` `HMMA.16816.BF16` GEMM!
-    fn push_hmma_prefill_mat(
+    fn push_f32_to_nvfp4(&self, plan: &mut Vec<OpPlanEntry>, p_src: u64, m_real: u32, m_pad: u32, k_dim: u32, pre_scale: f32, wait: bool) {
+        let mut p = [0u8; 64];
+        p[0..8].copy_from_slice(&p_src.to_le_bytes());
+        p[8..16].copy_from_slice(&self.va_a_nvfp4.to_le_bytes());
+        p[16..24].copy_from_slice(&self.va_a_nvfp4_s.to_le_bytes());
+        p[24..32].copy_from_slice(&self.va_lut_fp8.to_le_bytes());
+        p[32..36].copy_from_slice(&m_real.to_le_bytes());
+        p[36..40].copy_from_slice(&k_dim.to_le_bytes());
+        p[40..44].copy_from_slice(&pre_scale.to_le_bytes());
+        plan.push((self.kernels.f32_to_nvfp4_pad, (((k_dim / 64) + 255) / 256, m_pad as u16, 1), p, 44, wait));
+    }
+
+    fn push_f32_to_fp8(&self, plan: &mut Vec<OpPlanEntry>, p_src: u64, m_real: u32, m_pad: u32, k_dim: u32, pre_scale: f32, wait: bool) {
+        let mut p = [0u8; 64];
+        p[0..8].copy_from_slice(&p_src.to_le_bytes());
+        p[8..16].copy_from_slice(&self.va_a_fp8.to_le_bytes());
+        p[16..20].copy_from_slice(&m_real.to_le_bytes());
+        p[20..24].copy_from_slice(&k_dim.to_le_bytes());
+        p[24..28].copy_from_slice(&pre_scale.to_le_bytes());
+        plan.push((self.kernels.f32_to_fp8_pad, (((k_dim / 8) + 255) / 256, m_pad as u16, 1), p, 28, wait));
+    }
+
+    /// Execute prefill matmul using native Blackwell **`OMMA.SF.16864` NVFP4 (~400+ TF)** or
+    /// **`QMMA.16832` FP8 (~205+ TF)** directly on unmodified SafeTensors weights (or optional BF16 HMMA fallback)!
+    #[allow(clippy::too_many_arguments)]
+    fn push_tc_prefill_mat(
         &self,
         plan: &mut Vec<OpPlanEntry>,
         mat: NativeMatrix,
@@ -917,9 +1002,55 @@ impl Sm120Nvfp4Qwen35Engine {
         p_y: u64,
         m_real: u16,
         m_pad: u32,
+        a_pre_scale: f32,
         wait: bool,
     ) {
-        if m_pad % 128 != 0 || mat.n_rows % 128 != 0 || mat.k_dim % 32 != 0 {
+        if !self.use_bf16_hmma_prefill && m_pad % 128 == 0 && mat.n_rows % 128 == 0 {
+            match mat.kind {
+                NativeMatKind::Nvfp4 { scale_va, global_scale } if mat.k_dim % 128 == 0 => {
+                    let alpha = global_scale / a_pre_scale;
+                    let mut p = [0u8; 64];
+                    p[0..8].copy_from_slice(&self.va_a_nvfp4.to_le_bytes());
+                    p[8..16].copy_from_slice(&mat.w_va.to_le_bytes());
+                    p[16..24].copy_from_slice(&self.va_a_nvfp4_s.to_le_bytes());
+                    p[24..32].copy_from_slice(&scale_va.to_le_bytes());
+                    p[32..40].copy_from_slice(&p_y.to_le_bytes());
+                    p[40..44].copy_from_slice(&m_pad.to_le_bytes());
+                    p[44..48].copy_from_slice(&mat.n_rows.to_le_bytes());
+                    p[48..52].copy_from_slice(&(mat.k_dim / 2).to_le_bytes());
+                    p[52..56].copy_from_slice(&alpha.to_le_bytes());
+                    plan.push((
+                        self.kernels.omma_128x128_nvfp4,
+                        (mat.n_rows / 128, (m_pad / 128) as u16, 1),
+                        p,
+                        56,
+                        wait,
+                    ));
+                    return;
+                }
+                NativeMatKind::Fp8 { weight_scale } if mat.k_dim % 64 == 0 => {
+                    let alpha = weight_scale / a_pre_scale;
+                    let mut p = [0u8; 64];
+                    p[0..8].copy_from_slice(&self.va_a_fp8.to_le_bytes());
+                    p[8..16].copy_from_slice(&mat.w_va.to_le_bytes());
+                    p[16..24].copy_from_slice(&p_y.to_le_bytes());
+                    p[24..28].copy_from_slice(&m_pad.to_le_bytes());
+                    p[28..32].copy_from_slice(&mat.n_rows.to_le_bytes());
+                    p[32..36].copy_from_slice(&mat.k_dim.to_le_bytes());
+                    p[36..40].copy_from_slice(&alpha.to_le_bytes());
+                    plan.push((
+                        self.kernels.qmma_128x128_fp8,
+                        (mat.n_rows / 128, (m_pad / 128) as u16, 1),
+                        p,
+                        40,
+                        wait,
+                    ));
+                    return;
+                }
+                _ => {}
+            }
+        }
+        if !self.use_bf16_hmma_prefill || m_pad % 128 != 0 || mat.n_rows % 128 != 0 || mat.k_dim % 32 != 0 {
             self.push_native_gemv(plan, mat, p_x_f32, p_y, m_real, wait);
             return;
         }
@@ -1061,7 +1192,7 @@ impl Sm120Nvfp4Qwen35Engine {
             } else {
                 None
             };
-            let (post_norm, w_fg, w_fu, w_fd) = match layer {
+            let (post_norm, fused_gu, w_fg, w_fu, w_fd) = match layer {
                 Nvfp4LayerGpu::DeltaNet(dn) => {
                     self.push_native_gemv(&mut plan, dn.w_qkv, self.va_x_norm, self.va_qkv, m_u16, true);
                     self.push_native_gemv(&mut plan, dn.w_gate, self.va_x_norm, self.va_z, m_u16, false);
@@ -1088,7 +1219,7 @@ impl Sm120Nvfp4Qwen35Engine {
                         plan.push((self.kernels.rmsnorm_gated_multi, (32, m_u16, 1), p, 36, true));
                     }
                     self.push_native_gemv(&mut plan, dn.w_ssm_out, self.va_o_gated, self.va_attn_out, m_u16, true);
-                    (dn.post_attn_norm, dn.w_ffn_gate, dn.w_ffn_up, dn.w_ffn_down)
+                    (dn.post_attn_norm, dn.ffn_gate_up_fused, dn.w_ffn_gate, dn.w_ffn_up, dn.w_ffn_down)
                 }
                 Nvfp4LayerGpu::FullGqa(g) => {
                     let q_stride = (self.cfg.n_heads * self.cfg.head_dim * 2) as u32;
@@ -1142,13 +1273,31 @@ impl Sm120Nvfp4Qwen35Engine {
                         plan.push((self.kernels.attn_causal_multi, (nh, m_u16, 1), p, 64, true));
                     }
                     self.push_native_gemv(&mut plan, g.w_o, self.va_o_gated, self.va_attn_out, m_u16, true);
-                    (g.post_attn_norm, g.w_ffn_gate, g.w_ffn_up, g.w_ffn_down)
+                    (g.post_attn_norm, g.ffn_gate_up_fused, g.w_ffn_gate, g.w_ffn_up, g.w_ffn_down)
                 }
             };
             self.push_res_add_rmsnorm(&mut plan, self.va_x, self.va_attn_out, post_norm, self.va_x_norm, m_u32, true);
-            self.push_native_gemv(&mut plan, w_fg, self.va_x_norm, self.va_ffn_gate, m_u16, true);
-            self.push_native_gemv(&mut plan, w_fu, self.va_x_norm, self.va_ffn_up, m_u16, false);
-            {
+            if m_real == 1 && fused_gu {
+                if let (
+                    NativeMatKind::Nvfp4 { scale_va: s_gu, global_scale: gs_g },
+                    NativeMatKind::Nvfp4 { global_scale: gs_u, .. },
+                ) = (w_fg.kind, w_fu.kind)
+                {
+                    let mut p = [0u8; 64];
+                    p[0..8].copy_from_slice(&w_fg.w_va.to_le_bytes());
+                    p[8..16].copy_from_slice(&s_gu.to_le_bytes());
+                    p[16..24].copy_from_slice(&self.va_x_norm.to_le_bytes());
+                    p[24..32].copy_from_slice(&self.va_ffn_act.to_le_bytes());
+                    p[32..40].copy_from_slice(&self.va_lut.to_le_bytes());
+                    p[40..44].copy_from_slice(&inter.to_le_bytes());
+                    p[44..48].copy_from_slice(&w_fg.k_dim.to_le_bytes());
+                    p[48..52].copy_from_slice(&gs_g.to_le_bytes());
+                    p[52..56].copy_from_slice(&gs_u.to_le_bytes());
+                    plan.push((self.kernels.gemv_nvfp4_swiglu, ((inter + 7) / 8, 1, 1), p, 56, true));
+                }
+            } else {
+                self.push_native_gemv(&mut plan, w_fg, self.va_x_norm, self.va_ffn_gate, m_u16, true);
+                self.push_native_gemv(&mut plan, w_fu, self.va_x_norm, self.va_ffn_up, m_u16, false);
                 let mut p = [0u8; 64];
                 p[0..8].copy_from_slice(&self.va_ffn_gate.to_le_bytes());
                 p[8..16].copy_from_slice(&self.va_ffn_up.to_le_bytes());
@@ -1204,11 +1353,21 @@ impl Sm120Nvfp4Qwen35Engine {
             } else {
                 None
             };
-            self.push_f32_to_bf16(&mut plan, self.va_x_norm, m_u32, m_pad, h, true);
+            const FP8_PRE_SCALE: f32 = 8.0;
+            const NVFP4_PRE_SCALE: f32 = 16.0;
             let (post_norm, w_fg, w_fu, w_fd) = match layer {
                 Nvfp4LayerGpu::DeltaNet(dn) => {
-                    self.push_hmma_prefill_mat(&mut plan, dn.w_qkv, self.va_x_norm, self.va_qkv, m_u16, m_pad, true);
-                    self.push_hmma_prefill_mat(&mut plan, dn.w_gate, self.va_x_norm, self.va_z, m_u16, m_pad, true);
+                    if self.use_bf16_hmma_prefill {
+                        self.push_f32_to_bf16(&mut plan, self.va_x_norm, m_u32, m_pad, h, true);
+                    } else if matches!(dn.w_qkv.kind, NativeMatKind::Nvfp4 { .. }) {
+                        self.push_f32_to_nvfp4(&mut plan, self.va_x_norm, m_u32, m_pad, h, NVFP4_PRE_SCALE, true);
+                    } else {
+                        self.push_f32_to_fp8(&mut plan, self.va_x_norm, m_u32, m_pad, h, FP8_PRE_SCALE, true);
+                    }
+                    let attn_ps = if matches!(dn.w_qkv.kind, NativeMatKind::Nvfp4 { .. }) { NVFP4_PRE_SCALE } else { FP8_PRE_SCALE };
+                    let conc_wait = self.use_bf16_hmma_prefill;
+                    self.push_tc_prefill_mat(&mut plan, dn.w_qkv, self.va_x_norm, self.va_qkv, m_u16, m_pad, attn_ps, true);
+                    self.push_tc_prefill_mat(&mut plan, dn.w_gate, self.va_x_norm, self.va_z, m_u16, m_pad, attn_ps, conc_wait);
                     self.push_native_gemv(&mut plan, dn.w_alpha_beta, self.va_x_norm, self.va_alpha_beta, m_u16, false);
                     {
                         let mut p = [0u8; 64];
@@ -1231,16 +1390,32 @@ impl Sm120Nvfp4Qwen35Engine {
                         p[32..36].copy_from_slice(&eps.to_le_bytes());
                         plan.push((self.kernels.rmsnorm_gated_multi, (32, m_u16, 1), p, 36, true));
                     }
-                    self.push_f32_to_bf16(&mut plan, self.va_o_gated, m_u32, m_pad, dn.w_ssm_out.k_dim, true);
-                    self.push_hmma_prefill_mat(&mut plan, dn.w_ssm_out, self.va_o_gated, self.va_attn_out, m_u16, m_pad, true);
+                    let out_ps = if matches!(dn.w_ssm_out.kind, NativeMatKind::Nvfp4 { .. }) { NVFP4_PRE_SCALE } else { FP8_PRE_SCALE };
+                    if self.use_bf16_hmma_prefill {
+                        self.push_f32_to_bf16(&mut plan, self.va_o_gated, m_u32, m_pad, dn.w_ssm_out.k_dim, true);
+                    } else if matches!(dn.w_ssm_out.kind, NativeMatKind::Nvfp4 { .. }) {
+                        self.push_f32_to_nvfp4(&mut plan, self.va_o_gated, m_u32, m_pad, dn.w_ssm_out.k_dim, out_ps, true);
+                    } else {
+                        self.push_f32_to_fp8(&mut plan, self.va_o_gated, m_u32, m_pad, dn.w_ssm_out.k_dim, out_ps, true);
+                    }
+                    self.push_tc_prefill_mat(&mut plan, dn.w_ssm_out, self.va_o_gated, self.va_attn_out, m_u16, m_pad, out_ps, true);
                     (dn.post_attn_norm, dn.w_ffn_gate, dn.w_ffn_up, dn.w_ffn_down)
                 }
                 Nvfp4LayerGpu::FullGqa(g) => {
                     let q_stride = (self.cfg.n_heads * self.cfg.head_dim * 2) as u32;
                     let v_dst = g.v_cache + (pos_base as u64) * (kv_dim as u64) * 4;
-                    self.push_hmma_prefill_mat(&mut plan, g.w_q, self.va_x_norm, self.va_qkv, m_u16, m_pad, true);
-                    self.push_hmma_prefill_mat(&mut plan, g.w_k, self.va_x_norm, self.va_conv_out, m_u16, m_pad, true);
-                    self.push_hmma_prefill_mat(&mut plan, g.w_v, self.va_x_norm, v_dst, m_u16, m_pad, true);
+                    let attn_ps = if matches!(g.w_q.kind, NativeMatKind::Nvfp4 { .. }) { NVFP4_PRE_SCALE } else { FP8_PRE_SCALE };
+                    if self.use_bf16_hmma_prefill {
+                        self.push_f32_to_bf16(&mut plan, self.va_x_norm, m_u32, m_pad, h, true);
+                    } else if matches!(g.w_q.kind, NativeMatKind::Nvfp4 { .. }) {
+                        self.push_f32_to_nvfp4(&mut plan, self.va_x_norm, m_u32, m_pad, h, attn_ps, true);
+                    } else {
+                        self.push_f32_to_fp8(&mut plan, self.va_x_norm, m_u32, m_pad, h, attn_ps, true);
+                    }
+                    let conc_wait = self.use_bf16_hmma_prefill;
+                    self.push_tc_prefill_mat(&mut plan, g.w_q, self.va_x_norm, self.va_qkv, m_u16, m_pad, attn_ps, true);
+                    self.push_tc_prefill_mat(&mut plan, g.w_k, self.va_x_norm, self.va_conv_out, m_u16, m_pad, attn_ps, conc_wait);
+                    self.push_tc_prefill_mat(&mut plan, g.w_v, self.va_x_norm, v_dst, m_u16, m_pad, attn_ps, conc_wait);
                     {
                         let mut p = [0u8; 64];
                         p[0..8].copy_from_slice(&self.va_qkv.to_le_bytes());
@@ -1286,15 +1461,30 @@ impl Sm120Nvfp4Qwen35Engine {
                         p[60..64].copy_from_slice(&(nh | (m_u32 << 16)).to_le_bytes());
                         plan.push((self.kernels.attn_causal_br8, (nh, ((m_real + 7) / 8) as u16, 1), p, 64, true));
                     }
-                    self.push_f32_to_bf16(&mut plan, self.va_o_gated, m_u32, m_pad, g.w_o.k_dim, true);
-                    self.push_hmma_prefill_mat(&mut plan, g.w_o, self.va_o_gated, self.va_attn_out, m_u16, m_pad, true);
+                    let o_ps = if matches!(g.w_o.kind, NativeMatKind::Nvfp4 { .. }) { NVFP4_PRE_SCALE } else { FP8_PRE_SCALE };
+                    if self.use_bf16_hmma_prefill {
+                        self.push_f32_to_bf16(&mut plan, self.va_o_gated, m_u32, m_pad, g.w_o.k_dim, true);
+                    } else if matches!(g.w_o.kind, NativeMatKind::Nvfp4 { .. }) {
+                        self.push_f32_to_nvfp4(&mut plan, self.va_o_gated, m_u32, m_pad, g.w_o.k_dim, o_ps, true);
+                    } else {
+                        self.push_f32_to_fp8(&mut plan, self.va_o_gated, m_u32, m_pad, g.w_o.k_dim, o_ps, true);
+                    }
+                    self.push_tc_prefill_mat(&mut plan, g.w_o, self.va_o_gated, self.va_attn_out, m_u16, m_pad, o_ps, true);
                     (g.post_attn_norm, g.w_ffn_gate, g.w_ffn_up, g.w_ffn_down)
                 }
             };
             self.push_res_add_rmsnorm(&mut plan, self.va_x, self.va_attn_out, post_norm, self.va_x_norm, m_u32, true);
-            self.push_f32_to_bf16(&mut plan, self.va_x_norm, m_u32, m_pad, h, true);
-            self.push_hmma_prefill_mat(&mut plan, w_fg, self.va_x_norm, self.va_ffn_gate, m_u16, m_pad, true);
-            self.push_hmma_prefill_mat(&mut plan, w_fu, self.va_x_norm, self.va_ffn_up, m_u16, m_pad, true);
+            let ffn_ps = if matches!(w_fg.kind, NativeMatKind::Nvfp4 { .. }) { NVFP4_PRE_SCALE } else { FP8_PRE_SCALE };
+            if self.use_bf16_hmma_prefill {
+                self.push_f32_to_bf16(&mut plan, self.va_x_norm, m_u32, m_pad, h, true);
+            } else if matches!(w_fg.kind, NativeMatKind::Nvfp4 { .. }) {
+                self.push_f32_to_nvfp4(&mut plan, self.va_x_norm, m_u32, m_pad, h, ffn_ps, true);
+            } else {
+                self.push_f32_to_fp8(&mut plan, self.va_x_norm, m_u32, m_pad, h, ffn_ps, true);
+            }
+            let conc_wait = self.use_bf16_hmma_prefill;
+            self.push_tc_prefill_mat(&mut plan, w_fg, self.va_x_norm, self.va_ffn_gate, m_u16, m_pad, ffn_ps, true);
+            self.push_tc_prefill_mat(&mut plan, w_fu, self.va_x_norm, self.va_ffn_up, m_u16, m_pad, ffn_ps, conc_wait);
             {
                 let mut p = [0u8; 64];
                 p[0..8].copy_from_slice(&self.va_ffn_gate.to_le_bytes());
@@ -1304,8 +1494,15 @@ impl Sm120Nvfp4Qwen35Engine {
                 plan.push((self.kernels.swiglu, ((m_u32 * inter + 255) / 256, 1, 1), p, 28, true));
             }
             if let Some(nn) = next_norm {
-                self.push_f32_to_bf16(&mut plan, self.va_ffn_act, m_u32, m_pad, inter, true);
-                self.push_hmma_prefill_mat(&mut plan, w_fd, self.va_ffn_act, self.va_o_gated, m_u16, m_pad, true);
+                let fd_ps = if matches!(w_fd.kind, NativeMatKind::Nvfp4 { .. }) { NVFP4_PRE_SCALE } else { FP8_PRE_SCALE };
+                if self.use_bf16_hmma_prefill {
+                    self.push_f32_to_bf16(&mut plan, self.va_ffn_act, m_u32, m_pad, inter, true);
+                } else if matches!(w_fd.kind, NativeMatKind::Nvfp4 { .. }) {
+                    self.push_f32_to_nvfp4(&mut plan, self.va_ffn_act, m_u32, m_pad, inter, fd_ps, true);
+                } else {
+                    self.push_f32_to_fp8(&mut plan, self.va_ffn_act, m_u32, m_pad, inter, fd_ps, true);
+                }
+                self.push_tc_prefill_mat(&mut plan, w_fd, self.va_ffn_act, self.va_o_gated, m_u16, m_pad, fd_ps, true);
                 self.push_res_add_rmsnorm(&mut plan, self.va_x, self.va_o_gated, nn, self.va_x_norm, m_u32, true);
             }
         }

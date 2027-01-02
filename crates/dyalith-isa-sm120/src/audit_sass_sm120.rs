@@ -25,6 +25,7 @@ pub struct KernelAuditReportSm120 {
     pub max_gpr_used: u8,
     pub imma_count: usize,
     pub hmma_count: usize,
+    pub qmma_count: usize,
     pub omma_count: usize,
     pub violations: Vec<String>,
 }
@@ -86,6 +87,7 @@ pub fn audit_kernel_sm120(k: &GeneratedKernelSm120) -> KernelAuditReportSm120 {
     let mut saw_exit = false;
     let mut imma_count = 0usize;
     let mut hmma_count = 0usize;
+    let mut qmma_count = 0usize;
     let mut omma_count = 0usize;
     // Track cycles elapsed since the last instruction armed each write barrier (0..6).
     // Measured live on Blackwell GB203 (RTX 5080): a write barrier needs >= 2 stall cycles
@@ -201,7 +203,22 @@ pub fn audit_kernel_sm120(k: &GeneratedKernelSm120) -> KernelAuditReportSm120 {
                 check_reg(idx, "HMMA.Rb", rb, 2, &mut violations);
                 check_reg(idx, "HMMA.Rc", rc, 4, &mut violations);
             }
-            // OMMA.SF.16864.F32.E2M1.E2M1.E8
+            // QMMA.16832.F32.E4M3.E4M3 (FP8 Tensor Core MMA)
+            0x27a => {
+                qmma_count += 1;
+                if rd & 3 != 0 || ra & 3 != 0 || rb & 1 != 0 || (rc != RZ && rc & 3 != 0) {
+                    violations.push(format!(
+                        "{}: pc=0x{:04x} misaligned QMMA operands Rd=R{rd} Ra=R{ra} Rb=R{rb} Rc=R{rc}",
+                        k.name,
+                        idx * 16
+                    ));
+                }
+                check_reg(idx, "QMMA.Rd", rd, 4, &mut violations);
+                check_reg(idx, "QMMA.Ra", ra, 4, &mut violations);
+                check_reg(idx, "QMMA.Rb", rb, 2, &mut violations);
+                check_reg(idx, "QMMA.Rc", rc, 4, &mut violations);
+            }
+            // OMMA.SF.16864.F32.E2M1.E2M1.{E8,UE4M3.4X}
             0x47f => {
                 omma_count += 1;
                 let r_sa = ((lo >> 40) & 0xFF) as u8;
@@ -256,7 +273,7 @@ pub fn audit_kernel_sm120(k: &GeneratedKernelSm120) -> KernelAuditReportSm120 {
                 };
                 check_reg(idx, "Rd", rd, span, &mut violations);
             }
-            // Arithmetic with Rd, Ra
+            // Arithmetic with Rd, Ra (+ optional Rb/Rc)
             0x235 | 0x835 | 0x210 | 0x810 | 0x224 | 0x824 | 0x227 | 0x827 | 0x219 | 0x819
             | 0x212 | 0x812 | 0x816 | 0x207 | 0x221 | 0x421 | 0x220 | 0x820 | 0x223 | 0x209
             | 0x230 | 0x23e | 0xf89 | 0x589 => {
@@ -267,6 +284,10 @@ pub fn audit_kernel_sm120(k: &GeneratedKernelSm120) -> KernelAuditReportSm120 {
                 };
                 check_reg(idx, "Rd", rd, span, &mut violations);
                 check_reg(idx, "Ra", ra, span, &mut violations);
+                if op12 == 0x23e {
+                    check_reg(idx, "F2FP.Rb", rb, 1, &mut violations);
+                    check_reg(idx, "F2FP.Rc", rc, 1, &mut violations);
+                }
             }
             // LDS
             0x984 => {
@@ -326,6 +347,7 @@ pub fn audit_kernel_sm120(k: &GeneratedKernelSm120) -> KernelAuditReportSm120 {
         max_gpr_used,
         imma_count,
         hmma_count,
+        qmma_count,
         omma_count,
         violations,
     }
