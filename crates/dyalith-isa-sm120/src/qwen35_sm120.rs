@@ -1861,6 +1861,7 @@ pub fn all_sm120_qwen35_kernels() -> Vec<GeneratedKernelSm120> {
         emit_argmax_f32_stage2_val_sm120(),
     ];
     ks.extend(crate::qwen35_batched_sm120::all_sm120_qwen35_batched_kernels());
+    ks.extend(crate::native_models_sm120::all_sm120_native_model_kernels());
     ks
 }
 

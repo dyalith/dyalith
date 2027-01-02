@@ -2622,7 +2622,7 @@ pub fn run_http_server(cfg: MayaConfig) -> Result<(), String> {
                     {
                         let gguf_p = md.to_path_buf();
                         let req_gpu = cfg.gpus.first().copied();
-                        let max_seq = if cfg.max_context > 0 && cfg.max_context <= 32768 {
+                        let max_seq = if cfg.max_context > 0 && cfg.max_context <= 131_072 {
                             cfg.max_context
                         } else {
                             4096

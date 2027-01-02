@@ -1216,23 +1216,59 @@ fn render_gpu_panel(st: &FrameState<'_>, w: usize, h: usize) -> Vec<String> {
         }
     }
 
-    let gpu_title = if st.gpus.is_empty() {
-        "GPUs · Auto-Scan (0 CUDA)".to_string()
-    } else if st.gpus.len() == 4 && st.gpus.iter().all(|g| g.name.contains("V100") || g.name.contains("PG500")) {
-        if inner_w < 58 {
-            "GPUs · 4× Volta".to_string()
-        } else {
-            "GPUs · 4× Volta PCIe (0 CUDA)".to_string()
-        }
-    } else {
+    let gpu_title = if inner_w < 58 && !st.gpus.is_empty() {
         let first_short = shorten_gpu_name(&st.gpus[0].name);
-        if inner_w < 58 {
-            format!("GPUs · {}× {}", st.gpus.len(), first_short)
-        } else {
-            format!("GPUs · {}× {} (0 CUDA)", st.gpus.len(), first_short)
-        }
+        format!("GPUs · {}× {}", st.gpus.len(), first_short)
+    } else {
+        format_gpu_panel_title(&st.gpus)
     };
     box_panel(&gpu_title, &hdr_right, &rows, w, h, th)
+}
+
+pub(crate) fn format_gpu_panel_title(gpus: &[GpuStat]) -> String {
+    if gpus.is_empty() {
+        return "GPUs · 0 CUDA".to_string();
+    }
+    let n = gpus.len();
+    let raw = gpus[0].name.trim();
+    let lower = raw.to_ascii_lowercase();
+    let is_amd = lower.contains("amd")
+        || lower.contains("instinct")
+        || lower.contains("radeon")
+        || lower.contains("mi350")
+        || lower.contains("mi300")
+        || lower.contains("mi250")
+        || lower.contains("mi210")
+        || lower.contains("mi50");
+    if is_amd {
+        let stripped = raw
+            .strip_prefix("AMD ")
+            .unwrap_or(raw)
+            .trim();
+        let label = if stripped.is_empty() { "AMD GPU" } else { stripped };
+        return format!("GPUs · {n}× {label} (0 ROCm)");
+    }
+    let short = if lower.contains("v100") || lower.contains("pg500") || lower.contains("volta") {
+        "Volta PCIe".to_string()
+    } else {
+        let stripped = raw
+            .strip_prefix("NVIDIA GeForce ")
+            .or_else(|| raw.strip_prefix("NVIDIA "))
+            .unwrap_or(raw)
+            .trim();
+        let is_bw = lower.contains("rtx 50")
+            || lower.contains("rtx pro 6000")
+            || lower.contains("b200")
+            || lower.contains("gb20");
+        if is_bw && !stripped.to_ascii_lowercase().contains("blackwell") {
+            format!("Blackwell {stripped}")
+        } else if stripped.is_empty() {
+            "GPU".to_string()
+        } else {
+            stripped.to_string()
+        }
+    };
+    format!("GPUs · {n}× {short} (0 CUDA)")
 }
 
 fn render_cpu_mem_panel(st: &FrameState<'_>, w: usize, h: usize) -> Vec<String> {
@@ -2623,6 +2659,49 @@ mod tests {
         assert_eq!(format_effort_badge("max", 100), "max(100)");
         assert_eq!(format_effort_badge("63", 63), "63/100");
         assert_eq!(format_effort_badge("", 0), "-");
+        assert_eq!(format_gpu_panel_title(&[]), "GPUs · 0 CUDA");
+        let bw_gpu = vec![GpuStat {
+            idx: 0,
+            name: "NVIDIA GeForce RTX 5080".to_string(),
+            util_pct: 82.0,
+            mem_used_mib: 6120,
+            mem_total_mib: 16303,
+            temp_c: 36,
+            power_w: 185.0,
+            sm_mhz: 2730,
+            ecc_uncorr: 0,
+        }];
+        assert_eq!(
+            format_gpu_panel_title(&bw_gpu),
+            "GPUs · 1× Blackwell RTX 5080 (0 CUDA)"
+        );
+        let v100s = vec![
+            GpuStat {
+                idx: 0,
+                name: "Tesla V100-PCIE-32GB".to_string(),
+                ..GpuStat::default()
+            };
+            4
+        ];
+        assert_eq!(format_gpu_panel_title(&v100s), "GPUs · 4× Volta PCIe (0 CUDA)");
+        let mi350x = vec![GpuStat {
+            idx: 0,
+            name: "AMD Instinct MI350X".to_string(),
+            ..GpuStat::default()
+        }];
+        assert_eq!(
+            format_gpu_panel_title(&mi350x),
+            "GPUs · 1× Instinct MI350X (0 ROCm)"
+        );
+        let radeon = vec![GpuStat {
+            idx: 0,
+            name: "AMD Radeon RX 9070 XT".to_string(),
+            ..GpuStat::default()
+        }];
+        assert_eq!(
+            format_gpu_panel_title(&radeon),
+            "GPUs · 1× Radeon RX 9070 XT (0 ROCm)"
+        );
 
         // Also test live prefill rendering path + dynamic 10M TurboQuant KV title
         let mut pf_metrics = metrics.clone();

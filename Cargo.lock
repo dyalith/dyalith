@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "dyalith-brain"
-version = "0.2.0"
+version = "0.5.1"
 dependencies = [
  "dyalith-config",
  "dyalith-core",
@@ -13,7 +13,7 @@ dependencies = [
 
 [[package]]
 name = "dyalith-cli"
-version = "0.2.0"
+version = "0.5.1"
 dependencies = [
  "dyalith-brain",
  "dyalith-config",
@@ -45,7 +45,7 @@ dependencies = [
 
 [[package]]
 name = "dyalith-config"
-version = "0.2.0"
+version = "0.5.1"
 dependencies = [
  "dyalith-core",
  "dyalith-spec",
@@ -53,11 +53,11 @@ dependencies = [
 
 [[package]]
 name = "dyalith-core"
-version = "0.2.0"
+version = "0.5.1"
 
 [[package]]
 name = "dyalith-cpu"
-version = "0.2.0"
+version = "0.5.1"
 dependencies = [
  "dyalith-core",
  "dyalith-exact-moe",
@@ -66,7 +66,7 @@ dependencies = [
 
 [[package]]
 name = "dyalith-engine"
-version = "0.2.0"
+version = "0.5.1"
 dependencies = [
  "dyalith-brain",
  "dyalith-config",
@@ -91,89 +91,89 @@ dependencies = [
 
 [[package]]
 name = "dyalith-exact-moe"
-version = "0.2.0"
+version = "0.5.1"
 dependencies = [
  "dyalith-core",
 ]
 
 [[package]]
 name = "dyalith-formats"
-version = "0.2.0"
+version = "0.5.1"
 dependencies = [
  "dyalith-core",
 ]
 
 [[package]]
 name = "dyalith-hal-amdkfd"
-version = "0.2.0"
+version = "0.5.1"
 dependencies = [
  "dyalith-core",
 ]
 
 [[package]]
 name = "dyalith-hal-nvrm"
-version = "0.2.0"
+version = "0.5.1"
 dependencies = [
  "dyalith-core",
 ]
 
 [[package]]
 name = "dyalith-isa-cdna"
-version = "0.2.0"
+version = "0.5.1"
 
 [[package]]
 name = "dyalith-isa-rdna"
-version = "0.2.0"
+version = "0.5.1"
 
 [[package]]
 name = "dyalith-isa-sm120"
-version = "0.2.0"
+version = "0.5.1"
 dependencies = [
  "dyalith-core",
 ]
 
 [[package]]
 name = "dyalith-isa-sm6x"
-version = "0.2.0"
+version = "0.5.1"
 dependencies = [
  "dyalith-core",
 ]
 
 [[package]]
 name = "dyalith-isa-sm70"
-version = "0.2.0"
+version = "0.5.1"
 dependencies = [
  "dyalith-core",
 ]
 
 [[package]]
 name = "dyalith-isa-sm75"
-version = "0.2.0"
+version = "0.5.1"
 dependencies = [
  "dyalith-core",
 ]
 
 [[package]]
 name = "dyalith-isa-sm89"
-version = "0.2.0"
+version = "0.5.1"
 dependencies = [
  "dyalith-core",
 ]
 
 [[package]]
 name = "dyalith-isa-sm8x"
-version = "0.2.0"
+version = "0.5.1"
 dependencies = [
  "dyalith-core",
 ]
 
 [[package]]
 name = "dyalith-isa-vega-rdna2"
-version = "0.2.0"
+version = "0.5.1"
 
 [[package]]
 name = "dyalith-kv"
-version = "0.2.0"
+version = "0.5.1"
 dependencies = [
  "dyalith-core",
  "dyalith-hal-nvrm",
@@ -183,7 +183,7 @@ dependencies = [
 
 [[package]]
 name = "dyalith-runtime"
-version = "0.2.0"
+version = "0.5.1"
 dependencies = [
  "dyalith-core",
  "dyalith-cpu",
@@ -201,7 +201,7 @@ dependencies = [
 
 [[package]]
 name = "dyalith-sampling"
-version = "0.2.0"
+version = "0.5.1"
 dependencies = [
  "dyalith-config",
  "dyalith-core",
@@ -211,7 +211,7 @@ dependencies = [
 
 [[package]]
 name = "dyalith-server"
-version = "0.2.0"
+version = "0.5.1"
 dependencies = [
  "dyalith-brain",
  "dyalith-config",
@@ -226,7 +226,7 @@ dependencies = [
 
 [[package]]
 name = "dyalith-shield"
-version = "0.2.0"
+version = "0.5.1"
 dependencies = [
  "dyalith-config",
  "dyalith-core",
@@ -235,14 +235,14 @@ dependencies = [
 
 [[package]]
 name = "dyalith-spec"
-version = "0.2.0"
+version = "0.5.1"
 dependencies = [
  "dyalith-core",
 ]
 
 [[package]]
 name = "dyalith-tokenizer"
-version = "0.2.0"
+version = "0.5.1"
 dependencies = [
  "dyalith-core",
  "dyalith-formats",
@@ -252,7 +252,7 @@ dependencies = [
 
 [[package]]
 name = "dyalith-verify"
-version = "0.2.0"
+version = "0.5.1"
 dependencies = [
  "dyalith-brain",
  "dyalith-config",
@@ -283,4 +283,4 @@ dependencies = [
 
 [[package]]
 name = "dyatop"
-version = "0.2.0"
+version = "0.5.1"

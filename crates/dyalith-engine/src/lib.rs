@@ -3,9 +3,13 @@
 pub mod deltanet_wy_prefill;
 #[cfg(feature = "nvidia-sm70")]
 pub mod dense_gqa_engine;
+#[cfg(feature = "nvidia-sm120")]
+pub mod dense_gqa_sm120_engine;
 #[cfg(feature = "nvidia-sm70")]
 pub mod ds4_engine;
 pub mod engram_par;
+#[cfg(feature = "nvidia-sm120")]
+pub mod nvfp4_sm120_engine;
 #[cfg(feature = "nvidia-sm8x")]
 pub mod qwen35_ampere;
 #[cfg(feature = "nvidia-sm89")]

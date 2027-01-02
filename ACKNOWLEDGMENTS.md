@@ -11,7 +11,7 @@ This file separates **code contributors and collaborators** from **open-source e
 | Contributor | Area / Contribution |
 | --- | --- |
 | **Ivan Vetrohonov (`vaderhatt`)** | Founder and architect: Volta `sm_70`, Maxwell, Pascal, Turing, Ampere, and Ada SASS backends, zero-CUDA `/dev/nvidia*` HAL, `ds4_engine`, `qwen35` engines, `dyalith-shield`, `dyatop`, and release builds. |
-| **@Svette** | Blackwell `sm_120a` bring-up and `Qwen3.5-9B` on RTX 5080 (`QmdV05_00`, `OMMA.SF`, `IMMA.16832`). V100S fusion port with fused `M=16/32` HMMA speculative decode (`140` raw, `988-1,138 tok/s`). Added 8 `sm_120a` kernels (`65` total), fused prefill, `--serve-sm120` server, and `dyalith.ai` design system. |
+| **@Svette** | Blackwell `sm_120a` enablement and `Qwen3.5-9B` on RTX 5080 (`QmdV05_00`, `OMMA.SF`, `IMMA.16832`). V100S fusion adaptation with fused `M=16/32` HMMA speculative decode (`140` raw, `988-1,138 tok/s`). Added fused `LDSM` + `IMMA` prefill (`6,623 tok/s` at 512 tokens, `4,792 tok/s` at 128 tokens) and `M=1` SwiGLU GEMV (`141 tok/s`). Added `Q8_G32` 128K KV, prefix cache, `tool_calls` SSE, `dyatop` Blackwell updates, Dense GQA GGUF engine, and `W4A16_NVFP4`/`FP8`/`BF16` SafeTensors engine. Total is `88` `sm_120a` kernels, plus `--serve-sm120` and `dyalith.ai` design system. |
 
 ---
 
@@ -45,11 +45,11 @@ This file separates **code contributors and collaborators** from **open-source e
 
 ## 3. What Dyalith Built From Scratch
 
-- Pure-Rust (`std`-only) `28`-crate workspace (`Cargo.lock` has `0` `source =` entries). **`536` unit tests pass** with `RUSTFLAGS="-D warnings"`.
+- Pure-Rust (`std`-only) `28`-crate workspace (`Cargo.lock` has `0` `source =` entries). **`541` unit tests pass** with `RUSTFLAGS="-D warnings"`.
 - Zero-CUDA `/dev/nvidiactl`, `/dev/nvidia*`, and `/dev/nvidia-uvm` HAL (`ioctl`, `BAR0` MMIO doorbells, dual Copy Engine DMA).
 - Zero-ROCm `/dev/kfd`, HSA AQL, and AMDHSA ELF64 HAL (`dyalith-hal-amdkfd`), tested live `7/7` on Instinct MI350X (`gfx950`).
-- Pure-Rust SASS assemblers and static auditors for **10 NVIDIA architectures** (`642` kernels; `6` tested live on physical GPUs).
+- Pure-Rust SASS assemblers and static auditors for **10 NVIDIA architectures** (`665` kernels; `6` tested live on physical GPUs).
 - Pure-Rust AMDGPU ISA assemblers and static auditors for **7 AMD architectures** (`176` kernels; MI350X `gfx950` tested live `7/7`).
-- Auto-detecting CLI (`--probe`, `--verify`, `--serve`) with modular Cargo builds (`914 KiB` lean AMD, `8.2 MiB` Volta, `13.7 MiB` universal).
+- Auto-detecting CLI (`--probe`, `--verify`, `--serve`) with modular Cargo builds (`914 KiB` lean AMD, `8.2 MiB` Volta, `14.0 MiB` universal).
 - Zero-Host PCIe `BAR1` P2P AllReduce (`TP=2..4` Volta) and bit-exact (`0 ULP`) `P=4` 2-bit `MXFP4` plus `BinnedAcc16` GPU and AVX-512 parity contracts.
 - Integrated `dyalith-shield` prompt-injection defense and `dyatop` terminal telemetry monitor.
