@@ -16,12 +16,21 @@
 //! 8. Register widths & alignments for `HMMA.1688` (`Rd/Rc` 4-reg 4-aligned, `Ra` 2-reg 2-aligned),
 //!    `IMMA.8816` (`Rd/Rc` 2-reg 2-aligned), `LDSM` (`M88.2` 2-reg, `M88.4`/`MT88.4` 4-reg),
 //!    `LDG`/`STG`/`LDS`/`STS`/`RED.E`/`CS2R.64`/`IMAD.WIDE`, and uniform registers (`UR0..UR63`).
+//! 9. Scoreboard write-to-wait gap (`cycles_since_wr >= 2` between `wr_bar=sb` and `wait_bar(sb)`).
+//! 10. Fixed-latency ALU RAW hazard gap (`cycles_since_alu_wr >= 4` when reading a GPR written
+//!     without a write barrier `wr_bar == 7`).
 //!
 //! License: MIT-NoClaude-OpenAI-1.0.
 
 use dyalith_core::ir_contract::{AuditLimits, ARCH_SM75_TURING};
 
 use crate::sass_sm75::{GeneratedKernelSm75, RZ};
+
+/// Minimum cycle gap required between `wr_bar(sb)` and a subsequent `wait_bar(sb)` on `sm_75`.
+pub const MIN_SCOREBOARD_WR_TO_WAIT_CYCLES: u32 = 2;
+
+/// Minimum cumulative stall cycles required before reading a fixed-latency ALU GPR (`wr_bar == 7`).
+pub const MIN_ALU_RAW_CYCLES: u32 = 4;
 
 /// Summary report produced by [`audit_kernel_sm75`].
 #[derive(Clone, Debug)]
@@ -135,6 +144,8 @@ pub fn audit_kernel_sm75(k: &GeneratedKernelSm75) -> KernelAuditReportSm75 {
     let mut ldsm_count = 0usize;
     let mut uniform_count = 0usize;
     let mut bra_count = 0usize;
+    let mut cycles_since_wr: [u32; 6] = [99; 6];
+    let mut fixed_wr_age: [u32; 255] = [99; 255];
 
     let mut check_gpr = |pc: usize, role: &str, base: u8, span: u8, align: u8, viols: &mut Vec<String>| {
         if base == RZ {
@@ -191,10 +202,13 @@ pub fn audit_kernel_sm75(k: &GeneratedKernelSm75) -> KernelAuditReportSm75 {
 
         // Control word checks (`hi[63:41]`)
         let stall = ((hi >> 41) & 0xF) as u8;
+        let stall_cyc = stall as u32;
         let no_yield = ((hi >> 45) & 1) != 0;
         let wr_bar = ((hi >> 46) & 7) as u8;
         let rd_bar = ((hi >> 49) & 7) as u8;
+        let wait_mask = ((hi >> 52) & 0x3F) as u8;
         let reuse = ((hi >> 58) & 0xF) as u8;
+        let pred_raw = ((lo >> 12) & 0xF) as u8;
         if no_yield && (stall == 0 || stall >= 12) {
             violations.push(format!(
                 "{}: pc=0x{pc:04x} TABLES_opex violation: no_yield=1 with stall={stall} (must be 1..=11)",
@@ -211,7 +225,34 @@ pub fn audit_kernel_sm75(k: &GeneratedKernelSm75) -> KernelAuditReportSm75 {
             violations.push(format!("{}: pc=0x{pc:04x} invalid reuse bit 3 set", k.name));
         }
 
+        // Scoreboard write-to-wait gap check (matches sm_89 rule: >= 2 cycles between wr(sb) and wait(sb))
+        for b in 0..6usize {
+            if (wait_mask & (1u8 << b)) != 0 && cycles_since_wr[b] < MIN_SCOREBOARD_WR_TO_WAIT_CYCLES {
+                violations.push(format!(
+                    "{}: pc=0x{pc:04x} wait_bar({b}) only {} cycle(s) after wr({b}) (require >= {MIN_SCOREBOARD_WR_TO_WAIT_CYCLES})",
+                    k.name,
+                    cycles_since_wr[b]
+                ));
+            }
+        }
+
         let mut reuse_legal_mask: u8 = 0;
+        let mut reads: [(&str, u8, u8); 4] = [("", RZ, 0); 4];
+        let mut n_reads = 0usize;
+        let mut writes: [(u8, u8); 2] = [(RZ, 0); 2];
+        let mut n_writes = 0usize;
+        let mut push_read = |role: &'static str, base: u8, span: u8| {
+            if base != RZ && span > 0 && n_reads < reads.len() {
+                reads[n_reads] = (role, base, span);
+                n_reads += 1;
+            }
+        };
+        let mut push_write = |base: u8, span: u8| {
+            if base != RZ && span > 0 && n_writes < writes.len() {
+                writes[n_writes] = (base, span);
+                n_writes += 1;
+            }
+        };
 
         match op12 {
             0x0918 | 0x0992 => {} // NOP, MEMBAR
@@ -232,21 +273,25 @@ pub fn audit_kernel_sm75(k: &GeneratedKernelSm75) -> KernelAuditReportSm75 {
                     ));
                 }
             }
-            0x0919 => check_gpr(pc, "S2R.rd", rd, 1, 1, &mut violations),
+            0x0919 => {
+                check_gpr(pc, "S2R.rd", rd, 1, 1, &mut violations);
+                push_write(rd, 1);
+            }
             0x0805 => {
                 let is_64 = ((hi >> 16) & 1) != 0;
-                if is_64 {
-                    check_gpr(pc, "CS2R.64.rd", rd, 2, 2, &mut violations);
-                } else {
-                    check_gpr(pc, "CS2R.32.rd", rd, 1, 1, &mut violations);
-                }
+                let span = if is_64 { 2 } else { 1 };
+                check_gpr(pc, if is_64 { "CS2R.64.rd" } else { "CS2R.32.rd" }, rd, span, span, &mut violations);
+                push_write(rd, span);
             }
             0x0589 | 0x0f89 => {
                 check_gpr(pc, "SHFL.rd", rd, 1, 1, &mut violations);
                 check_gpr(pc, "SHFL.ra", ra, 1, 1, &mut violations);
+                push_read("SHFL.ra", ra, 1);
                 if op12 == 0x0589 {
                     check_gpr(pc, "SHFL.rb", rb, 1, 1, &mut violations);
+                    push_read("SHFL.rb", rb, 1);
                 }
+                push_write(rd, 1);
             }
             0x023c => {
                 hmma_count += 1;
@@ -254,6 +299,10 @@ pub fn audit_kernel_sm75(k: &GeneratedKernelSm75) -> KernelAuditReportSm75 {
                 check_gpr(pc, "HMMA.ra", ra, 2, 2, &mut violations);
                 check_gpr(pc, "HMMA.rb", rb, 1, 1, &mut violations);
                 check_gpr(pc, "HMMA.rc", rc, 4, 4, &mut violations);
+                push_read("HMMA.ra", ra, 2);
+                push_read("HMMA.rb", rb, 1);
+                push_read("HMMA.rc", rc, 4);
+                push_write(rd, 4);
                 if ra != RZ { reuse_legal_mask |= 0b001; }
                 if rb != RZ { reuse_legal_mask |= 0b010; }
                 if rc != RZ { reuse_legal_mask |= 0b100; }
@@ -264,6 +313,10 @@ pub fn audit_kernel_sm75(k: &GeneratedKernelSm75) -> KernelAuditReportSm75 {
                 check_gpr(pc, "IMMA.ra", ra, 1, 1, &mut violations);
                 check_gpr(pc, "IMMA.rb", rb, 1, 1, &mut violations);
                 check_gpr(pc, "IMMA.rc", rc, 2, 2, &mut violations);
+                push_read("IMMA.ra", ra, 1);
+                push_read("IMMA.rb", rb, 1);
+                push_read("IMMA.rc", rc, 2);
+                push_write(rd, 2);
                 if ra != RZ { reuse_legal_mask |= 0b001; }
                 if rb != RZ { reuse_legal_mask |= 0b010; }
                 if rc != RZ { reuse_legal_mask |= 0b100; }
@@ -274,33 +327,48 @@ pub fn audit_kernel_sm75(k: &GeneratedKernelSm75) -> KernelAuditReportSm75 {
                 let span = if ((hi >> 8) & 0x3) == 2 { 4 } else { 2 };
                 check_gpr(pc, "LDSM.rd", rd, span, span, &mut violations);
                 check_gpr(pc, "LDSM.addr", ra, 1, 1, &mut violations);
+                push_read("LDSM.addr", ra, 1);
+                push_write(rd, span);
                 if ra != RZ { reuse_legal_mask |= 0b001; }
             }
             0x0381 => {
                 let is_64 = ((hi >> 8) & 1) != 0;
                 let sz = ((hi >> 9) & 7) as u8;
                 match mem_size_regs_and_bytes(sz) {
-                    Ok((w, _, al)) => check_gpr(pc, "LDG.rd", rd, w, al, &mut violations),
+                    Ok((w, _, al)) => {
+                        check_gpr(pc, "LDG.rd", rd, w, al, &mut violations);
+                        push_write(rd, w);
+                    }
                     Err(e) => violations.push(format!("{}: pc=0x{pc:04x} LDG {e}", k.name)),
                 }
-                check_gpr(pc, "LDG.addr", ra, if is_64 { 2 } else { 1 }, if is_64 { 2 } else { 1 }, &mut violations);
+                let addr_w = if is_64 { 2 } else { 1 };
+                check_gpr(pc, "LDG.addr", ra, addr_w, addr_w, &mut violations);
+                push_read("LDG.addr", ra, addr_w);
                 if ra != RZ { reuse_legal_mask |= 0b001; }
             }
             0x0386 => {
                 let is_64 = ((hi >> 8) & 1) != 0;
                 let sz = ((hi >> 9) & 7) as u8;
                 match mem_size_regs_and_bytes(sz) {
-                    Ok((w, _, al)) => check_gpr(pc, "STG.data", rb, w, al, &mut violations),
+                    Ok((w, _, al)) => {
+                        check_gpr(pc, "STG.data", rb, w, al, &mut violations);
+                        push_read("STG.data", rb, w);
+                    }
                     Err(e) => violations.push(format!("{}: pc=0x{pc:04x} STG {e}", k.name)),
                 }
-                check_gpr(pc, "STG.addr", ra, if is_64 { 2 } else { 1 }, if is_64 { 2 } else { 1 }, &mut violations);
+                let addr_w = if is_64 { 2 } else { 1 };
+                check_gpr(pc, "STG.addr", ra, addr_w, addr_w, &mut violations);
+                push_read("STG.addr", ra, addr_w);
                 if ra != RZ { reuse_legal_mask |= 0b001; }
                 if rb != RZ { reuse_legal_mask |= 0b010; }
             }
             0x098e => {
                 let is_64 = ((hi >> 8) & 1) != 0;
-                check_gpr(pc, "RED.addr", ra, if is_64 { 2 } else { 1 }, if is_64 { 2 } else { 1 }, &mut violations);
+                let addr_w = if is_64 { 2 } else { 1 };
+                check_gpr(pc, "RED.addr", ra, addr_w, addr_w, &mut violations);
                 check_gpr(pc, "RED.data", rb, 1, 1, &mut violations);
+                push_read("RED.addr", ra, addr_w);
+                push_read("RED.data", rb, 1);
             }
             0x0984 => {
                 uses_smem = true;
@@ -310,6 +378,7 @@ pub fn audit_kernel_sm75(k: &GeneratedKernelSm75) -> KernelAuditReportSm75 {
                 match mem_size_regs_and_bytes(sz) {
                     Ok((w, bw, al)) => {
                         check_gpr(pc, "LDS.rd", rd, w, al, &mut violations);
+                        push_write(rd, w);
                         if ra == RZ && (imm24 < 0 || (imm24 as usize) + bw > k.smem_bytes as usize) {
                             violations.push(format!("{}: pc=0x{pc:04x} LDS OOB", k.name));
                         }
@@ -317,6 +386,7 @@ pub fn audit_kernel_sm75(k: &GeneratedKernelSm75) -> KernelAuditReportSm75 {
                     Err(e) => violations.push(format!("{}: pc=0x{pc:04x} LDS {e}", k.name)),
                 }
                 check_gpr(pc, "LDS.addr", ra, 1, 1, &mut violations);
+                push_read("LDS.addr", ra, 1);
             }
             0x0388 => {
                 uses_smem = true;
@@ -326,6 +396,7 @@ pub fn audit_kernel_sm75(k: &GeneratedKernelSm75) -> KernelAuditReportSm75 {
                 match mem_size_regs_and_bytes(sz) {
                     Ok((w, bw, al)) => {
                         check_gpr(pc, "STS.data", rb, w, al, &mut violations);
+                        push_read("STS.data", rb, w);
                         if ra == RZ && (imm24 < 0 || (imm24 as usize) + bw > k.smem_bytes as usize) {
                             violations.push(format!("{}: pc=0x{pc:04x} STS OOB", k.name));
                         }
@@ -333,6 +404,7 @@ pub fn audit_kernel_sm75(k: &GeneratedKernelSm75) -> KernelAuditReportSm75 {
                     Err(e) => violations.push(format!("{}: pc=0x{pc:04x} STS {e}", k.name)),
                 }
                 check_gpr(pc, "STS.addr", ra, 1, 1, &mut violations);
+                push_read("STS.addr", ra, 1);
             }
             0x0ab9 => {
                 uniform_count += 1;
@@ -343,11 +415,13 @@ pub fn audit_kernel_sm75(k: &GeneratedKernelSm75) -> KernelAuditReportSm75 {
                 uniform_count += 1;
                 check_ur(pc, "R2UR.urd", rd, 1, 1, &mut violations);
                 check_gpr(pc, "R2UR.ra", ra, 1, 1, &mut violations);
+                push_read("R2UR.ra", ra, 1);
             }
             0x0c02 => {
                 uniform_count += 1;
                 check_gpr(pc, "MOV_UR.rd", rd, 1, 1, &mut violations);
                 check_ur(pc, "MOV_UR.ura", rb, 1, 1, &mut violations);
+                push_write(rd, 1);
             }
             _ => {
                 // Uniform ALU (op9 in 0x087..=0x0a5)
@@ -409,30 +483,36 @@ pub fn audit_kernel_sm75(k: &GeneratedKernelSm75) -> KernelAuditReportSm75 {
                         }
                         if has_dst {
                             check_gpr(pc, "ALU.rd", rd, dst_w, dst_w, &mut violations);
+                            push_write(rd, dst_w);
                         }
                         if has_ra {
                             check_gpr(pc, "ALU.ra", ra, 1, 1, &mut violations);
+                            push_read("ALU.ra", ra, 1);
                             if ra != RZ { reuse_legal_mask |= 0b001; }
                         }
                         let sc_w = if op9 == 0x025 { 2u8 } else { 1u8 };
                         match form {
                             1 => {
                                 check_gpr(pc, "ALU.rb", rb, 1, 1, &mut violations);
+                                push_read("ALU.rb", rb, 1);
                                 if rb != RZ { reuse_legal_mask |= 0b010; }
                                 if has_sc {
                                     check_gpr(pc, "ALU.rc", rc, sc_w, sc_w, &mut violations);
+                                    push_read("ALU.rc", rc, sc_w);
                                     if rc != RZ { reuse_legal_mask |= 0b100; }
                                 }
                             }
                             2 | 3 => {
                                 if op9 != 0x021 {
                                     check_gpr(pc, "ALU.rb(f2/3)", rc, 1, 1, &mut violations);
+                                    push_read("ALU.rb(f2/3)", rc, 1);
                                     if rc != RZ { reuse_legal_mask |= 0b010; }
                                 }
                             }
                             4 | 5 => {
                                 if has_sc {
                                     check_gpr(pc, "ALU.rc(f4/5)", rc, sc_w, sc_w, &mut violations);
+                                    push_read("ALU.rc(f4/5)", rc, sc_w);
                                     if rc != RZ { reuse_legal_mask |= 0b100; }
                                 }
                             }
@@ -441,6 +521,50 @@ pub fn audit_kernel_sm75(k: &GeneratedKernelSm75) -> KernelAuditReportSm75 {
                     }
                 }
             }
+        }
+
+        // Fixed-latency ALU RAW hazard check (must inspect all reads before updating written GPRs).
+        for &(role, base, span) in &reads[..n_reads] {
+            for off in 0..span {
+                let r = base.saturating_add(off);
+                if r < 255 && fixed_wr_age[r as usize] < MIN_ALU_RAW_CYCLES {
+                    violations.push(format!(
+                        "{}: pc=0x{pc:04x} fixed-latency ALU RAW hazard reading {role}=R{r} only {} cycle(s) after write (require >= {MIN_ALU_RAW_CYCLES})",
+                        k.name,
+                        fixed_wr_age[r as usize]
+                    ));
+                }
+            }
+        }
+
+        // Advance scoreboard and fixed-latency ALU write ages by this instruction's stall cycles.
+        for b in 0..6usize {
+            if b == wr_bar as usize {
+                cycles_since_wr[b] = stall_cyc;
+            } else {
+                cycles_since_wr[b] = cycles_since_wr[b].saturating_add(stall_cyc);
+            }
+        }
+        for age in &mut fixed_wr_age {
+            *age = age.saturating_add(stall_cyc);
+        }
+        for &(base, span) in &writes[..n_writes] {
+            for off in 0..span {
+                let r = base.saturating_add(off);
+                if r < 255 {
+                    if wr_bar == 7 {
+                        fixed_wr_age[r as usize] = stall_cyc;
+                    } else {
+                        // Variable-latency write is guarded by scoreboard wr_bar, not fixed ALU stall.
+                        fixed_wr_age[r as usize] = 99;
+                    }
+                }
+            }
+        }
+        // Reset linear hazard state after unconditional EXIT or BRA PT (no linear fallthrough).
+        if matches!(op12, 0x094d | 0x0947) && pred_raw == 7 {
+            cycles_since_wr = [99; 6];
+            fixed_wr_age = [99; 255];
         }
 
         let illegal_reuse = (reuse & 0b0111) & !reuse_legal_mask;
@@ -554,5 +678,88 @@ mod tests {
             ..ok_k.clone()
         };
         assert!(!audit_kernel_sm75(&bad_s).ok());
+    }
+
+    #[test]
+    fn test_audit_sm75_rejects_lea_lop3_raw_and_ldsm_sb_gap() {
+        // 1. LEA R5 stall(1) -> IADD3 reading R5 must be rejected.
+        let mut lea_raw = Sm75Asm::new();
+        lea_raw.lea(5, 1, Src::Reg(0), 16, None, Ctrl::stall(1));
+        lea_raw.iadd3(5, 5, Src::Reg(3), Src::Reg(RZ), None, Ctrl::stall(6));
+        lea_raw.exit(Ctrl::stall(5));
+        lea_raw.bra_self();
+        let rep = audit_kernel_sm75(&GeneratedKernelSm75 {
+            name: "lea_raw_bad_sm75".into(),
+            code: lea_raw.finish(),
+            regs: 16,
+            barriers: 0,
+            smem_bytes: 0,
+            block_x: 32,
+        });
+        assert!(
+            rep.violations.iter().any(|v| v.contains("RAW hazard") && v.contains("R5")),
+            "expected LEA->IADD3 RAW hazard on R5, got {:?}",
+            rep.violations
+        );
+
+        // 2. LOP3 R20 stall(1) -> SHF reading R20 must be rejected.
+        let mut lop3_raw = Sm75Asm::new();
+        lop3_raw.lop3(20, 12, Src::Imm(15), RZ, 0xC0, Ctrl::stall(1));
+        lop3_raw.shf_l(13, 20, Src::Imm(4), RZ, Ctrl::stall(6));
+        lop3_raw.exit(Ctrl::stall(5));
+        lop3_raw.bra_self();
+        let rep = audit_kernel_sm75(&GeneratedKernelSm75 {
+            name: "lop3_raw_bad_sm75".into(),
+            code: lop3_raw.finish(),
+            regs: 32,
+            barriers: 0,
+            smem_bytes: 0,
+            block_x: 32,
+        });
+        assert!(
+            rep.violations.iter().any(|v| v.contains("RAW hazard") && v.contains("R20")),
+            "expected LOP3->SHF RAW hazard on R20, got {:?}",
+            rep.violations
+        );
+
+        // 3. LDSM stall(1).with_wr(0) -> MOV wait(0) must be rejected.
+        let mut ldsm_gap = Sm75Asm::new();
+        ldsm_gap.ldsm_16_m88_x2(8, 13, 0, Ctrl::stall(1).with_wr(0));
+        ldsm_gap.mov(4, Src::Reg(8), Ctrl::stall(1).with_wait(1 << 0));
+        ldsm_gap.exit(Ctrl::stall(5));
+        ldsm_gap.bra_self();
+        let rep = audit_kernel_sm75(&GeneratedKernelSm75 {
+            name: "ldsm_sb_gap_bad_sm75".into(),
+            code: ldsm_gap.finish(),
+            regs: 16,
+            barriers: 0,
+            smem_bytes: 256,
+            block_x: 32,
+        });
+        assert!(
+            rep.violations.iter().any(|v| v.contains("wait_bar(0)") && v.contains("after wr(0)")),
+            "expected LDSM wr(0)->wait(0) gap violation, got {:?}",
+            rep.violations
+        );
+
+        // 4. Proper stalls (stall(6) and stall(2).with_wr(0)) must pass cleanly.
+        let mut good = Sm75Asm::new();
+        good.lea(5, 1, Src::Reg(0), 16, None, Ctrl::stall(6));
+        good.iadd3(5, 5, Src::Reg(3), Src::Reg(RZ), None, Ctrl::stall(6));
+        good.lop3(20, 12, Src::Imm(15), RZ, 0xC0, Ctrl::stall(6));
+        good.shf_l(13, 20, Src::Imm(4), RZ, Ctrl::stall(6));
+        good.ldsm_16_m88_x2(8, 13, 0, Ctrl::stall(2).with_wr(0));
+        good.mov(4, Src::Reg(8), Ctrl::stall(1).with_wait(1 << 0));
+        good.exit(Ctrl::stall(5));
+        good.bra_self();
+        let rep = audit_kernel_sm75(&GeneratedKernelSm75 {
+            name: "stalls_ok_sm75".into(),
+            code: good.finish(),
+            regs: 32,
+            barriers: 0,
+            smem_bytes: 256,
+            block_x: 32,
+        });
+        assert!(rep.ok(), "unexpected violations: {:?}", rep.violations);
     }
 }

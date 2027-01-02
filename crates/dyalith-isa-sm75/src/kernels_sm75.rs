@@ -43,7 +43,7 @@ pub fn emit_smoke_write_tid_sm75() -> GeneratedKernelSm75 {
     a.isetp(0, IntCmp::Ge, false, 4, Src::Reg(2), Pred::TRUE, PredOp::And, Ctrl::stall(13));
     let l_exit = a.label();
     a.bra(Pred::p(0), l_exit, Ctrl::stall(5));
-    a.lea(5, 1, Src::Reg(0), 16, None, Ctrl::stall(1)); // (cta << 16) + tid
+    a.lea(5, 1, Src::Reg(0), 16, None, Ctrl::stall(6)); // (cta << 16) + tid
     a.iadd3(5, 5, Src::Reg(3), Src::Reg(RZ), None, Ctrl::stall(1)); // + seed
     a.mov(6, Src::Imm(4), Ctrl::stall(6));
     a.imad_wide(8, 4, Src::Reg(6), Src::Cbuf(0, 0x160), false, Ctrl::stall(6));
@@ -91,9 +91,9 @@ pub fn emit_hmma_1688_smoke_sm75() -> GeneratedKernelSm75 {
 
     // Load A fragment (16x8 = two 8x8 f16 tiles stacked) via LDSM.16.M88.2 (lanes 0..15 point to rows 0..15, 16 B/row)
     // Load B fragment (8x8 col-major -> n=lane/4, k=(lane%4)*2 -> byte offset lane*4) from smem[256..384]
-    a.lop3(20, 12, Src::Imm(15), RZ, 0xC0, Ctrl::stall(1));
+    a.lop3(20, 12, Src::Imm(15), RZ, 0xC0, Ctrl::stall(6));
     a.shf_l(13, 20, Src::Imm(4), RZ, Ctrl::stall(6)); // 16 B per row of A (8 x f16)
-    a.ldsm_16_m88_x2(8, 13, 0, Ctrl::stall(1).with_wr(0));
+    a.ldsm_16_m88_x2(8, 13, 0, Ctrl::stall(2).with_wr(0));
     a.mov(4, Src::Reg(8), Ctrl::stall(1).with_wait(1 << 0));
     a.mov(5, Src::Reg(9), Ctrl::stall(1));
     a.lds(MemSize::B32, 6, 21, 256, Ctrl::stall(5).with_wr(1));

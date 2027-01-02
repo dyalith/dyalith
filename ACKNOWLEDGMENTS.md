@@ -12,6 +12,8 @@ This file separates **code contributors and collaborators** from **open-source e
 | --- | --- |
 | **Ivan Vetrohonov (`vaderhatt`)** | Founder and architect: Volta `sm_70`, Maxwell, Pascal, Turing, Ampere, and Ada SASS backends, zero-CUDA `/dev/nvidia*` HAL, `ds4_engine`, `qwen35` engines, `dyalith-shield`, `dyatop`, and release builds. |
 | **@Svette** | Blackwell `sm_120a` enablement and `Qwen3.5-9B` on RTX 5080 (`QmdV05_00`, `OMMA.SF`, `IMMA.16832`). V100S fusion adaptation with fused `M=16/32` HMMA speculative decode (`140` raw, `988-1,138 tok/s`). Added fused `LDSM` + `IMMA` prefill (`6,623 tok/s` at 512 tokens, `4,792 tok/s` at 128 tokens) and `M=1` SwiGLU GEMV (`141 tok/s`). Added `Q8_G32` 128K KV, prefix cache, `tool_calls` SSE, `dyatop` Blackwell updates, Dense GQA GGUF engine, and `W4A16_NVFP4`/`FP8`/`BF16` SafeTensors engine. Total is `88` `sm_120a` kernels, plus `--serve-sm120` and `dyalith.ai` design system. |
+| **@nabbic** | Community hardware testing on GeForce RTX 2080 SUPER (`sm_75`, TU104, OpenRM `620.70.10`): DMA test, `Qwen3.5-9B-Q4_K_M` run (`~42.5 tok/s` at `150W`), and GitHub Issue #11 stall and scoreboard bug report (`smoke_write_tid_sm75`, `hmma_1688_smoke_sm75`). |
+| **@bajaarbot** | Community hardware testing on GeForce RTX 4060 Ti 16 GB (`sm_89`, AD106) and GitHub Issue #9 test output (PCIe width display update in `ada_verify.rs`). |
 
 ---
 
