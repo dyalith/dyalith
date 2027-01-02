@@ -2371,7 +2371,10 @@ fn main() {
                 "  --sm120-suite                Run live Blackwell sm_120a Tensor Core suite (IMMA/HMMA/OMMA MXFP4)\n",
                 "  --sm120-ops                  Run live Blackwell sm_120a inference primitives & GDDR7 bandwidth suite\n",
                 "  --sm120-infer-bench          Run live Blackwell sm_120a GQA Transformer verify & 32L Llama-3-8B bench\n",
-                "  --sm120-qwen35 <GGUF>        Run real Qwen3.5 GGUF generation & tg128 benchmark on Blackwell (0 CUDA)\n",
+                "  --sm120-qwen35 <PATH>        Run real Qwen3.5 (GGUF or NVFP4/FP8 SafeTensors dir) on Blackwell (0 CUDA)\n",
+                "  --sm120-gqa <GGUF>           Run real Dense GQA GGUF (Qwen2.5/Qwen3/Llama-3/Mistral) on Blackwell (0 CUDA)\n",
+                "  --sm120-nvfp4 <DIR>          Run native W4A16_NVFP4 + FP8 SafeTensors Qwen3.5 on Blackwell (0 CUDA)\n",
+                "  --sm120-native-verify        Verify all 10 Blackwell Dense GQA & NVFP4/FP8 SASS kernels live on GPU\n",
                 "  --qwen35 <PATH>              Run multi-GPU TP Qwen3.5 (GGUF or SafeTensors) on Volta sm_70 or Blackwell sm_120a\n",
                 "  --qwen35-verify              Run live Volta sm_70 silicon verification for all 20 Qwen3.5 SASS kernels\n",
                 "  --qwen35moe <PATH>           Run multi-GPU TP Qwen3.5-MoE / Qwen4Exp / Qwen3-MoE on Volta sm_70\n",
@@ -2564,6 +2567,15 @@ fn main() {
                 mode = "sm120-qwen35".into();
                 dump_path = next_arg(&args, &mut i, "--sm120-qwen35");
             }
+            "--sm120-gqa" => {
+                mode = "sm120-gqa".into();
+                dump_path = next_arg(&args, &mut i, "--sm120-gqa");
+            }
+            "--sm120-nvfp4" => {
+                mode = "sm120-nvfp4".into();
+                dump_path = next_arg(&args, &mut i, "--sm120-nvfp4");
+            }
+            "--sm120-native-verify" => mode = "sm120-native-verify".into(),
             "--qwen35" => {
                 mode = "qwen35".into();
                 dump_path = next_arg(&args, &mut i, "--qwen35");
@@ -2878,6 +2890,9 @@ fn main() {
         "sm120-ops" => { #[cfg(all(feature = "verify", feature = "nvidia-sm120"))] { volta_tc_nocuda::sm120_bench::run_sm120_ops_suite(gpu, iters) } #[cfg(not(all(feature = "verify", feature = "nvidia-sm120")))] { feature_disabled("--sm120-ops", "nvidia-sm120,verify") } }
         "sm120-infer-bench" => { #[cfg(all(feature = "verify", feature = "nvidia-sm120"))] { volta_tc_nocuda::sm120_bench::run_sm120_infer_bench(gpu, iters) } #[cfg(not(all(feature = "verify", feature = "nvidia-sm120")))] { feature_disabled("--sm120-infer-bench", "nvidia-sm120,verify") } }
         "sm120-qwen35" => { #[cfg(all(feature = "verify", feature = "nvidia-sm120"))] { volta_tc_nocuda::sm120_bench::run_sm120_qwen35(gpu, &dump_path, &prompt_text, maya.default_sampling.max_tokens) } #[cfg(not(all(feature = "verify", feature = "nvidia-sm120")))] { feature_disabled("--sm120-qwen35", "nvidia-sm120,verify") } }
+        "sm120-gqa" => { #[cfg(all(feature = "verify", feature = "nvidia-sm120"))] { volta_tc_nocuda::sm120_bench::run_sm120_gqa(gpu, &dump_path, &prompt_text, maya.default_sampling.max_tokens) } #[cfg(not(all(feature = "verify", feature = "nvidia-sm120")))] { feature_disabled("--sm120-gqa", "nvidia-sm120,verify") } }
+        "sm120-nvfp4" => { #[cfg(all(feature = "verify", feature = "nvidia-sm120"))] { volta_tc_nocuda::sm120_bench::run_sm120_nvfp4(gpu, &dump_path, &prompt_text, maya.default_sampling.max_tokens) } #[cfg(not(all(feature = "verify", feature = "nvidia-sm120")))] { feature_disabled("--sm120-nvfp4", "nvidia-sm120,verify") } }
+        "sm120-native-verify" => { #[cfg(all(feature = "verify", feature = "nvidia-sm120"))] { volta_tc_nocuda::sm120_bench::verify_native_model_kernels_live(gpu) } #[cfg(not(all(feature = "verify", feature = "nvidia-sm120")))] { feature_disabled("--sm120-native-verify", "nvidia-sm120,verify") } }
         "qwen35-verify" => { #[cfg(all(feature = "verify", feature = "nvidia-sm70"))] { volta_tc_nocuda::qwen35_verify::run_qwen35_sm70_kernel_verify(gpu) } #[cfg(not(all(feature = "verify", feature = "nvidia-sm70")))] { feature_disabled("--qwen35-verify", "nvidia-sm70,verify") } }
         "verify-qwen35moe" => { #[cfg(all(feature = "verify", feature = "nvidia-sm70"))] { volta_tc_nocuda::qwen35moe_verify::run_qwen35moe_sm70_kernel_verify(gpu) } #[cfg(not(all(feature = "verify", feature = "nvidia-sm70")))] { feature_disabled("--verify-qwen35moe", "nvidia-sm70,verify") } }
         "qwen35moe" => {
@@ -3041,7 +3056,7 @@ fn main() {
         "serve-sm120" => {
             #[cfg(all(feature = "nvidia-sm70", feature = "nvidia-sm120"))]
             {
-                let max_seq = if maya.max_context > 0 && maya.max_context <= 32768 {
+                let max_seq = if maya.max_context > 0 && maya.max_context <= 131_072 {
                     maya.max_context
                 } else {
                     4096
