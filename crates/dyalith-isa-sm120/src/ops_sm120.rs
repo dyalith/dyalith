@@ -14,7 +14,7 @@ use crate::sass_sm120::{
 };
 
 /// Helper: warp butterfly sum reduction of FP32 register `val_reg` across all 32 lanes using `tmp_reg`.
-fn emit_warp_sum_f32(a: &mut Sm120Asm, val_reg: u8, tmp_reg: u8) {
+pub(crate) fn emit_warp_sum_f32(a: &mut Sm120Asm, val_reg: u8, tmp_reg: u8) {
     for &delta in &[16u8, 8, 4, 2, 1] {
         a.shfl_bfly(tmp_reg, val_reg, delta, Ctrl::stall(2).wr(5));
         a.fadd(val_reg, val_reg, tmp_reg, false, Ctrl::alu_stall().wait_bar(5));

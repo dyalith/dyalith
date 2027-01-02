@@ -4,6 +4,8 @@
 
 use dyalith_core::dtype::{bf16_to_f32, f16_to_f32, f32_to_bf16, f32_to_f16};
 use dyalith_core::ir_contract::{ExactnessObligation, FpCharacterizationGate, IsaBackend};
+use dyalith_engine::dense_gqa_sm120_engine::{build_dense_rope_tables, Sm120DenseGqaEngine};
+use dyalith_engine::nvfp4_sm120_engine::Sm120Nvfp4Qwen35Engine;
 use dyalith_engine::qwen35_sm120_engine::{build_partial_rope_tables, Sm120Qwen35Engine};
 use dyalith_engine::sm120_engine::{
     CpuGqaReference, HostGqaLayer, Sm120GqaEngine, Sm120WeightFormat,
@@ -14,6 +16,14 @@ use dyalith_isa_sm120::gemm_sm120::{
     all_sm120_gemm_kernels, decode_e2m1, decode_ue8m0, emit_gemm_128x128_sm120,
     emit_imma_16x8x32_s8_sm120, emit_omma_16x8x64_mxfp4_sm120,
     emit_omma_gemm_128x128x128_mxfp4_sm120, emit_smoke_write_tid_sm120, Sm120GemmKind,
+};
+use dyalith_isa_sm120::native_models_sm120::{
+    build_nvfp4_fp8_lut_bytes, decode_e2m1_f32, decode_fp8_e4m3_f32,
+    emit_attention_causal_br8_d128_f32_sm120, emit_attention_causal_splitk_d128_f32_sm120,
+    emit_dequant_fp8_to_bf16_sm120, emit_dequant_nvfp4_to_bf16_sm120,
+    emit_embed_lookup_bf16_f32_sm120, emit_gemv_bf16_multi_f32_sm120,
+    emit_gemv_fp8_e4m3_f32_sm120, emit_gemv_nvfp4_e4m3_f32_sm120,
+    emit_head_rope_d128_multi_sm120, emit_vec_add_bias_multi_f32_sm120,
 };
 use dyalith_isa_sm120::ops_sm120::{
     all_sm120_ops_kernels, emit_attention_decode_d128_f32_sm120, emit_gemv_bf16_f32_sm120,
@@ -3600,6 +3610,11 @@ pub fn run_sm120_qwen35(
     prompt: &str,
     max_new: usize,
 ) -> Result<(), String> {
+    if std::path::Path::new(gguf_path).is_dir()
+        && std::path::Path::new(gguf_path).join("config.json").exists()
+    {
+        return run_sm120_nvfp4(gpu, gguf_path, prompt, max_new);
+    }
     println!("=== Dyalith Blackwell (sm_120a) Bare-Metal Qwen3.5 GGUF Engine (ZERO CUDA) ===");
     verify_qwen35_kernels_live(gpu)?;
 
@@ -3895,5 +3910,624 @@ impl RingBuffer {
     }
 
     println!("\n[PASS] Bare-metal Blackwell (sm_120a) V100S-Parity Qwen3.5 Engine PASSED (0 CUDA)!");
+    Ok(())
+}
+
+/// Live-silicon Blackwell (`sm_120a`) verification of all 10 native-model SASS kernels
+/// (`Dense GQA d=128` + native `W4A16_NVFP4` + `FP8_E4M3` + `BF16` -> `HMMA.16816.BF16`).
+/// Uses `< 96 MiB` VRAM so it can run safely even on a shared GPU.
+pub fn verify_native_model_kernels_live(gpu: Option<usize>) -> Result<(), String> {
+    println!("=== Dyalith Blackwell (sm_120a) Native-Model Kernel Live Verification (0 CUDA) ===");
+    let mut dev = VoltaDevice::open_blackwell(gpu)?;
+    let stg = dev.alloc_sysmem(8 * 1024 * 1024)?;
+    let buf_id = dev.alloc_vram(64 * 1024 * 1024)?;
+    let bva = dev.buf(buf_id).gpu_va;
+    let d_toks = dev.alloc_sysmem(4096)?;
+    let tok_va = dev.buf(d_toks).gpu_va;
+
+    let f32_bytes = |xs: &[f32]| -> Vec<u8> {
+        let mut b = Vec::with_capacity(xs.len() * 4);
+        for &x in xs {
+            b.extend_from_slice(&x.to_le_bytes());
+        }
+        b
+    };
+    let to_f32 = |b: &[u8]| -> Vec<f32> {
+        b.chunks_exact(4)
+            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .collect()
+    };
+
+    // Upload shared 3072 B NVFP4 + FP8 LUT at bva + 0
+    let lut = build_nvfp4_fp8_lut_bytes();
+    upload_bytes(&mut dev, stg, bva, &lut)?;
+    let va_lut = bva;
+    let va_lut_fp8 = bva + 2048;
+    let work = bva + 4096;
+
+    // 1) vec_add_bias_multi_f32_sm120 (M=4, D=3584 matching Qwen2.5-7B!)
+    {
+        let k = emit_vec_add_bias_multi_f32_sm120();
+        let pva = upload_kernel(&mut dev, &k)?;
+        let (m, d) = (4usize, 3584usize);
+        let x: Vec<f32> = (0..m * d).map(|i| ((i % 29) as f32 - 14.0) * 0.1).collect();
+        let bias: Vec<f32> = (0..d).map(|i| ((i % 17) as f32 - 8.0) * 0.05).collect();
+        upload_bytes(&mut dev, stg, work, &f32_bytes(&x))?;
+        upload_bytes(&mut dev, stg, work + 256 * 1024, &f32_bytes(&bias))?;
+        let mut p = [0u8; 20];
+        p[0..8].copy_from_slice(&work.to_le_bytes());
+        p[8..16].copy_from_slice(&(work + 256 * 1024).to_le_bytes());
+        p[16..20].copy_from_slice(&(d as u32).to_le_bytes());
+        let _ = dev.launch_compute(pva, None, k.regs, k.barriers, k.smem_bytes, 0, (((d / 4) as u32 + 255) / 256, m as u16, 1), (k.block_x as u16, 1, 1), &p, 1)?;
+        let mut out_b = vec![0u8; m * d * 4];
+        download_bytes(&mut dev, stg, work, &mut out_b)?;
+        let got = to_f32(&out_b);
+        let mut max_e = 0.0f32;
+        for t in 0..m {
+            for c in 0..d {
+                max_e = max_e.max((got[t * d + c] - (x[t * d + c] + bias[c])).abs());
+            }
+        }
+        if max_e > 1e-6 {
+            return Err(format!("vec_add_bias_multi mismatch: {max_e:.3e}"));
+        }
+        println!("  [PASS] Self-test vec_add_bias_multi (M=4,D=3584) | max_abs={max_e:.2e}");
+    }
+
+    // 2) head_rope_d128_multi_sm120 (all 3 modes: Qwen2.5 flags=0, Qwen3 flags=1, Llama-3 flags=2)
+    {
+        let k = emit_head_rope_d128_multi_sm120();
+        let pva = upload_kernel(&mut dev, &k)?;
+        let (m, nh, pos_b, dst_b) = (4usize, 8usize, 17usize, 5usize);
+        let stride = nh * 128;
+        let (cos_t, sin_t) = build_dense_rope_tables(64, 128, 1_000_000.0, None);
+        let src: Vec<f32> = (0..m * stride).map(|i| (((i * 7 + 3) % 23) as f32 - 11.0) * 0.08).collect();
+        let nw: Vec<f32> = (0..128).map(|i| 0.75 + (i as f32) * 0.004).collect();
+        let va_src = work;
+        let va_nw = work + 128 * 1024;
+        let va_cos = work + 256 * 1024;
+        let va_sin = work + 384 * 1024;
+        let va_dst = work + 512 * 1024;
+        upload_bytes(&mut dev, stg, va_src, &f32_bytes(&src))?;
+        upload_bytes(&mut dev, stg, va_nw, &f32_bytes(&nw))?;
+        upload_bytes(&mut dev, stg, va_cos, &f32_bytes(&cos_t))?;
+        upload_bytes(&mut dev, stg, va_sin, &f32_bytes(&sin_t))?;
+        for &(flags, label) in &[(0u32, "Qwen2.5 NeoX"), (1u32, "Qwen3 QK-norm"), (2u32, "Llama-3 Interl")] {
+            let eps = 1e-6f32;
+            let mut p = [0u8; 64];
+            p[0..8].copy_from_slice(&va_src.to_le_bytes());
+            p[8..16].copy_from_slice(&va_nw.to_le_bytes());
+            p[16..24].copy_from_slice(&va_cos.to_le_bytes());
+            p[24..32].copy_from_slice(&va_sin.to_le_bytes());
+            p[32..40].copy_from_slice(&va_dst.to_le_bytes());
+            p[40..44].copy_from_slice(&(stride as u32).to_le_bytes());
+            p[44..48].copy_from_slice(&(stride as u32).to_le_bytes());
+            p[48..52].copy_from_slice(&(pos_b as u32).to_le_bytes());
+            p[52..56].copy_from_slice(&(dst_b as u32).to_le_bytes());
+            p[56..60].copy_from_slice(&eps.to_le_bytes());
+            p[60..64].copy_from_slice(&flags.to_le_bytes());
+            let _ = dev.launch_compute(pva, None, k.regs, k.barriers, k.smem_bytes, 0, (nh as u32, m as u16, 1), (k.block_x as u16, 1, 1), &p, 1)?;
+            let mut ob = vec![0u8; (dst_b + m) * stride * 4];
+            download_bytes(&mut dev, stg, va_dst, &mut ob)?;
+            let got = to_f32(&ob);
+            let mut max_e = 0.0f32;
+            for t in 0..m {
+                for h in 0..nh {
+                    let mut v = src[t * stride + h * 128..t * stride + (h + 1) * 128].to_vec();
+                    if (flags & 1) != 0 {
+                        let ms: f32 = v.iter().map(|&x| x * x).sum::<f32>() / 128.0;
+                        let ir = 1.0 / (ms + eps).sqrt();
+                        for d in 0..128 {
+                            v[d] = v[d] * ir * nw[d];
+                        }
+                    }
+                    let mut exp = vec![0.0f32; 128];
+                    for j in 0..64 {
+                        let (i0, i1) = if (flags & 2) != 0 { (2 * j, 2 * j + 1) } else { (j, j + 64) };
+                        let c = cos_t[(pos_b + t) * 64 + j];
+                        let s = sin_t[(pos_b + t) * 64 + j];
+                        exp[i0] = v[i0] * c - v[i1] * s;
+                        exp[i1] = v[i0] * s + v[i1] * c;
+                    }
+                    for d in 0..128 {
+                        let g = got[(dst_b + t) * stride + h * 128 + d];
+                        max_e = max_e.max((g - exp[d]).abs());
+                    }
+                }
+            }
+            if max_e > 1e-5 {
+                return Err(format!("head_rope_d128 ({label}) mismatch: {max_e:.3e}"));
+            }
+            println!("  [PASS] Self-test head_rope_d128 ({label:14}) | max_abs={max_e:.2e}");
+        }
+    }
+
+    // 3) attention_causal_splitk_d128 & attention_causal_br8_d128 (gqa=7 Qwen2.5-7B & gqa=5 Qwen2.5-14B!)
+    {
+        let k_sk = emit_attention_causal_splitk_d128_f32_sm120();
+        let k_br = emit_attention_causal_br8_d128_f32_sm120();
+        let p_sk = upload_kernel(&mut dev, &k_sk)?;
+        let p_br = upload_kernel(&mut dev, &k_br)?;
+        for &(nh, nkv, m, pos_b) in &[(28usize, 4usize, 4usize, 35usize), (40usize, 8usize, 35usize, 17usize)] {
+            let gqa = nh / nkv;
+            let max_s = pos_b + m;
+            let q: Vec<f32> = (0..m * nh * 128).map(|i| (((i * 11 + 3) % 23) as f32 - 11.0) * 0.05).collect();
+            let kc: Vec<f32> = (0..max_s * nkv * 128).map(|i| (((i * 13 + 5) % 19) as f32 - 9.0) * 0.05).collect();
+            let vc: Vec<f32> = (0..max_s * nkv * 128).map(|i| (((i * 17 + 7) % 21) as f32 - 10.0) * 0.05).collect();
+            let va_q = work;
+            let va_k = work + 2 * 1024 * 1024;
+            let va_v = work + 4 * 1024 * 1024;
+            let va_o1 = work + 6 * 1024 * 1024;
+            let va_o2 = work + 8 * 1024 * 1024;
+            upload_bytes(&mut dev, stg, va_q, &f32_bytes(&q))?;
+            upload_bytes(&mut dev, stg, va_k, &f32_bytes(&kc))?;
+            upload_bytes(&mut dev, stg, va_v, &f32_bytes(&vc))?;
+            let scale = 1.0f32 / (128.0f32).sqrt();
+            let mut p52 = [0u8; 52];
+            p52[0..8].copy_from_slice(&va_q.to_le_bytes());
+            p52[8..16].copy_from_slice(&va_k.to_le_bytes());
+            p52[16..24].copy_from_slice(&va_v.to_le_bytes());
+            p52[24..32].copy_from_slice(&va_o1.to_le_bytes());
+            p52[32..36].copy_from_slice(&(pos_b as u32).to_le_bytes());
+            p52[36..40].copy_from_slice(&(nkv as u32).to_le_bytes());
+            p52[40..44].copy_from_slice(&(gqa as u32).to_le_bytes());
+            p52[44..48].copy_from_slice(&scale.to_le_bytes());
+            p52[48..52].copy_from_slice(&(nh as u32).to_le_bytes());
+            let _ = dev.launch_compute(p_sk, None, k_sk.regs, k_sk.barriers, k_sk.smem_bytes, 0, (nh as u32, m as u16, 1), (256, 1, 1), &p52, 1)?;
+            p52[24..32].copy_from_slice(&va_o2.to_le_bytes());
+            p52[48..52].copy_from_slice(&((nh as u32) | ((m as u32) << 16)).to_le_bytes());
+            let _ = dev.launch_compute(p_br, None, k_br.regs, k_br.barriers, k_br.smem_bytes, 0, (nh as u32, ((m + 7) / 8) as u16, 1), (256, 1, 1), &p52, 1)?;
+            let mut b1 = vec![0u8; m * nh * 128 * 4];
+            let mut b2 = vec![0u8; m * nh * 128 * 4];
+            download_bytes(&mut dev, stg, va_o1, &mut b1)?;
+            download_bytes(&mut dev, stg, va_o2, &mut b2)?;
+            let o1 = to_f32(&b1);
+            let o2 = to_f32(&b2);
+            let mut e1 = 0.0f32;
+            let mut e2 = 0.0f32;
+            for &t in &[0usize, m / 2, m - 1] {
+                let seq = pos_b + t + 1;
+                for &h in &[0usize, gqa - 1, gqa, nh - 1] {
+                    let kvh = h / gqa;
+                    let qs = &q[(t * nh + h) * 128..(t * nh + h + 1) * 128];
+                    let mut scs = vec![0.0f32; seq];
+                    let mut sm = f32::NEG_INFINITY;
+                    for s in 0..seq {
+                        let ks = &kc[(s * nkv + kvh) * 128..(s * nkv + kvh + 1) * 128];
+                        let sc: f32 = qs.iter().zip(ks.iter()).map(|(a, b)| a * b).sum::<f32>() * scale;
+                        scs[s] = sc;
+                        sm = sm.max(sc);
+                    }
+                    let ex: Vec<f32> = scs.iter().map(|&x| (x - sm).exp()).collect();
+                    let ss: f32 = ex.iter().sum();
+                    for d in 0..128 {
+                        let mut acc = 0.0f32;
+                        for s in 0..seq {
+                            acc += (ex[s] / ss) * vc[(s * nkv + kvh) * 128 + d];
+                        }
+                        e1 = e1.max((o1[(t * nh + h) * 128 + d] - acc).abs());
+                        e2 = e2.max((o2[(t * nh + h) * 128 + d] - acc).abs());
+                    }
+                }
+            }
+            if e1 > 1e-4 || e2 > 1e-4 {
+                return Err(format!("attn_d128 (gqa={gqa}) mismatch: splitk={e1:.3e} br8={e2:.3e}"));
+            }
+            println!("  [PASS] Self-test attn_d128 (H={nh:2}/{nkv},M={m:2},p={pos_b:2}) | splitk={e1:.2e} br8={e2:.2e}");
+        }
+    }
+
+    // 4) embed_lookup_bf16_f32_sm120 & gemv_bf16_multi_f32_sm120
+    {
+        let k_em = emit_embed_lookup_bf16_f32_sm120();
+        let k_gv = emit_gemv_bf16_multi_f32_sm120();
+        let p_em = upload_kernel(&mut dev, &k_em)?;
+        let p_gv = upload_kernel(&mut dev, &k_gv)?;
+        let (v, h, m) = (64usize, 4096usize, 4usize);
+        let mut w_bf16 = vec![0u8; v * h * 2];
+        let mut w_f32 = vec![0.0f32; v * h];
+        for i in 0..v * h {
+            let fv = (((i * 7 + 1) % 31) as f32 - 15.0) * 0.03;
+            let b = f32_to_bf16(fv);
+            w_bf16[i * 2..i * 2 + 2].copy_from_slice(&b.to_le_bytes());
+            w_f32[i] = bf16_to_f32(b);
+        }
+        let tids = [3u32, 17, 42, 63];
+        for (i, &t) in tids.iter().enumerate() {
+            dev.buf_mut(d_toks).as_mut_slice()[i * 4..i * 4 + 4].copy_from_slice(&t.to_le_bytes());
+        }
+        upload_bytes(&mut dev, stg, work, &w_bf16)?;
+        let va_out = work + 2 * 1024 * 1024;
+        let mut p28 = [0u8; 28];
+        p28[0..8].copy_from_slice(&work.to_le_bytes());
+        p28[8..16].copy_from_slice(&tok_va.to_le_bytes());
+        p28[16..24].copy_from_slice(&va_out.to_le_bytes());
+        p28[24..28].copy_from_slice(&(h as u32).to_le_bytes());
+        let _ = dev.launch_compute(p_em, None, k_em.regs, k_em.barriers, k_em.smem_bytes, 0, (m as u32, 1, 1), (256, 1, 1), &p28, 1)?;
+        let mut ob = vec![0u8; m * h * 4];
+        download_bytes(&mut dev, stg, va_out, &mut ob)?;
+        let got = to_f32(&ob);
+        let mut max_e = 0.0f32;
+        for (mi, &tid) in tids.iter().enumerate() {
+            for c in 0..h {
+                max_e = max_e.max((got[mi * h + c] - w_f32[tid as usize * h + c]).abs());
+            }
+        }
+        if max_e > 0.0 {
+            return Err(format!("embed_lookup_bf16 mismatch: {max_e:.3e}"));
+        }
+        // gemv_bf16_multi: [64, 4096] @ [4, 4096]^T -> [4, 64]
+        let va_y = work + 4 * 1024 * 1024;
+        let mut p32 = [0u8; 32];
+        p32[0..8].copy_from_slice(&work.to_le_bytes());
+        p32[8..16].copy_from_slice(&va_out.to_le_bytes());
+        p32[16..24].copy_from_slice(&va_y.to_le_bytes());
+        p32[24..28].copy_from_slice(&(v as u32).to_le_bytes());
+        p32[28..32].copy_from_slice(&(h as u32).to_le_bytes());
+        let _ = dev.launch_compute(p_gv, None, k_gv.regs, k_gv.barriers, k_gv.smem_bytes, 0, (((v as u32) + 7) / 8, m as u16, 1), (256, 1, 1), &p32, 1)?;
+        let mut yb = vec![0u8; m * v * 4];
+        download_bytes(&mut dev, stg, va_y, &mut yb)?;
+        let yg = to_f32(&yb);
+        let mut ge = 0.0f32;
+        let mut ge_rel = 0.0f32;
+        for mi in 0..m {
+            let x_row = &got[mi * h..(mi + 1) * h];
+            for r in 0..v {
+                let exp = w_f32[r * h..(r + 1) * h]
+                    .iter()
+                    .zip(x_row.iter())
+                    .map(|(&a, &b)| (a as f64) * (b as f64))
+                    .sum::<f64>() as f32;
+                let ae = (yg[mi * v + r] - exp).abs();
+                ge = ge.max(ae);
+                ge_rel = ge_rel.max(ae / exp.abs().max(1.0));
+            }
+        }
+        if ge_rel > 1e-4 {
+            return Err(format!("gemv_bf16_multi mismatch: abs={ge:.3e} rel={ge_rel:.3e}"));
+        }
+        println!("  [PASS] Self-test embed_bf16 + gemv_bf16_multi    | embed={max_e:.2e} gemv_rel={ge_rel:.2e} (abs={ge:.2e})");
+    }
+
+    // 5) Native W4A16_NVFP4: gemv_nvfp4_e4m3 (M=1, M=4) + dequant_nvfp4_to_bf16 + HMMA 128x128!
+    {
+        let k_gv = emit_gemv_nvfp4_e4m3_f32_sm120();
+        let k_dq = emit_dequant_nvfp4_to_bf16_sm120();
+        let k_cast = emit_f32_to_bf16_pad_sm120();
+        let k_mm = emit_gemm_128x128_sm120(Sm120GemmKind::HmmaBf16);
+        let p_gv = upload_kernel(&mut dev, &k_gv)?;
+        let p_dq = upload_kernel(&mut dev, &k_dq)?;
+        let p_cast = upload_kernel(&mut dev, &k_cast)?;
+        let p_mm = upload_kernel(&mut dev, &k_mm)?;
+
+        let (m, n, k_dim) = (128usize, 512usize, 4096usize);
+        let g_scale = 0.000106085f32; // exact Ornith-1.5-9B gate_proj weight_scale_2!
+        let w_u8: Vec<u8> = (0..n * (k_dim / 2)).map(|i| ((i * 37 + 13) & 0xFF) as u8).collect();
+        // Exercise normal + subnormal FP8_E4M3 scales!
+        let s_fp8: Vec<u8> = (0..n * (k_dim / 16))
+            .map(|i| {
+                let raw = ((i * 19 + 5) % 112) as u8; // 0x00..0x6F (positive subnormals + normals!)
+                if raw == 0x7F { 0x38 } else { raw }
+            })
+            .collect();
+        let x: Vec<f32> = (0..m * k_dim).map(|i| (((i * 13 + 7) % 29) as f32 - 14.0) * 0.04).collect();
+
+        let va_w = work;
+        let va_s = work + 2 * 1024 * 1024;
+        let va_x = work + 4 * 1024 * 1024;
+        let va_y = work + 8 * 1024 * 1024;
+        let va_abf16 = work + 10 * 1024 * 1024;
+        let va_wbf16 = work + 12 * 1024 * 1024;
+        let va_c = work + 20 * 1024 * 1024;
+        upload_bytes(&mut dev, stg, va_w, &w_u8)?;
+        upload_bytes(&mut dev, stg, va_s, &s_fp8)?;
+        upload_bytes(&mut dev, stg, va_x, &f32_bytes(&x))?;
+
+        // Test gemv_nvfp4_e4m3 with M=4
+        let mut pgv = [0u8; 52];
+        pgv[0..8].copy_from_slice(&va_w.to_le_bytes());
+        pgv[8..16].copy_from_slice(&va_s.to_le_bytes());
+        pgv[16..24].copy_from_slice(&va_x.to_le_bytes());
+        pgv[24..32].copy_from_slice(&va_y.to_le_bytes());
+        pgv[32..40].copy_from_slice(&va_lut.to_le_bytes());
+        pgv[40..44].copy_from_slice(&(n as u32).to_le_bytes());
+        pgv[44..48].copy_from_slice(&(k_dim as u32).to_le_bytes());
+        pgv[48..52].copy_from_slice(&g_scale.to_le_bytes());
+        let _ = dev.launch_compute(p_gv, None, k_gv.regs, k_gv.barriers, k_gv.smem_bytes, 0, ((n as u32) / 8, 4, 1), (256, 1, 1), &pgv, 1)?;
+        let mut yb = vec![0u8; 4 * n * 4];
+        download_bytes(&mut dev, stg, va_y, &mut yb)?;
+        let yg = to_f32(&yb);
+
+        // Test dequant_nvfp4_to_bf16 + gemm_128x128_bf16 for M=128
+        let mut pc = [0u8; 24];
+        pc[0..8].copy_from_slice(&va_x.to_le_bytes());
+        pc[8..16].copy_from_slice(&va_abf16.to_le_bytes());
+        pc[16..20].copy_from_slice(&(m as u32).to_le_bytes());
+        pc[20..24].copy_from_slice(&(k_dim as u32).to_le_bytes());
+        let _ = dev.launch_compute(p_cast, None, k_cast.regs, k_cast.barriers, k_cast.smem_bytes, 0, ((((k_dim / 8) as u32) + 255) / 256, m as u16, 1), (256, 1, 1), &pc, 1)?;
+
+        let mut pdq = [0u8; 44];
+        pdq[0..8].copy_from_slice(&va_w.to_le_bytes());
+        pdq[8..16].copy_from_slice(&va_s.to_le_bytes());
+        pdq[16..24].copy_from_slice(&va_wbf16.to_le_bytes());
+        pdq[24..32].copy_from_slice(&va_lut.to_le_bytes());
+        pdq[32..36].copy_from_slice(&(n as u32).to_le_bytes());
+        pdq[36..40].copy_from_slice(&(k_dim as u32).to_le_bytes());
+        pdq[40..44].copy_from_slice(&g_scale.to_le_bytes());
+        let _ = dev.launch_compute(p_dq, None, k_dq.regs, k_dq.barriers, k_dq.smem_bytes, 0, ((((k_dim / 16) as u32) + 255) / 256, ((n + 3) / 4) as u16, 1), (256, 1, 1), &pdq, 1)?;
+
+        let mut pmm = [0u8; 36];
+        pmm[0..8].copy_from_slice(&va_abf16.to_le_bytes());
+        pmm[8..16].copy_from_slice(&va_wbf16.to_le_bytes());
+        pmm[16..24].copy_from_slice(&va_c.to_le_bytes());
+        pmm[24..28].copy_from_slice(&(m as u32).to_le_bytes());
+        pmm[28..32].copy_from_slice(&(n as u32).to_le_bytes());
+        pmm[32..36].copy_from_slice(&((k_dim * 2) as u32).to_le_bytes());
+        let _ = dev.launch_compute(p_mm, None, k_mm.regs, k_mm.barriers, k_mm.smem_bytes, 0, ((n / 128) as u32, (m / 128) as u16, 1), (256, 1, 1), &pmm, 1)?;
+        let mut cb = vec![0u8; m * n * 4];
+        download_bytes(&mut dev, stg, va_c, &mut cb)?;
+        let cg = to_f32(&cb);
+
+        let mut e_gemv = 0.0f32;
+        let mut e_hmma = 0.0f32;
+        for mi in [0usize, 1, 3, 127] {
+            for r in [0usize, 17, 255, 511] {
+                let mut acc = 0.0f64;
+                for c in 0..k_dim {
+                    let byte = w_u8[r * (k_dim / 2) + (c / 2)];
+                    let nib = if (c & 1) == 0 { byte & 0xF } else { (byte >> 4) & 0xF };
+                    let wv = decode_e2m1_f32(nib) * decode_fp8_e4m3_f32(s_fp8[r * (k_dim / 16) + (c / 16)]) * g_scale;
+                    acc += (wv as f64) * (x[mi * k_dim + c] as f64);
+                }
+                let exp = acc as f32;
+                if mi < 4 {
+                    e_gemv = e_gemv.max((yg[mi * n + r] - exp).abs());
+                }
+                e_hmma = e_hmma.max((cg[mi * n + r] - exp).abs());
+            }
+        }
+        if e_gemv > 1e-4 || e_hmma > 5e-2 {
+            return Err(format!("NVFP4 verify mismatch: gemv={e_gemv:.3e} hmma={e_hmma:.3e}"));
+        }
+        println!("  [PASS] Self-test NVFP4 gemv + dq_bf16 + HMMA128  | gemv={e_gemv:.2e} hmma={e_hmma:.2e}");
+    }
+
+    // 6) Native FP8_E4M3: gemv_fp8_e4m3 (M=4) + dequant_fp8_to_bf16 + HMMA 128x128!
+    {
+        let k_gv = emit_gemv_fp8_e4m3_f32_sm120();
+        let k_dq = emit_dequant_fp8_to_bf16_sm120();
+        let k_cast = emit_f32_to_bf16_pad_sm120();
+        let k_mm = emit_gemm_128x128_sm120(Sm120GemmKind::HmmaBf16);
+        let p_gv = upload_kernel(&mut dev, &k_gv)?;
+        let p_dq = upload_kernel(&mut dev, &k_dq)?;
+        let p_cast = upload_kernel(&mut dev, &k_cast)?;
+        let p_mm = upload_kernel(&mut dev, &k_mm)?;
+
+        let (m, n, k_dim) = (128usize, 512usize, 4096usize);
+        let w_scale = 0.000985282f32; // exact Ornith-1.5-9B q_proj weight_scale!
+        let w_fp8: Vec<u8> = (0..n * k_dim)
+            .map(|i| {
+                let b = ((i * 53 + 11) & 0xFF) as u8;
+                if (b & 0x7F) == 0x7F { 0x38 } else { b }
+            })
+            .collect();
+        let x: Vec<f32> = (0..m * k_dim).map(|i| (((i * 11 + 5) % 27) as f32 - 13.0) * 0.03).collect();
+
+        let va_w = work;
+        let va_x = work + 4 * 1024 * 1024;
+        let va_y = work + 8 * 1024 * 1024;
+        let va_abf16 = work + 10 * 1024 * 1024;
+        let va_wbf16 = work + 12 * 1024 * 1024;
+        let va_c = work + 20 * 1024 * 1024;
+        upload_bytes(&mut dev, stg, va_w, &w_fp8)?;
+        upload_bytes(&mut dev, stg, va_x, &f32_bytes(&x))?;
+
+        let mut pgv = [0u8; 44];
+        pgv[0..8].copy_from_slice(&va_w.to_le_bytes());
+        pgv[8..16].copy_from_slice(&va_x.to_le_bytes());
+        pgv[16..24].copy_from_slice(&va_y.to_le_bytes());
+        pgv[24..32].copy_from_slice(&va_lut_fp8.to_le_bytes());
+        pgv[32..36].copy_from_slice(&(n as u32).to_le_bytes());
+        pgv[36..40].copy_from_slice(&(k_dim as u32).to_le_bytes());
+        pgv[40..44].copy_from_slice(&w_scale.to_le_bytes());
+        let _ = dev.launch_compute(p_gv, None, k_gv.regs, k_gv.barriers, k_gv.smem_bytes, 0, ((n as u32) / 8, 4, 1), (256, 1, 1), &pgv, 1)?;
+        let mut yb = vec![0u8; 4 * n * 4];
+        download_bytes(&mut dev, stg, va_y, &mut yb)?;
+        let yg = to_f32(&yb);
+
+        let mut pc = [0u8; 24];
+        pc[0..8].copy_from_slice(&va_x.to_le_bytes());
+        pc[8..16].copy_from_slice(&va_abf16.to_le_bytes());
+        pc[16..20].copy_from_slice(&(m as u32).to_le_bytes());
+        pc[20..24].copy_from_slice(&(k_dim as u32).to_le_bytes());
+        let _ = dev.launch_compute(p_cast, None, k_cast.regs, k_cast.barriers, k_cast.smem_bytes, 0, ((((k_dim / 8) as u32) + 255) / 256, m as u16, 1), (256, 1, 1), &pc, 1)?;
+
+        let mut pdq = [0u8; 36];
+        pdq[0..8].copy_from_slice(&va_w.to_le_bytes());
+        pdq[8..16].copy_from_slice(&va_wbf16.to_le_bytes());
+        pdq[16..24].copy_from_slice(&va_lut_fp8.to_le_bytes());
+        pdq[24..28].copy_from_slice(&(n as u32).to_le_bytes());
+        pdq[28..32].copy_from_slice(&(k_dim as u32).to_le_bytes());
+        pdq[32..36].copy_from_slice(&w_scale.to_le_bytes());
+        let _ = dev.launch_compute(p_dq, None, k_dq.regs, k_dq.barriers, k_dq.smem_bytes, 0, ((((k_dim / 8) as u32) + 255) / 256, ((n + 3) / 4) as u16, 1), (256, 1, 1), &pdq, 1)?;
+
+        let mut pmm = [0u8; 36];
+        pmm[0..8].copy_from_slice(&va_abf16.to_le_bytes());
+        pmm[8..16].copy_from_slice(&va_wbf16.to_le_bytes());
+        pmm[16..24].copy_from_slice(&va_c.to_le_bytes());
+        pmm[24..28].copy_from_slice(&(m as u32).to_le_bytes());
+        pmm[28..32].copy_from_slice(&(n as u32).to_le_bytes());
+        pmm[32..36].copy_from_slice(&((k_dim * 2) as u32).to_le_bytes());
+        let _ = dev.launch_compute(p_mm, None, k_mm.regs, k_mm.barriers, k_mm.smem_bytes, 0, ((n / 128) as u32, (m / 128) as u16, 1), (256, 1, 1), &pmm, 1)?;
+        let mut cb = vec![0u8; m * n * 4];
+        download_bytes(&mut dev, stg, va_c, &mut cb)?;
+        let cg = to_f32(&cb);
+
+        let mut e_gemv = 0.0f32;
+        let mut e_hmma = 0.0f32;
+        for mi in [0usize, 1, 3, 127] {
+            for r in [0usize, 17, 255, 511] {
+                let mut acc = 0.0f64;
+                for c in 0..k_dim {
+                    let wv = decode_fp8_e4m3_f32(w_fp8[r * k_dim + c]) * w_scale;
+                    acc += (wv as f64) * (x[mi * k_dim + c] as f64);
+                }
+                let exp = acc as f32;
+                if mi < 4 {
+                    e_gemv = e_gemv.max((yg[mi * n + r] - exp).abs());
+                }
+                e_hmma = e_hmma.max((cg[mi * n + r] - exp).abs());
+            }
+        }
+        if e_gemv > 1e-3 || e_hmma > 5e-2 {
+            return Err(format!("FP8 verify mismatch: gemv={e_gemv:.3e} hmma={e_hmma:.3e}"));
+        }
+        println!("  [PASS] Self-test FP8   gemv + dq_bf16 + HMMA128  | gemv={e_gemv:.2e} hmma={e_hmma:.2e}");
+    }
+
+    println!("[PASS] All 10 Blackwell (sm_120a) native-model kernels verified LIVE on silicon!");
+    Ok(())
+}
+
+/// Live bare-metal Blackwell (`sm_120a`) **Dense GQA GGUF** (`Qwen2.5`, `Qwen3`, `Llama-3`, `Mistral`)
+/// real-model generation & `pp128`/`pp512`/`tg128` benchmark (`--sm120-gqa`).
+pub fn run_sm120_gqa(
+    gpu: Option<usize>,
+    gguf_path: &str,
+    prompt: &str,
+    max_new: usize,
+) -> Result<(), String> {
+    verify_native_model_kernels_live(gpu)?;
+    println!("\n=== Dyalith Blackwell (sm_120a) Bare-Metal Dense GQA Engine (ZERO CUDA) ===");
+    let mut dev = VoltaDevice::open_blackwell(gpu)?;
+    dev.set_replay_mode(true, true);
+    let mut eng = Sm120DenseGqaEngine::load_gguf(&mut dev, gguf_path, 2048)?;
+    println!(
+        "  [OK] Loaded {} ({:?}, {}L, H={}, inter={}, {}Q/{}KV d={}, bias={}, qknorm={}, vocab={}) in {:.2}s",
+        eng.cfg.model_name,
+        eng.cfg.family,
+        eng.cfg.num_layers,
+        eng.cfg.hidden_dim,
+        eng.cfg.inter_dim,
+        eng.cfg.n_heads,
+        eng.cfg.n_kv_heads,
+        eng.cfg.head_dim,
+        eng.cfg.has_qkv_bias,
+        eng.cfg.has_qk_norm,
+        eng.cfg.vocab_size,
+        eng.load_time_s,
+    );
+    println!(
+        "  VRAM: {:.2} GiB weights + {:.1} MiB KV | {} fused ops/doorbell | gpu_embed={}",
+        eng.total_weight_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+        eng.total_kv_bytes as f64 / (1024.0 * 1024.0),
+        eng.ops_per_decode_token(),
+        eng.has_gpu_embed(),
+    );
+
+    // 1. Greedy prompt generation
+    let chat_prompt = format!("<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n");
+    let ptoks = eng.tokenizer.encode(&chat_prompt);
+    let (gen, st) = eng.generate_greedy(&mut dev, &ptoks, max_new.max(32))?;
+    println!(
+        "\n--- Generation ({} prompt toks -> {} gen toks) ---\n  Prefill: {:7.1} tok/s ({:.2} ms) | Decode: {:6.2} tok/s ({:.2} ms/tok)\n  Output : {}",
+        st.prompt_tokens,
+        st.generated_tokens,
+        st.prefill_tok_s,
+        st.prefill_ms,
+        st.decode_tok_s,
+        1000.0 / st.decode_tok_s.max(1e-9),
+        eng.tokenizer.decode(&gen),
+    );
+
+    // 2. Standard pp128 / pp512 / tg128 benchmarks
+    let seed_toks = eng.tokenizer.encode("The quick brown fox jumps over the lazy dog near NVIDIA Blackwell tensor cores. ");
+    let mk_seq = |len: usize| -> Vec<u32> { (0..len).map(|i| seed_toks[i % seed_toks.len()]).collect() };
+    for &pp in &[128usize, 512usize] {
+        let seq = mk_seq(pp);
+        eng.reset_state(&mut dev)?;
+        let (_, ns) = eng.prefill_tokens(&mut dev, &seq, 0, true, true)?;
+        let ms = ns as f64 / 1e6;
+        println!("  [BENCH] pp{pp:<3} (IMMA 64x64x64): {:7.1} tok/s ({:.2} ms)", (pp as f64) / (ms * 1e-3), ms);
+    }
+    eng.reset_state(&mut dev)?;
+    let (mut nt, _) = eng.step_token(&mut dev, seed_toks[0], 0, true, true)?;
+    let t0 = std::time::Instant::now();
+    for pos in 1..=128u32 {
+        let (x, _) = eng.step_token(&mut dev, nt, pos, true, true)?;
+        nt = x;
+    }
+    let dt = t0.elapsed().as_secs_f64();
+    let tg = 128.0 / dt;
+    println!("  [BENCH] tg128 (Replay+DepQMD): {:7.2} tok/s ({:.2} ms/tok)", tg, 1000.0 / tg);
+    println!("[PASS] Blackwell (sm_120a) Dense GQA real-model execution PASSED!");
+    Ok(())
+}
+
+/// Live bare-metal Blackwell (`sm_120a`) Native **`W4A16_NVFP4` + `FP8_E4M3` + `BF16` SafeTensors**
+/// Qwen3.5 real-model generation & `pp128`/`pp512`/`tg128` benchmark (`--sm120-nvfp4`).
+pub fn run_sm120_nvfp4(
+    gpu: Option<usize>,
+    model_dir: &str,
+    prompt: &str,
+    max_new: usize,
+) -> Result<(), String> {
+    verify_native_model_kernels_live(gpu)?;
+    println!("\n=== Dyalith Blackwell (sm_120a) Bare-Metal Native NVFP4 + FP8 SafeTensors Engine (ZERO CUDA) ===");
+    let mut dev = VoltaDevice::open_blackwell(gpu)?;
+    dev.set_replay_mode(true, true);
+    let mut eng = Sm120Nvfp4Qwen35Engine::load_safetensors_dir(&mut dev, model_dir, 2048)?;
+    println!(
+        "  [OK] Loaded {} ({}L, H={}, inter={}, vocab={}, {} NVFP4 + {} FP8 native tensors) in {:.2}s",
+        eng.cfg.model_name,
+        eng.cfg.num_layers,
+        eng.cfg.hidden_dim,
+        eng.cfg.inter_dim,
+        eng.cfg.vocab_size,
+        eng.nvfp4_tensors,
+        eng.fp8_tensors,
+        eng.load_time_s,
+    );
+    println!(
+        "  VRAM: {:.2} GiB native weights + {:.1} MiB state | {} fused ops/doorbell",
+        eng.total_weight_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+        eng.total_state_bytes as f64 / (1024.0 * 1024.0),
+        eng.ops_per_decode_token(),
+    );
+
+    let chat_prompt = format!("<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n");
+    let ptoks = eng.tokenizer.encode(&chat_prompt);
+    let (gen, st) = eng.generate_greedy(&mut dev, &ptoks, max_new.max(32))?;
+    println!(
+        "\n--- Generation ({} prompt toks -> {} gen toks) ---\n  Prefill: {:7.1} tok/s ({:.2} ms) | Decode: {:6.2} tok/s ({:.2} ms/tok)\n  Output : {}",
+        st.prompt_tokens,
+        st.generated_tokens,
+        st.prefill_tok_s,
+        st.prefill_ms,
+        st.decode_tok_s,
+        1000.0 / st.decode_tok_s.max(1e-9),
+        eng.tokenizer.decode(&gen),
+    );
+
+    let seed_toks = eng.tokenizer.encode("The quick brown fox jumps over the lazy dog near NVIDIA Blackwell tensor cores. ");
+    let mk_seq = |len: usize| -> Vec<u32> { (0..len).map(|i| seed_toks[i % seed_toks.len()]).collect() };
+    for &pp in &[128usize, 512usize] {
+        let seq = mk_seq(pp);
+        eng.reset_state(&mut dev)?;
+        let (_, ns) = eng.prefill_tokens(&mut dev, &seq, 0, true, true)?;
+        let ms = ns as f64 / 1e6;
+        println!("  [BENCH] pp{pp:<3} (NVFP4/FP8->HMMA128): {:7.1} tok/s ({:.2} ms)", (pp as f64) / (ms * 1e-3), ms);
+    }
+    eng.reset_state(&mut dev)?;
+    let (mut nt, _) = eng.step_token(&mut dev, seed_toks[0], 0, true, true)?;
+    let t0 = std::time::Instant::now();
+    for pos in 1..=128u32 {
+        let (x, _) = eng.step_token(&mut dev, nt, pos, true, true)?;
+        nt = x;
+    }
+    let dt = t0.elapsed().as_secs_f64();
+    let tg = 128.0 / dt;
+    println!("  [BENCH] tg128 (Native NVFP4+FP8)   : {:7.2} tok/s ({:.2} ms/tok)", tg, 1000.0 / tg);
+    println!("[PASS] Blackwell (sm_120a) Native NVFP4 + FP8 SafeTensors execution PASSED!");
     Ok(())
 }

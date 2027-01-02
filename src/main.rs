@@ -2149,7 +2149,10 @@ fn main() {
                 "  --sm120-suite                Run live Blackwell sm_120a Tensor Core suite (IMMA/HMMA/OMMA MXFP4)\n",
                 "  --sm120-ops                  Run live Blackwell sm_120a inference primitives & GDDR7 bandwidth suite\n",
                 "  --sm120-infer-bench          Run live Blackwell sm_120a GQA Transformer verify & 32L Llama-3-8B bench\n",
-                "  --sm120-qwen35 <GGUF>        Run real Qwen3.5 GGUF generation & tg128 benchmark on Blackwell (0 CUDA)\n",
+                "  --sm120-qwen35 <PATH>        Run real Qwen3.5 (GGUF or NVFP4/FP8 SafeTensors dir) on Blackwell (0 CUDA)\n",
+                "  --sm120-gqa <GGUF>           Run real Dense GQA GGUF (Qwen2.5/Qwen3/Llama-3/Mistral) on Blackwell (0 CUDA)\n",
+                "  --sm120-nvfp4 <DIR>          Run native W4A16_NVFP4 + FP8 SafeTensors Qwen3.5 on Blackwell (0 CUDA)\n",
+                "  --sm120-native-verify        Verify all 10 Blackwell Dense GQA & NVFP4/FP8 SASS kernels live on GPU\n",
                 "  --qwen35 <PATH>              Run multi-GPU TP Qwen3.5 (GGUF or SafeTensors) on Volta sm_70 or Blackwell sm_120a\n",
                 "  --qwen35-verify              Run live Volta sm_70 silicon verification for all 20 Qwen3.5 SASS kernels\n",
                 "  --qwen35moe <PATH>           Run multi-GPU TP Qwen3.5-MoE / Qwen4Exp / Qwen3-MoE on Volta sm_70\n",
@@ -2328,6 +2331,15 @@ fn main() {
                 mode = "sm120-qwen35".into();
                 dump_path = next_arg(&args, &mut i, "--sm120-qwen35");
             }
+            "--sm120-gqa" => {
+                mode = "sm120-gqa".into();
+                dump_path = next_arg(&args, &mut i, "--sm120-gqa");
+            }
+            "--sm120-nvfp4" => {
+                mode = "sm120-nvfp4".into();
+                dump_path = next_arg(&args, &mut i, "--sm120-nvfp4");
+            }
+            "--sm120-native-verify" => mode = "sm120-native-verify".into(),
             "--qwen35" => {
                 mode = "qwen35".into();
                 dump_path = next_arg(&args, &mut i, "--qwen35");
@@ -2563,6 +2575,9 @@ fn main() {
         "sm120-ops" => volta_tc_nocuda::sm120_bench::run_sm120_ops_suite(gpu, iters),
         "sm120-infer-bench" => volta_tc_nocuda::sm120_bench::run_sm120_infer_bench(gpu, iters),
         "sm120-qwen35" => volta_tc_nocuda::sm120_bench::run_sm120_qwen35(gpu, &dump_path, &prompt_text, maya.default_sampling.max_tokens),
+        "sm120-gqa" => volta_tc_nocuda::sm120_bench::run_sm120_gqa(gpu, &dump_path, &prompt_text, maya.default_sampling.max_tokens),
+        "sm120-nvfp4" => volta_tc_nocuda::sm120_bench::run_sm120_nvfp4(gpu, &dump_path, &prompt_text, maya.default_sampling.max_tokens),
+        "sm120-native-verify" => volta_tc_nocuda::sm120_bench::verify_native_model_kernels_live(gpu),
         "qwen35-verify" => volta_tc_nocuda::qwen35_verify::run_qwen35_sm70_kernel_verify(gpu),
         "verify-qwen35moe" => volta_tc_nocuda::qwen35moe_verify::run_qwen35moe_sm70_kernel_verify(gpu),
         "qwen35moe" => {
