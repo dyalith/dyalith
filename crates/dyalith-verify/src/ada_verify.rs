@@ -216,9 +216,11 @@ pub fn run_verify_ada(gpu: Option<usize>) -> Result<(), String> {
         "  RM Classes: USERMODE=0x{um_cls:04x} GPFIFO=0x{gf_cls:04x} COMPUTE=0x{cp_cls:04x} DMA=0x{dm_cls:04x} (QMDV03_00, sass=0x{:02x})",
         dev.sass_version()
     );
+    let link_w_str = link_w
+        .map(|w| format!("x{w}"))
+        .unwrap_or_else(|| "unknown".into());
     println!(
-        "  PCIe/AR   : link=x{:?} @ {link_spd}, TP=1={tp1_ar:?}, fleet({} cards)={multi_ar:?}",
-        link_w,
+        "  PCIe/AR   : link={link_w_str} @ {link_spd}, TP=1={tp1_ar:?}, fleet({} cards)={multi_ar:?}",
         ada_cards.len()
     );
 
