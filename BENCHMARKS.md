@@ -1,4 +1,4 @@
-# Dyalith v0.5.0: Public Hardware Benchmark Ledger
+# Dyalith v0.5.1: Public Hardware Benchmark Ledger
 
 > **Zero CUDA · Zero ROCm · Zero External Crates · Zero Estimates.**
 > Every value in this ledger comes directly from physical hardware running pure `std` Rust Dyalith (`RUSTFLAGS="-D warnings"`, `0` external crates in `Cargo.lock`, `ldd` linked solely to `libc`, `libm`, and `libgcc_s`).
@@ -10,7 +10,7 @@
 ## Contents
 
 1. [Test Hardware Matrix](#1-test-hardware-matrix)
-2. [17-Architecture Audit and Silicon Matrix (`818` Kernels)](#2-17-architecture-audit-and-silicon-matrix)
+2. [17-Architecture Audit and Silicon Matrix (`841` Kernels)](#2-17-architecture-audit-and-silicon-matrix)
 3. [Modular Build Sizes and Auto-Detection](#3-modular-build-sizes-and-auto-detection)
 4. [AMD CDNA 4 (`gfx950`, Instinct MI350X): 7/7 Live Pass, Zero ROCm](#4-amd-cdna-4-gfx950-instinct-mi350x)
 5. [NVIDIA Ampere and Ada Live Compute Suites (`sm_80`, `sm_86`, `sm_89`)](#5-nvidia-ampere-and-ada-live-compute-suites)
@@ -40,14 +40,14 @@
 
 ## 2. 17-Architecture Audit and Silicon Matrix
 
-**Dyalith v0.5.0** includes **818 statically audited kernels** across **17 GPU architectures** with **0 violations**. That covers **10 NVIDIA targets (642 SASS kernels)** and **7 AMD targets (176 AMDGPU ISA kernels)**. All **536** unit tests pass with `RUSTFLAGS="-D warnings"`, zero external crates, zero CUDA libraries, and zero ROCm libraries.
+**Dyalith v0.5.1** includes **841 statically audited kernels** across **17 GPU architectures** with **0 violations**. That covers **10 NVIDIA targets (665 SASS kernels)** and **7 AMD targets (176 AMDGPU ISA kernels)**. All **541** unit tests pass with `RUSTFLAGS="-D warnings"`, zero external crates, zero CUDA libraries, and zero ROCm libraries.
 
 ### 2A. Live-Tested Architectures on Physical Silicon (7 of 17)
 
 | Vendor | Arch | Hardware Tested | Kernels | Status and Result | Commands |
 | --- | --- | --- | ---: | --- | --- |
 | **NVIDIA** | **`sm_70`** | 4x Tesla V100 PCIe 32 GiB | **384** (`133,768` insns, `2,090.1 KiB`) | **LIVE** (`95/95` Qwen3.5 kernels, `TP=1..4`, DeepSeek 476 GiB, Qwen4-35B, 27B, 9B, 0.8B) | `--audit-sass` · `--verify` |
-| **NVIDIA** | **`sm_120a`** | GeForce RTX 5080 16 GiB | **65** | **LIVE** (`429.61 TFLOP/s` MXFP4, `140.19 tok/s` raw / `1,000.11–1,152.29 tok/s` spec) | `--audit-sass-sm120` · `--sm120-suite` |
+| **NVIDIA** | **`sm_120a`** | GeForce RTX 5080 16 GiB | **88** | **LIVE** (`429.6 TF` MXFP4, `122.9 TF` INT8 prefill, `141.0 tok/s` raw / `1,010 to 1,165 tok/s` spec, `128K` KV) | `--audit-sass-sm120` · `--sm120-suite` |
 | **NVIDIA** | **`sm_80`** | A100 80 GB PCIe (`QmdV02_04`) | **24** | **LIVE (12/12 PASS)** (HAL, DMA, `DMMA` FP64, `HMMA` FP16/BF16, `IMMA` INT8, `LDGSTS`) | `--audit-sass-sm80` · `--verify-ampere` |
 | **NVIDIA** | **`sm_86`** | RTX A4000 16 GB (`QmdV03_00`) | **23** | **LIVE (PASS)** (HAL, DMA, `HMMA` FP16/BF16, `IMMA` INT8, `LDGSTS`) | `--audit-sass-sm86` · `--verify-ampere` |
 | **NVIDIA** | **`sm_89`** | NVIDIA L4 24 GB | **30** (`3,056` insns) | **LIVE (11/11 PASS)** (4x FP8 `QMMA.16832`, `HMMA`, `IMMA`, `LDGSTS`, DMA) | `--audit-sass-sm89` · `--verify-ada` |
@@ -71,7 +71,7 @@ These 10 backends pass offline static audits with **0 violations**, but have not
 | **AMD** | **`gfx1100`** | RDNA 3 (RX 7900 XTX, Strix Halo) | **23** | `--audit-isa-gfx1100` · `--amd-live-smoke` |
 | **AMD** | **`gfx1200`** | RDNA 4 (RX 9070, RX 9070 XT) | **25** (`1,061` insns) | `--audit-isa-gfx1200` · `--amd-live-smoke` |
 
-**Totals:** NVIDIA `20 + 20 + 21 + 25 + 384 + 30 + 24 + 23 + 30 + 65 = 642`. AMD `24 + 24 + 26 + 30 + 24 + 23 + 25 = 176`. Combined `818 / 818` kernels, `0` violations.
+**Totals:** NVIDIA `20 + 20 + 21 + 25 + 384 + 30 + 24 + 23 + 30 + 88 = 665`. AMD `24 + 24 + 26 + 30 + 24 + 23 + 25 = 176`. Combined `841 / 841` kernels, `0` violations.
 
 ---
 
@@ -253,29 +253,31 @@ Run on 4x Tesla V100 PCIe 32 GiB (`TP=4`, `--max-context 65536`, 0 CUDA, clean r
 
 ## 10. Blackwell (`sm_120a`, RTX 5080 16 GiB)
 
-Built with **@Svette** on GeForce RTX 5080 (GB203, 84 SMs, 960 GB/s GDDR7). Host uses Ryzen 7 9800X3D, Open GPU Kernel Modules `620.85.02`, `QmdV05_00`, **65 audited `sm_120a` kernels**, and 0 CUDA.
+Built with **@Svette** on GeForce RTX 5080 (GB203, 84 SMs, 960 GB/s GDDR7). Host uses Ryzen 7 9800X3D, Open GPU Kernel Modules `620.85.02`, `QmdV05_00`, **88 audited `sm_120a` kernels**, and 0 CUDA.
 
 ### 10A. Real-Model Head-to-Head: `Qwen3.5-9B-Q4_K_M.gguf` vs `llama.cpp` CUDA
 
 | Engine / Mode | Backend and Workload | Speed | Latency | Notes |
 | --- | --- | ---: | ---: | --- |
-| **Dyalith `--sm120-qwen35`** (Raw) | Pure Rust `sm_120a` (0 CUDA) | **140.19 tok/s** | `7.13 ms/tok` | **+17.6%** vs CUDA; **782.1 GB/s** (81.5% GDDR7) |
+| **Dyalith `--sm120-qwen35`** (Raw) | Pure Rust `sm_120a` (0 CUDA) | **141.0 tok/s** | `7.09 ms/tok` | **+14% to +18%** vs `llama.cpp` CUDA |
 | **`llama.cpp` `llama-bench`** | CUDA + cuBLAS + Graphs | `119.16 ± 0.19 tok/s` | `8.39 ms/tok` | Same RTX 5080 and GGUF |
-| **Dyalith Lossless Spec** (Cold chat) | Pure Rust `sm_120a` | **142.69 tok/s** | `7.01 ms/tok` | **0% slowdown**, 100% exact parity |
-| **Dyalith Lossless Spec** (Code edit) | Fused `M=16/32` HMMA | **1,000.11 tok/s** | `1.00 ms/tok` | **7.27x** vs raw (`11.58x/step`, exact parity) |
-| **Dyalith Copy-First** (OpenAI `prediction`) | Fused `M=16/32` HMMA | **1,152.29 tok/s** | `0.87 ms/tok` | **8.38x** vs raw (`807.6 tok/s` over HTTP SSE) |
-| **Dyalith Fused TC Prefill** (128 / 512 tok) | `64x64`/`128x128` HMMA | **3,696 / 4,350 tok/s** | `34.6 / 117.7 ms` | 0 BF16 weight VRAM; CUDA: `4,231 / 6,047 tok/s` |
+| **Dyalith Fused INT8 IMMA Prefill** (128 tok) | `IMMA.16832` quantized | **4,792 tok/s** | `26.7 ms` | **+13.3%** vs CUDA (`4,231 tok/s`) |
+| **Dyalith Fused INT8 IMMA Prefill** (512 tok) | `IMMA.16832` quantized | **6,623 tok/s** | `77.3 ms` | **+9.5%** vs CUDA (`6,047 tok/s`) |
+| **Dyalith Lossless Spec** (Suffix / prediction) | Fused `M=16/32` HMMA check | **1,010 to 1,165 tok/s** | `0.86 to 0.99 ms/tok` | **8.4x** vs raw, exact token parity |
+| **Dyalith `Q8_G32` KV Serving** | OpenAI/SSE, tool-call streaming | **Up to `128K` ctx** | `3.56x` smaller KV | 16 GiB GDDR7; tenant-isolated prefix + DeltaNet cache |
 
-### 10B. Kernel and 8B Synthetic GQA Suites
+### 10B. Kernel, Dense GQA, and SafeTensors Suites
 
 | Suite / Kernel | Workload | Exactness | Measured Speed |
 | --- | --- | --- | ---: |
 | **`OMMA.SF.16864`** (`--sm120-suite`) | `4096x4096x16384` / `4096^3` MXFP4 | **`0.00e0`** (2.15B MMAs, 0 mismatch) | **429.61 / 404.93 TFLOP/s** |
+| **Fused INT8 IMMA Prefill** | `Q4` / `Q5` quantized prefill | Exact audit | **122.9 / 116.8 TFLOP/s** (exceeds `112.6 TF` BF16 peak) |
 | **`IMMA.16832.S8`** (`--sm120-suite`) | `4096^3` INT8 GEMM | **`0 ULP`** exact | **291.96 TOP/s** (`0.471 ms`) |
 | **`HMMA.16816.F32`** (`--sm120-suite`) | `4096^3` FP16 / BF16 GEMM | **`0.00e0`** exact | **102.47 / 102.43 TFLOP/s** |
 | **Fused `64x64x32` Quant to HMMA** | `512x4096x4096` `Q4/Q5/Q6` | **`0.00e0`** | **82.6 / 80.7 / 66.0 TFLOP/s** |
 | **Quantized GEMVs (`Q4/Q5/Q6/Q8`)** | `32768x4096` uncached | `1.18e-5..1.07e-4` | **890.6-900.1 GB/s** (92.8%-93.8% peak) |
 | **`Sm120GqaEngine` (Llama-3 8B Q8 / BF16)** | 32 layers (`6.51 / 13.00 GiB`) | `4.47e-6 / 2.15e-6` | **103.66 / 59.06 tok/s** (`513` kernels / 1 doorbell) |
+| **Dense GQA GGUF & `W4A16_NVFP4` / `FP8` ST** | `Qwen2.5`, `Qwen3`, `Llama-3`, `Mistral` | **10/10 kernels PASS** | Full multi-GB throughput waits on free VRAM |
 | **PCIe DMA (`0xCAB5`)** | 16 MiB H2D / D2H | bit-exact | **43.14 / 51.41 GB/s** |
 
 ---
@@ -304,4 +306,4 @@ Measured on a 2016 GeForce GTX 1070 8 GiB (GP104, 15 SMs, 256 GB/s GDDR5, Linux 
 
 ---
 
-<sub>Licensed under <a href="LICENSE">MIT-NoClaude-OpenAI-1.0</a> · Dyalith v0.5.0 · Created by Copersil.</sub>
+<sub>Licensed under <a href="LICENSE">MIT-NoClaude-OpenAI-1.0</a> · Dyalith v0.5.1 · Created by Copersil.</sub>
